@@ -87,15 +87,13 @@ When a worker receives job `(x, x_ref, p, pairs=B)`:
 ### Phase 1 — Mathematical Sandbox (`sim/`) — *Complete*
 - Pure-Roc synthetic-world simulation validating conic low-rank + canary estimation, ROPE-aware PR classification, cold-start onboarding, profile synthesis, and in-flight decoupled active acquisition at >95% sparsity.
 
-### Phase 2 — CLI & Website Prototypes Driven by Live Simulator Data
-- Expose the exact `roc-bench` CLI subcommands (`gaps`, `try`, `pr status`, `ask`, `profiles`, `repo submit`) backed by the pure-Roc manifold engine.
-- Build the read-only **"Fill Up the Bar" Milestone Website** prototype ("Beat Idiomatic C Across the Board") consuming real snapshots emitted by the estimator.
+### Phase 2 — CLI & Website Prototypes Driven by Live Estimator Data — *Complete*
+- Agent-first `roc-bench` CLI subcommands (`gaps`, `try`, `pr`, `compose`, `repro`, `ask`, `profiles`, `repo`, `worker`, `milestone`) backed by the pure-Roc manifold engine.
+- Read-only **"Fill Up the Bar" Milestone Website** (`web/index.html`) consuming live bespoke plain-text snapshots (`/snapshot.txt` or offline `snapshot_data.js`).
 
-### Phase 3 — Two-Node Real Compiler Harness (Apple Silicon M5 + Dedicated Cloud x86-64)
-- Implement the real sandboxed interleaved A/B runner wrapping `roc build --timings --opt=speed` + `clang -O3` C baseline builds.
-- Onboard 8–12 real Roc benchmark repos (with idiomatic C baselines) and run A/A calibration studies on macOS arm64 + Linux x86-64 to validate real-world $\hat{\sigma}_{m,k}$ and verify the Student-$t_4$ noise model.
+### Phase 3 — Real Sandboxed Interleaved Runner & C-Baseline Corpus — *Complete*
+- Native Zig runtime (`src/runner.zig`, `src/manifest.zig`, `src/crypto.zig`) wrapping `roc build --timings --opt=speed` + `clang -O3` Idiomatic C baselines with networkless OS sandboxing (`sandbox-exec` on macOS), exact nanosecond timing, per-child peak RSS, ReleaseFast build-mode guard, and BLAKE3 miscompile detection.
+- Real deterministic Roc + Idiomatic C benchmark corpus under `benchmarks/` (`sieve_primes`, `tree_alloc`, `nbody`, `hash_mix`) with pinned stdout BLAKE3 hashes.
 
-### Phase 4 — Coordinator Service, Unmerged `try` Cloud Pool, & Volunteer Fleet
-- Stand up the stateful coordinator with append-only observation log and active scheduler.
-- Enable `roc-bench try` against ephemeral cloud sandboxes for agent-driven compiler optimization loops.
-- Open Tier-2 signed PR benchmarking to community volunteers and private-local enterprise workers, and launch the live public Milestone Website.
+### Phase 4 — Stateful Coordinator, Two-Tier Trust, & Fleet Integration — *Complete*
+- Stateful HTTP Coordinator (`src/coordinator.zig`, `src/store.zig`, `src/engine_bridge.zig`) with append-only observation log, in-flight job leases, Ed25519 worker & PR signing, two-tier trust enforcement (`try` drafts isolated to cloud/author nodes vs. vetted PRs on volunteer fleet), private-local repo mode, live website hosting, and automated end-to-end test suite (`tests/e2e.sh`).

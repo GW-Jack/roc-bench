@@ -81,12 +81,20 @@ Estimator := {
 
 	init : World -> Estimator
 	init = |w| {
-		n = w.num_variants
-		p_cnt = w.num_repos
-		m_cnt = w.num_machines
-		a_cnt = w.num_archs
-		k_cnt = w.num_metrics
-		d = w.latent_dim
+		init_dynamic(
+			w.num_variants,
+			w.num_repos,
+			w.num_machines,
+			w.num_archs,
+			w.num_metrics,
+			w.latent_dim,
+			w.machine_arch,
+			w.variant_parents,
+		)
+	}
+
+	init_dynamic : U64, U64, U64, U64, U64, U64, List(U64), List(List(U64)) -> Estimator
+	init_dynamic = |n, p_cnt, m_cnt, a_cnt, k_cnt, d, machine_arch, variant_parents| {
 
 		# Initial conservative noise guess before A/A calibration (4 metrics)
 		var $sigma_mk = List.with_capacity(m_cnt * k_cnt)
@@ -102,7 +110,7 @@ Estimator := {
 		var $w_est = List.with_capacity(total_coords * d)
 		for _ in 0.U64..<p_cnt {
 			for m in 0.U64..<m_cnt {
-				arch = match w.machine_arch.get(m) {
+				arch = match machine_arch.get(m) {
 					Ok(a) => a
 					Err(_) => 0
 				}
@@ -144,8 +152,8 @@ Estimator := {
 			num_archs: a_cnt,
 			num_metrics: k_cnt,
 			latent_dim: d,
-			machine_arch: w.machine_arch,
-			variant_parents: w.variant_parents,
+			machine_arch: machine_arch,
+			variant_parents: variant_parents,
 			sigma_mk: $sigma_mk,
 			w_est: $w_est,
 			z_mean: z_mean,

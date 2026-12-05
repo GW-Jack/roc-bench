@@ -23,25 +23,47 @@ Compiler optimization is straightforward until tradeoffs appear—compile speed 
 | [specs/04-architecture.md](specs/04-architecture.md) | Distributed system design: coordinator, sandboxed worker daemon, two-tier security/trust model (`try` drafts vs. vetted PRs), private-local repo mode, cloud bursts, wire formats, and build roadmap. |
 | [specs/05-milestones.md](specs/05-milestones.md) | Swappable milestone framework and the mathematical definition of Milestone 1: **Beat Idiomatic C Across the Board**. |
 
-## Phase 1 & Phase 2 Prototypes
+## Quick Start
 
-### Agent-First CLI (`./roc-bench`)
-Backed directly by the pure-Roc Pareto manifold estimator ([cli.roc](cli.roc) + [sim/](sim/)):
-
+### 1. Build & Run Full End-to-End Integration Suite
 ```sh
-./roc-bench gaps                                # active milestone ('Beat Idiomatic C') & highest-payoff gaps
-./roc-bench pr list                             # open candidate PRs with geometric verdicts & canary alerts
-./roc-bench try cand-1 --wait                   # evaluate an unmerged local commit (exit 0 = confident expansion)
-./roc-bench try cand-5 --wait                   # commit with a single-repo canary regression (exit 3 = alert)
-./roc-bench ask --for x86-server                # project M̂ onto x86-64 server workloads
-./roc-bench profiles --count 3                  # synthesize minimum-regret default compiler profiles
-./roc-bench repo submit --name app --private-local  # 7 D-optimal cold-start probes
-./roc-bench worker status                       # fleet workers, noise grades & Information Gain
-./roc-bench update-site                         # regenerate web/snapshot.txt from live Roc estimator
+zig build test
+./tests/e2e.sh
 ```
 
-### Read-Only Milestone Website (`web/index.html`)
-Open [web/index.html](web/index.html) directly in a browser (zero build step, zero server required, zero chores). Every bar, C-ratio, package bottleneck fingerprint ($\hat{W}_p$), novelty score, canary alert, and worker info-gain number is parsed directly from the bespoke plain-text snapshot [web/snapshot.txt](web/snapshot.txt) emitted by `./roc-bench update-site`.
+### 2. Start the Coordinator & Read-Only Website
+```sh
+./roc-bench coordinator start --port 8787
+# Website:       http://127.0.0.1:8787/
+# Live snapshot: http://127.0.0.1:8787/snapshot.txt
+```
 
-### Phase 1 Validation Sandbox (`sim/`)
-[sim/](sim/) also includes [sim/main.roc](sim/main.roc), which runs the 4 standalone mathematical validation experiments (Active vs. Uniform recovery at >95% sparsity, 6-archetype PR classification, cold-start onboarding, and profile synthesis). See [sim/README.md](sim/README.md) for details.
+### 3. Register Workers & Benchmarks, Submit Local `try` Commits
+```sh
+# Register a volunteer node (Tier-2 signed PRs only) and a cloud sandbox node (Tier-1 try + Tier-2)
+./roc-bench --url http://127.0.0.1:8787 worker init --name my-m5 --trust public-signed
+./roc-bench --url http://127.0.0.1:8787 worker init --name cloud-x86 --trust all-cloud-sandbox
+
+# Verify & submit real Roc + Idiomatic C benchmarks (or private-local proprietary repos)
+./roc-bench repo verify --dir benchmarks/sieve_primes
+./roc-bench --url http://127.0.0.1:8787 repo submit --dir benchmarks/sieve_primes --public
+./roc-bench --url http://127.0.0.1:8787 repo submit --dir benchmarks/tree_alloc --private-local --worker cloud-x86
+
+# Test an unmerged local compiler build (Tier-1 isolated from other volunteers)
+./roc-bench --url http://127.0.0.1:8787 try my-opt-pass --compiler /path/to/releasefast/roc --wait
+
+# Promote a vetted PR to Tier-2 (Ed25519 signed) for the volunteer fleet
+./roc-bench --url http://127.0.0.1:8787 pr approve 1
+
+# Query the estimated Pareto manifold
+./roc-bench --url http://127.0.0.1:8787 gaps
+./roc-bench --url http://127.0.0.1:8787 ask --for x86-server
+./roc-bench --url http://127.0.0.1:8787 profiles --count 3
+```
+
+### 4. Repository Layout
+- [engine.roc](engine.roc) & [sim/](sim/) — Pure-Roc mathematical core (Student-$t_4$ A/A EM, conic $W \ge 0$ IRLS, Empirical-Bayes canary residuals, Chebyshev Pareto manifold, 5D Halton QMC hypervolume, ROPE PR classifier, Sherman-Morrison in-flight active scheduler, Beat Idiomatic C milestone engine, and standalone 4-experiment validation suite [sim/main.roc](sim/main.roc)).
+- [src/](src/) & [build.zig](build.zig) — Native Zig 0.17 runtime (`coordinator`, bespoke HTTP wire API, append-only log store, `roc-bench.roc` parser, sandboxed interleaved A/B runner with `roc build --timings` + `clang -O3` + BLAKE3 miscompile verification, Ed25519 signing, and full CLI).
+- [benchmarks/](benchmarks/) — Real deterministic Roc + Idiomatic C (`clang -O3`) benchmark corpus (`sieve_primes`, `tree_alloc`, `nbody`, `hash_mix`) with pinned BLAKE3 stdout digests.
+- [web/index.html](web/index.html) — Read-only "Fill Up the Bar" milestone showcase (auto-fetches live `/snapshot.txt` when served by the coordinator, or opens offline directly via `file://`).
+- [tests/e2e.sh](tests/e2e.sh) — Full end-to-end integration test covering Debug-compiler guard, HTTP coordinator, website endpoints, Ed25519 workers, two-tier trust isolation, private-local repos, Tier-2 promotion, real Roc-vs-C and Roc-vs-Roc paired execution, and swappable milestones.

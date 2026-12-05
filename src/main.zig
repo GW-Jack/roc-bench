@@ -1,0 +1,749 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const crypto = @import("crypto.zig");
+const manifest_mod = @import("manifest.zig");
+const store_mod = @import("store.zig");
+const runner = @import("runner.zig");
+const engine_bridge = @import("engine_bridge.zig");
+const coordinator = @import("coordinator.zig");
+const client = @import("client.zig");
+
+const GlobalOpts = struct {
+    url: ?[]const u8 = null,
+    data_dir: []const u8 = "data",
+    roc_bin: []const u8 = "../roc/zig-out/bin/roc",
+    engine_bin: []const u8 = ".cache/roc-bench-engine",
+    web_dir: []const u8 = "web",
+    allow_debug_compiler: bool = false,
+};
+
+fn writeStdout(io: Io, text: []const u8) void {
+    Io.File.stdout().writeStreamingAll(io, text) catch {};
+}
+
+fn writeStderr(io: Io, text: []const u8) void {
+    Io.File.stderr().writeStreamingAll(io, text) catch {};
+}
+
+fn printHelp(io: Io) void {
+    writeStdout(io,
+        \\roc-bench — Distributed multidimensional Pareto manifold benchmarking for Roc
+        \\
+        \\USAGE:
+        \\  roc-bench [GLOBAL OPTIONS] <command> [args]
+        \\
+        \\GLOBAL OPTIONS:
+        \\  --url <http://host:port>   Coordinator URL (or set ROC_BENCH_URL)
+        \\  --data-dir <dir>           Local state directory [default: data]
+        \\  --roc-bin <path>           Path to ReleaseFast roc binary [default: ../roc/zig-out/bin/roc]
+        \\  --engine-bin <path>        Path to compiled pure-Roc engine [default: .cache/roc-bench-engine]
+        \\  --allow-debug-compiler     Permit Debug roc compiler (correctness testing only)
+        \\
+        \\COMMANDS:
+        \\  coordinator start [--port 8787] [--host 127.0.0.1]
+        \\  gaps                                     Active milestone progress & highest-payoff gaps
+        \\  try [name] [--compiler PATH] [--author U] [--wait]
+        \\  pr list | pr eval <name> [--compiler PATH] | pr approve <id> | pr status <id>
+        \\  compose <idA> <idB> [--compiler PATH]    Register or project PR composition
+        \\  repro <id> --repo <dir> [--pairs 3]      Reproduce interleaved paired A/B locally
+        \\  ask [--for PRESET | --repo NAME]         Query M̂ (dev, arm64-prod, x86-server, mem-tight)
+        \\  profiles [--count 3]                     Synthesize minimum-regret default profiles
+        \\  repo init [--dir .] [--name N] [--with-c-baseline]
+        \\  repo verify [--dir .] [--pairs 3]        Verify determinism, BLAKE3, phase timings & A/A jitter
+        \\  repo submit [--dir .] [--public | --private-local] [--worker NAME]
+        \\  repo list                                List submitted repos with C-ratios & novelty
+        \\  worker init [--name N] [--trust public-signed|self-only|all-cloud-sandbox] [--owner U]
+        \\  worker start [--worker-id ID] [--once | --max-jobs N] [--pairs 3] [--private-repo-dir DIR]
+        \\  worker status                            Show fleet workers, noise grades & Information Gain
+        \\  milestone set <id> <title> <target_x_c>  Swap active community milestone
+        \\  export-snapshot | update-site            Emit bespoke snapshot for read-only website
+        \\
+        \\EXIT CODES:  0=confident/ok   2=collecting   3=canary alert or dominated   1=error
+        \\
+    );
+}
+
+fn findFlagValue(args: []const []const u8, name: []const u8) ?[]const u8 {
+    for (args, 0..) |a, i| {
+        if (std.mem.eql(u8, a, name) and i + 1 < args.len) return args[i + 1];
+    }
+    return null;
+}
+
+fn hasFlag(args: []const []const u8, name: []const u8) bool {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, name)) return true;
+    }
+    return false;
+}
+
+fn queryEngine(
+    gpa: Allocator,
+    io: Io,
+    opts: GlobalOpts,
+    cmd: []const u8,
+    arg1: []const u8,
+    arg2: []const u8,
+) !engine_bridge.EngineResult {
+    if (opts.url) |url| {
+        const payload = try std.fmt.allocPrint(gpa, "CMD|{s}|{s}|{s}\n", .{ cmd, arg1, arg2 });
+        defer gpa.free(payload);
+        const resp = try client.postText(gpa, io, url, "/api/query", payload);
+        return .{ .output = resp.body, .exit_code = resp.exit_code };
+    } else {
+        var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+        defer store.deinit();
+        return engine_bridge.runEngine(gpa, io, opts.engine_bin, &store, cmd, arg1, arg2);
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    // Collect CLI arguments into a clean slice
+    var raw_args: std.ArrayList([]const u8) = .empty;
+    defer raw_args.deinit(gpa);
+    var arg_it = try init.minimal.args.iterateAllocator(gpa);
+    defer arg_it.deinit();
+    _ = arg_it.next(); // program name
+    while (arg_it.next()) |a| try raw_args.append(gpa, a);
+
+    var opts: GlobalOpts = .{};
+    if (init.environ_map.get("ROC_BENCH_URL")) |u| opts.url = u;
+    if (init.environ_map.get("ROC_BIN")) |r| opts.roc_bin = r;
+    if (init.environ_map.get("ROC_BENCH_ENGINE")) |e| opts.engine_bin = e;
+
+    // Strip global flags and collect positional + command-specific args
+    var cmd_args: std.ArrayList([]const u8) = .empty;
+    defer cmd_args.deinit(gpa);
+    var i: usize = 0;
+    while (i < raw_args.items.len) : (i += 1) {
+        const a = raw_args.items[i];
+        if (std.mem.eql(u8, a, "--url") and i + 1 < raw_args.items.len) {
+            opts.url = raw_args.items[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--data-dir") and i + 1 < raw_args.items.len) {
+            opts.data_dir = raw_args.items[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--roc-bin") and i + 1 < raw_args.items.len) {
+            opts.roc_bin = raw_args.items[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--engine-bin") and i + 1 < raw_args.items.len) {
+            opts.engine_bin = raw_args.items[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--web-dir") and i + 1 < raw_args.items.len) {
+            opts.web_dir = raw_args.items[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--allow-debug-compiler")) {
+            opts.allow_debug_compiler = true;
+        } else {
+            try cmd_args.append(gpa, a);
+        }
+    }
+
+    if (cmd_args.items.len == 0) {
+        printHelp(io);
+        return 0;
+    }
+
+    const cmd = cmd_args.items[0];
+    const rest = cmd_args.items[1..];
+
+    if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        printHelp(io);
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // COORDINATOR START
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "coordinator")) {
+        const host = findFlagValue(rest, "--host") orelse "127.0.0.1";
+        const port_s = findFlagValue(rest, "--port") orelse "8787";
+        const port = std.fmt.parseInt(u16, port_s, 10) catch 8787;
+        try coordinator.serve(gpa, io, .{
+            .host = host,
+            .port = port,
+            .data_dir = opts.data_dir,
+            .engine_bin = opts.engine_bin,
+            .web_dir = opts.web_dir,
+            .default_roc_bin = opts.roc_bin,
+        });
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // GAPS / ASK / PROFILES / EXPORT-SNAPSHOT / UPDATE-SITE
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "gaps")) {
+        var er = try queryEngine(gpa, io, opts, "gaps", "", "");
+        defer er.deinit(gpa);
+        writeStdout(io, er.output);
+        return er.exit_code;
+    }
+
+    if (std.mem.eql(u8, cmd, "ask")) {
+        const target = findFlagValue(rest, "--for") orelse findFlagValue(rest, "--repo") orelse "arm64-prod";
+        var er = try queryEngine(gpa, io, opts, "ask", target, "");
+        defer er.deinit(gpa);
+        writeStdout(io, er.output);
+        return er.exit_code;
+    }
+
+    if (std.mem.eql(u8, cmd, "profiles")) {
+        const cnt = findFlagValue(rest, "--count") orelse "3";
+        var er = try queryEngine(gpa, io, opts, "profiles", cnt, "");
+        defer er.deinit(gpa);
+        writeStdout(io, er.output);
+        return er.exit_code;
+    }
+
+    if (std.mem.eql(u8, cmd, "export-snapshot")) {
+        var er = try queryEngine(gpa, io, opts, "export-snapshot", "", "");
+        defer er.deinit(gpa);
+        writeStdout(io, er.output);
+        return er.exit_code;
+    }
+
+    if (std.mem.eql(u8, cmd, "update-site")) {
+        var er = try queryEngine(gpa, io, opts, "export-snapshot", "", "");
+        defer er.deinit(gpa);
+        try Io.Dir.cwd().createDirPath(io, opts.web_dir);
+        const snap_path = try std.fs.path.join(gpa, &.{ opts.web_dir, "snapshot.txt" });
+        defer gpa.free(snap_path);
+        const js_path = try std.fs.path.join(gpa, &.{ opts.web_dir, "snapshot_data.js" });
+        defer gpa.free(js_path);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = snap_path, .data = er.output });
+        const js = try std.fmt.allocPrint(gpa, "window.ROC_BENCH_SNAPSHOT = `\n{s}`;\n", .{er.output});
+        defer gpa.free(js);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = js_path, .data = js });
+        const msg = try std.fmt.allocPrint(gpa, "Updated {s} and {s}\n", .{ snap_path, js_path });
+        defer gpa.free(msg);
+        writeStdout(io, msg);
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // MILESTONE
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "milestone")) {
+        const sub = if (rest.len > 0) rest[0] else "status";
+        if (std.mem.eql(u8, sub, "set") and rest.len >= 4) {
+            const id = rest[1];
+            const title = rest[2];
+            const ratio_s = rest[3];
+            const ratio = std.fmt.parseFloat(f64, ratio_s) catch 1.0;
+            if (opts.url) |url| {
+                const payload = try std.fmt.allocPrint(gpa, "MILESTONE|{s}|{s}|{d:.3}\n", .{ id, title, ratio });
+                defer gpa.free(payload);
+                var resp = try client.postText(gpa, io, url, "/api/milestone/set", payload);
+                defer resp.deinit(gpa);
+                writeStdout(io, resp.body);
+                return resp.exit_code;
+            } else {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                try store.setMilestone(io, id, title, ratio);
+                writeStdout(io, "OK|milestone updated\n");
+                return 0;
+            }
+        } else {
+            var er = try queryEngine(gpa, io, opts, "gaps", "", "");
+            defer er.deinit(gpa);
+            writeStdout(io, er.output);
+            return er.exit_code;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TRY (Unmerged Local Commit -> Tier-1 Cloud / Self-Only)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "try")) {
+        const name = if (rest.len > 0 and !std.mem.startsWith(u8, rest[0], "-")) rest[0] else "try-local";
+        const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
+        const author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev");
+
+        runner.checkCompilerBuildMode(gpa, io, compiler, opts.allow_debug_compiler) catch |err| {
+            if (err == error.DebugCompilerRejected) {
+                writeStderr(io, "error: refusing to submit Debug roc compiler for performance benchmarking.\nBuild with ReleaseFast, or pass --allow-debug-compiler for correctness testing.\n");
+                return 1;
+            }
+            return err;
+        };
+
+        const bin_hash = crypto.blake3FileHex(gpa, io, compiler) catch @as([64]u8, @splat('0'));
+        const payload = try std.fmt.allocPrint(
+            gpa,
+            "VARIANT|{s}|try|tier1|-|{s}|{s}|{s}|-\n",
+            .{ name, author, compiler, &bin_hash },
+        );
+        defer gpa.free(payload);
+
+        var vid_str: []u8 = undefined;
+        if (opts.url) |url| {
+            var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
+            defer resp.deinit(gpa);
+            const trimmed = std.mem.trim(u8, resp.body, " \r\n");
+            if (!std.mem.startsWith(u8, trimmed, "OK|")) {
+                writeStderr(io, resp.body);
+                return 1;
+            }
+            vid_str = try gpa.dupe(u8, trimmed["OK|".len..]);
+        } else {
+            var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+            defer store.deinit();
+            const vid = try store.addVariant(io, name, "try", "tier1", "-", author, compiler, &bin_hash, "-");
+            vid_str = try std.fmt.allocPrint(gpa, "{d}", .{vid});
+        }
+        defer gpa.free(vid_str);
+
+        const out = try std.fmt.allocPrint(
+            gpa,
+            "SUBMITTED TRY: id={s}  name={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
+            .{ vid_str, name, &bin_hash, vid_str },
+        );
+        defer gpa.free(out);
+        writeStdout(io, out);
+
+        if (hasFlag(rest, "--wait")) {
+            var er = try queryEngine(gpa, io, opts, "pr-status", vid_str, "1");
+            defer er.deinit(gpa);
+            writeStdout(io, er.output);
+            return er.exit_code;
+        }
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // PR (list | eval | approve | status)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "pr")) {
+        const sub = if (rest.len > 0) rest[0] else "list";
+        if (std.mem.eql(u8, sub, "list")) {
+            var er = try queryEngine(gpa, io, opts, "pr-list", "", "");
+            defer er.deinit(gpa);
+            writeStdout(io, er.output);
+            return er.exit_code;
+        } else if (std.mem.eql(u8, sub, "status")) {
+            const vid = if (rest.len > 1) rest[1] else "1";
+            var er = try queryEngine(gpa, io, opts, "pr-status", vid, "0");
+            defer er.deinit(gpa);
+            writeStdout(io, er.output);
+            return er.exit_code;
+        } else if (std.mem.eql(u8, sub, "eval")) {
+            const name = if (rest.len > 1) rest[1] else "pr-unnamed";
+            const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
+            const author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev");
+            const trust = if (hasFlag(rest, "--approve")) "tier2" else "tier1";
+            const bin_hash = crypto.blake3FileHex(gpa, io, compiler) catch @as([64]u8, @splat('0'));
+
+            // Sign binary digest if approved
+            var sig_str: []u8 = try gpa.dupe(u8, "-");
+            defer gpa.free(sig_str);
+            if (hasFlag(rest, "--approve")) {
+                const kp = crypto.generateKeyPair(io);
+                const sig = try crypto.signHex(&kp.secret_hex, &bin_hash);
+                gpa.free(sig_str);
+                sig_str = try gpa.dupe(u8, &sig);
+            }
+
+            const payload = try std.fmt.allocPrint(
+                gpa,
+                "VARIANT|{s}|pr|{s}|-|{s}|{s}|{s}|{s}\n",
+                .{ name, trust, author, compiler, &bin_hash, sig_str },
+            );
+            defer gpa.free(payload);
+
+            if (opts.url) |url| {
+                var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
+                defer resp.deinit(gpa);
+                writeStdout(io, resp.body);
+                return resp.exit_code;
+            } else {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                const vid = try store.addVariant(io, name, "pr", trust, "-", author, compiler, &bin_hash, sig_str);
+                const m = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
+                defer gpa.free(m);
+                writeStdout(io, m);
+                return 0;
+            }
+        } else if (std.mem.eql(u8, sub, "approve")) {
+            const vid_s = if (rest.len > 1) rest[1] else "1";
+            const kp = crypto.generateKeyPair(io);
+            const sig = try crypto.signHex(&kp.secret_hex, vid_s);
+            if (opts.url) |url| {
+                const payload = try std.fmt.allocPrint(gpa, "APPROVE|{s}|{s}\n", .{ vid_s, &sig });
+                defer gpa.free(payload);
+                var resp = try client.postText(gpa, io, url, "/api/variants/approve", payload);
+                defer resp.deinit(gpa);
+                writeStdout(io, resp.body);
+                return resp.exit_code;
+            } else {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                const vid = std.fmt.parseInt(u64, vid_s, 10) catch 0;
+                const ok = try store.approveVariant(io, vid, &sig);
+                writeStdout(io, if (ok) "OK|approved\n" else "ERR|variant_not_found\n");
+                return if (ok) 0 else 1;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // COMPOSE
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "compose")) {
+        if (rest.len < 2) {
+            writeStderr(io, "usage: roc-bench compose <idA> <idB> [--compiler PATH]\n");
+            return 1;
+        }
+        const a_id = rest[0];
+        const b_id = rest[1];
+        if (findFlagValue(rest, "--compiler")) |comp_bin| {
+            const cname = findFlagValue(rest, "--name") orelse try std.fmt.allocPrint(gpa, "comp({s}+{s})", .{ a_id, b_id });
+            const parents = try std.fmt.allocPrint(gpa, "{s},{s}", .{ a_id, b_id });
+            defer gpa.free(parents);
+            const bin_hash = crypto.blake3FileHex(gpa, io, comp_bin) catch @as([64]u8, @splat('0'));
+            const payload = try std.fmt.allocPrint(gpa, "VARIANT|{s}|comp|tier2|{s}|roc|{s}|{s}|-\n", .{ cname, parents, comp_bin, &bin_hash });
+            defer gpa.free(payload);
+            if (opts.url) |url| {
+                var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
+                defer resp.deinit(gpa);
+                writeStdout(io, resp.body);
+                return resp.exit_code;
+            } else {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                const vid = try store.addVariant(io, cname, "comp", "tier2", parents, "roc", comp_bin, &bin_hash, "-");
+                const m = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
+                defer gpa.free(m);
+                writeStdout(io, m);
+                return 0;
+            }
+        }
+        var er = try queryEngine(gpa, io, opts, "compose", a_id, b_id);
+        defer er.deinit(gpa);
+        writeStdout(io, er.output);
+        return er.exit_code;
+    }
+
+    // -------------------------------------------------------------------------
+    // REPRO (Local Interleaved Paired A/B Reproduction)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "repro")) {
+        const repo_dir = findFlagValue(rest, "--repo") orelse ".";
+        const cand_bin = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
+        const pairs_s = findFlagValue(rest, "--pairs") orelse "3";
+        const pairs = std.fmt.parseInt(u64, pairs_s, 10) catch 3;
+
+        try runner.checkCompilerBuildMode(gpa, io, cand_bin, opts.allow_debug_compiler);
+        var m = try manifest_mod.loadFromDir(gpa, io, repo_dir);
+        defer m.deinit(gpa);
+
+        const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, opts.roc_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro");
+        const out = try std.fmt.allocPrint(
+            gpa,
+            "REPRO:        repo={s}  pairs={d}\nSTDOUT_B3:    {s}\nLOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}\n",
+            .{ m.name, pairs, &res.stdout_blake3, res.y_fe, res.y_cg, res.y_rt, res.y_rss },
+        );
+        defer gpa.free(out);
+        writeStdout(io, out);
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // REPO (init | verify | submit | list)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "repo")) {
+        const sub = if (rest.len > 0) rest[0] else "list";
+        if (std.mem.eql(u8, sub, "list")) {
+            var er = try queryEngine(gpa, io, opts, "repo-list", "", "");
+            defer er.deinit(gpa);
+            writeStdout(io, er.output);
+            return er.exit_code;
+        } else if (std.mem.eql(u8, sub, "init")) {
+            const dir = findFlagValue(rest, "--dir") orelse ".";
+            const name = findFlagValue(rest, "--name") orelse "my-roc-bench";
+            const with_c = hasFlag(rest, "--with-c-baseline");
+            try manifest_mod.scaffold(gpa, io, dir, name, with_c);
+            const msg = try std.fmt.allocPrint(gpa, "Scaffolded {s}/roc-bench.roc (c_baseline={})\n\nnext:\n  roc-bench repo verify --dir {s}\n", .{ dir, with_c, dir });
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+            return 0;
+        } else if (std.mem.eql(u8, sub, "verify")) {
+            const dir = findFlagValue(rest, "--dir") orelse ".";
+            const pairs_s = findFlagValue(rest, "--pairs") orelse "3";
+            const pairs = std.fmt.parseInt(u64, pairs_s, 10) catch 3;
+
+            runner.checkCompilerBuildMode(gpa, io, opts.roc_bin, opts.allow_debug_compiler) catch |err| {
+                if (err == error.DebugCompilerRejected) {
+                    writeStderr(io, "error: refusing to verify performance with a Debug roc compiler. Pass --allow-debug-compiler for correctness verification.\n");
+                    return 1;
+                }
+                return err;
+            };
+
+            var m = try manifest_mod.loadFromDir(gpa, io, dir);
+            defer m.deinit(gpa);
+
+            const aa = try runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify");
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "REPO VERIFY:  {s} ({s})\nBUILD + RUN:  OK ({d} interleaved A/A pairs)\nDETERMINISM:  OK (stdout blake3={s})\nA/A DRIFT:    |y_rt|={d:.4}  |y_rss|={d:.4}\n",
+                .{ m.name, m.archetype, pairs, &aa.stdout_blake3, @abs(aa.y_rt), @abs(aa.y_rss) },
+            );
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+
+            if (m.c_baseline != null) {
+                const vsc = try runner.runInterleavedVsC(gpa, io, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify-c");
+                const cmsg = try std.fmt.allocPrint(
+                    gpa,
+                    "C BASELINE:   OK (stdout matches Roc blake3! log(Roc/C): rt={d:.4}, rss={d:.4})\n",
+                    .{ vsc.y_rt, vsc.y_rss },
+                );
+                defer gpa.free(cmsg);
+                writeStdout(io, cmsg);
+            }
+            writeStdout(io, "\nnext:\n  roc-bench repo submit --dir " );
+            writeStdout(io, dir);
+            writeStdout(io, "\n");
+            return 0;
+        } else if (std.mem.eql(u8, sub, "submit")) {
+            const dir = findFlagValue(rest, "--dir") orelse ".";
+            const is_private = hasFlag(rest, "--private-local");
+            const owner_wk = findFlagValue(rest, "--worker") orelse "";
+            var m = try manifest_mod.loadFromDir(gpa, io, dir);
+            defer m.deinit(gpa);
+
+            const vis = if (is_private) "private" else "public";
+            const src_field = if (is_private) "private-local" else dir;
+            const has_c: u8 = if (m.c_baseline != null) 1 else 0;
+            const payload = try std.fmt.allocPrint(
+                gpa,
+                "REPO|{s}|{s}|{s}|1.000|{d}|{s}|{s}\n",
+                .{ m.name, m.archetype, vis, has_c, owner_wk, src_field },
+            );
+            defer gpa.free(payload);
+
+            if (opts.url) |url| {
+                var resp = try client.postText(gpa, io, url, "/api/repos/register", payload);
+                defer resp.deinit(gpa);
+                writeStdout(io, "REPO SUBMITTED: ");
+                writeStdout(io, m.name);
+                writeStdout(io, " (");
+                writeStdout(io, vis);
+                writeStdout(io, ")\nRESPONSE:       ");
+                writeStdout(io, resp.body);
+                return resp.exit_code;
+            } else {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                const rid = try store.addRepo(io, m.name, m.archetype, vis, 1.0, m.c_baseline != null, owner_wk, src_field);
+                const msg = try std.fmt.allocPrint(gpa, "REPO SUBMITTED: {s} (id={d}, {s})\n", .{ m.name, rid, vis });
+                defer gpa.free(msg);
+                writeStdout(io, msg);
+                return 0;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // WORKER (init | start | status)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "worker")) {
+        const sub = if (rest.len > 0) rest[0] else "status";
+        if (std.mem.eql(u8, sub, "status")) {
+            var er = try queryEngine(gpa, io, opts, "worker-status", "", "");
+            defer er.deinit(gpa);
+            writeStdout(io, er.output);
+            return er.exit_code;
+        } else if (std.mem.eql(u8, sub, "init")) {
+            const name = findFlagValue(rest, "--name") orelse "local-worker";
+            const trust = findFlagValue(rest, "--trust") orelse "public-signed";
+            const owner = findFlagValue(rest, "--owner") orelse (init.environ_map.get("USER") orelse "dev");
+            const arch = runner.detectArchId();
+            const kp = crypto.generateKeyPair(io);
+
+            const payload = try std.fmt.allocPrint(
+                gpa,
+                "WORKER|{s}|{d}|{s}|{s}|{s}\n",
+                .{ name, arch, trust, owner, &kp.public_hex },
+            );
+            defer gpa.free(payload);
+
+            var wid_str: []u8 = undefined;
+            if (opts.url) |url| {
+                var resp = try client.postText(gpa, io, url, "/api/workers/register", payload);
+                defer resp.deinit(gpa);
+                const trimmed = std.mem.trim(u8, resp.body, " \r\n");
+                if (!std.mem.startsWith(u8, trimmed, "OK|")) {
+                    writeStderr(io, resp.body);
+                    return 1;
+                }
+                wid_str = try gpa.dupe(u8, trimmed["OK|".len..]);
+            } else {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                const wid = try store.addWorker(io, name, arch, trust, owner, &kp.public_hex);
+                wid_str = try std.fmt.allocPrint(gpa, "{d}", .{wid});
+            }
+            defer gpa.free(wid_str);
+
+            // Save worker identity file if --config requested
+            if (findFlagValue(rest, "--config")) |cfg_path| {
+                const cfg_txt = try std.fmt.allocPrint(
+                    gpa,
+                    "WORKER_ID={s}\nNAME={s}\nARCH={d}\nTRUST={s}\nOWNER={s}\nPUBKEY={s}\nSECRET={s}\n",
+                    .{ wid_str, name, arch, trust, owner, &kp.public_hex, &kp.secret_hex },
+                );
+                defer gpa.free(cfg_txt);
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = cfg_txt });
+            }
+
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "WORKER REGISTERED: id={s}  name={s}  arch={d}  trust={s}\nED25519 PUBKEY:    {s}\n\nnext:\n  roc-bench worker start --worker-id {s} --once\n",
+                .{ wid_str, name, arch, trust, &kp.public_hex, wid_str },
+            );
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+            return 0;
+        } else if (std.mem.eql(u8, sub, "start")) {
+            const url = opts.url orelse {
+                writeStderr(io, "error: worker start requires --url http://host:port (or ROC_BENCH_URL)\n");
+                return 1;
+            };
+            const wid_str = findFlagValue(rest, "--worker-id") orelse "0";
+            const max_jobs: u64 = if (hasFlag(rest, "--once"))
+                1
+            else
+                std.fmt.parseInt(u64, findFlagValue(rest, "--max-jobs") orelse "1", 10) catch 1;
+            const pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "2", 10) catch 2;
+            const priv_dir = findFlagValue(rest, "--private-repo-dir");
+
+            var completed: u64 = 0;
+            while (completed < max_jobs) : (completed += 1) {
+                const poll_payload = try std.fmt.allocPrint(gpa, "POLL|{s}\n", .{wid_str});
+                defer gpa.free(poll_payload);
+                var poll_resp = try client.postText(gpa, io, url, "/api/jobs/poll", poll_payload);
+                defer poll_resp.deinit(gpa);
+                const line = std.mem.trim(u8, poll_resp.body, " \r\n");
+
+                if (!std.mem.startsWith(u8, line, "JOB|")) {
+                    const m = try std.fmt.allocPrint(gpa, "worker[{s}]: {s}\n", .{ wid_str, line });
+                    defer gpa.free(m);
+                    writeStdout(io, m);
+                    break;
+                }
+
+                // JOB|lease_id|x|x_ref|p|is_aa|is_c_ref|reason|x_bin|ref_bin|repo_path|repo_name|x_sig|x_hash
+                var it = std.mem.splitScalar(u8, line, '|');
+                _ = it.next(); // JOB
+                const lid = it.next() orelse "0";
+                const x_s = it.next() orelse "0";
+                const xref_s = it.next() orelse "0";
+                const p_s = it.next() orelse "0";
+                const is_aa = std.mem.eql(u8, it.next() orelse "0", "1");
+                const is_c_ref = std.mem.eql(u8, it.next() orelse "0", "1");
+                const reason = it.next() orelse "active";
+                const x_bin = it.next() orelse opts.roc_bin;
+                const ref_bin = it.next() orelse opts.roc_bin;
+                const raw_repo_path = it.next() orelse ".";
+                const repo_name = it.next() orelse "repo";
+                _ = it.next(); // x_sig
+                const expected_bin_hash = it.next() orelse "-";
+
+                const repo_path = if (std.mem.eql(u8, raw_repo_path, "private-local"))
+                    (priv_dir orelse {
+                        writeStderr(io, "error: private-local job assigned but --private-repo-dir not set\n");
+                        return 1;
+                    })
+                else
+                    raw_repo_path;
+
+                const status_msg = try std.fmt.allocPrint(
+                    gpa,
+                    "worker[{s}]: lease={s} ({s}) x={s} ref={s} repo={s} (aa={}, c_ref={})\n",
+                    .{ wid_str, lid, reason, x_s, xref_s, repo_name, is_aa, is_c_ref },
+                );
+                defer gpa.free(status_msg);
+                writeStdout(io, status_msg);
+
+                // Verify compiler binary integrity if digest pinned
+                if (expected_bin_hash.len == 64) {
+                    const actual_hash = try crypto.blake3FileHex(gpa, io, x_bin);
+                    if (!std.mem.eql(u8, &actual_hash, expected_bin_hash)) {
+                        writeStderr(io, "error: compiler binary BLAKE3 mismatch — refusing to execute!\n");
+                        return 1;
+                    }
+                }
+
+                try runner.checkCompilerBuildMode(gpa, io, x_bin, opts.allow_debug_compiler);
+
+                var m = try manifest_mod.loadFromDir(gpa, io, repo_path);
+                defer m.deinit(gpa);
+
+                const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-w{s}-l{s}", .{ wid_str, lid });
+                defer gpa.free(scratch);
+
+                const pair_res = if (is_c_ref)
+                    runner.runInterleavedVsC(gpa, io, x_bin, repo_path, m, pairs, scratch)
+                else
+                    runner.runInterleavedRocPair(gpa, io, x_bin, ref_bin, repo_path, m, pairs, scratch);
+
+                if (pair_res) |pr| {
+                    const sub_payload = try std.fmt.allocPrint(
+                        gpa,
+                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}\n",
+                        .{
+                            lid, x_s, xref_s, p_s, wid_str,
+                            pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss,
+                            @as(u8, if (is_c_ref) 1 else 0),
+                            &pr.stdout_blake3,
+                        },
+                    );
+                    defer gpa.free(sub_payload);
+                    var sub_resp = try client.postText(gpa, io, url, "/api/jobs/submit", sub_payload);
+                    defer sub_resp.deinit(gpa);
+                    const done_msg = try std.fmt.allocPrint(
+                        gpa,
+                        "worker[{s}]: uploaded lease={s} y_fe={d:.4} y_cg={d:.4} y_rt={d:.4} y_rss={d:.4} ({s})\n",
+                        .{ wid_str, lid, pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss, std.mem.trim(u8, sub_resp.body, " \r\n") },
+                    );
+                    defer gpa.free(done_msg);
+                    writeStdout(io, done_msg);
+                } else |err| {
+                    if (err == error.Miscompile) {
+                        const mc_payload = try std.fmt.allocPrint(
+                            gpa,
+                            "MISCOMPILE|{s}|{s}|{s}|{s}|stdout blake3 verification failed\n",
+                            .{ lid, x_s, p_s, wid_str },
+                        );
+                        defer gpa.free(mc_payload);
+                        var mc_resp = try client.postText(gpa, io, url, "/api/jobs/miscompile", mc_payload);
+                        defer mc_resp.deinit(gpa);
+                        writeStderr(io, "worker: MISCOMPILE detected and reported to coordinator!\n");
+                        return 3;
+                    }
+                    return err;
+                }
+            }
+            return 0;
+        }
+    }
+
+    const err_msg = try std.fmt.allocPrint(gpa, "error: unknown command '{s}'. Run `roc-bench help`.\n", .{cmd});
+    defer gpa.free(err_msg);
+    writeStderr(io, err_msg);
+    return 1;
+}
+
+test {
+    _ = crypto;
+    _ = manifest_mod;
+    _ = runner;
+}

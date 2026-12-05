@@ -7,3 +7,6 @@ zig-out/
 a.out
 /sim/manifold_sim
 /tmp/
+/data/
+benchmarks/*/bench_c/bench_c
+tests/.tmp/

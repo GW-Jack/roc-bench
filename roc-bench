@@ -4,50 +4,50 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROC_BIN="${ROC_BIN:-$ROOT/../roc/zig-out/bin/roc}"
 CACHE_DIR="$ROOT/.cache"
-CLI_BIN="$CACHE_DIR/roc-bench-bin"
+ENGINE_BIN="$CACHE_DIR/roc-bench-engine"
+ZIG_BIN="$ROOT/zig-out/bin/roc-bench"
 
 mkdir -p "$CACHE_DIR"
 
-needs_build=0
-if [ ! -x "$CLI_BIN" ]; then
-    needs_build=1
+# Optional synthetic demo mode: `./roc-bench sim-demo <cmd>`
+if [ "${1:-}" = "sim-demo" ]; then
+    shift
+    CLI_BIN="$CACHE_DIR/roc-bench-sim-cli"
+    if [ ! -x "$CLI_BIN" ] || [ "$ROOT/cli.roc" -nt "$CLI_BIN" ]; then
+        "$ROC_BIN" build --no-cache --opt=speed --output="$CLI_BIN" "$ROOT/cli.roc" >&2
+    fi
+    TMP_OUT="$(mktemp)"
+    trap 'rm -f "$TMP_OUT"' EXIT
+    printf '%s\n' "$*" | "$CLI_BIN" > "$TMP_OUT"
+    EXIT_LINE="$(grep '^__EXIT__:' "$TMP_OUT" | tail -n 1 || true)"
+    grep -v '^__EXIT__:' "$TMP_OUT" || true
+    if [ -n "$EXIT_LINE" ]; then exit "${EXIT_LINE#__EXIT__:}"; fi
+    exit 0
+fi
+
+# Build pure-Roc manifold engine if needed
+if [ ! -x "$ENGINE_BIN" ] || [ "$ROOT/engine.roc" -nt "$ENGINE_BIN" ]; then
+    echo "Building pure-Roc Pareto manifold engine..." >&2
+    "$ROC_BIN" build --no-cache --opt=speed --output="$ENGINE_BIN" "$ROOT/engine.roc" >&2
+fi
+
+# Build native Zig runtime if needed
+needs_zig=0
+if [ ! -x "$ZIG_BIN" ]; then
+    needs_zig=1
 else
-    for f in "$ROOT/cli.roc" "$ROOT"/sim/*.roc; do
-        if [ "$f" -nt "$CLI_BIN" ]; then
-            needs_build=1
+    for f in "$ROOT/build.zig" "$ROOT"/src/*.zig; do
+        if [ "$f" -nt "$ZIG_BIN" ]; then
+            needs_zig=1
             break
         fi
     done
 fi
-
-if [ "$needs_build" -eq 1 ]; then
-    echo "Building roc-bench CLI from pure Roc sources..." >&2
-    "$ROC_BIN" build --no-cache --opt=speed --output="$CLI_BIN" "$ROOT/cli.roc" >&2
+if [ "$needs_zig" -eq 1 ]; then
+    echo "Building native Zig roc-bench runtime..." >&2
+    zig build --build-file "$ROOT/build.zig" -Doptimize=ReleaseFast >&2
 fi
 
-if [ "${1:-}" = "update-site" ]; then
-    SNAP_FILE="$ROOT/web/snapshot.txt"
-    JS_FILE="$ROOT/web/snapshot_data.js"
-    mkdir -p "$ROOT/web"
-    printf '%s\n' "export-snapshot" | "$CLI_BIN" | grep -v '^__EXIT__:' > "$SNAP_FILE"
-    {
-        printf 'window.ROC_BENCH_SNAPSHOT = `\n'
-        cat "$SNAP_FILE"
-        printf '`;\n'
-    } > "$JS_FILE"
-    echo "Updated $SNAP_FILE and $JS_FILE from live Roc Pareto manifold estimator."
-    exit 0
-fi
-
-TMP_OUT="$(mktemp)"
-trap 'rm -f "$TMP_OUT"' EXIT
-
-printf '%s\n' "$*" | "$CLI_BIN" > "$TMP_OUT"
-EXIT_LINE="$(grep '^__EXIT__:' "$TMP_OUT" | tail -n 1 || true)"
-grep -v '^__EXIT__:' "$TMP_OUT" || true
-
-if [ -n "$EXIT_LINE" ]; then
-    EXIT_CODE="${EXIT_LINE#__EXIT__:}"
-    exit "$EXIT_CODE"
-fi
-exit 0
+export ROC_BIN
+export ROC_BENCH_ENGINE="$ENGINE_BIN"
+exec "$ZIG_BIN" "$@"

@@ -823,7 +823,7 @@
   <script src="./snapshot_data.js"></script>
   <script>
     function parseSnapshot(text) {
-      const data = { milestone: null, regret: null, axes: [], prs: [], repos: [], workers: [], profiles: [] };
+      const data = { milestone: null, regret: null, axes: [], prs: [], repos: [], workers: [], profiles: [], events: [] };
       const lines = (text || "").trim().split(/\r?\n/);
       for (const raw of lines) {
         const line = raw.trim();
@@ -865,12 +865,14 @@
           });
         } else if (tag === "PROFILE") {
           data.profiles.push({ id: parseInt(p[1], 10), name: p[2] });
+        } else if (tag === "EVENT") {
+          data.events.push({ ts: p[1], kind: p[2], msg: p.slice(3).join("|") });
         }
       }
       return data;
     }
 
-    const snap = parseSnapshot(window.ROC_BENCH_SNAPSHOT || "");
+    let snap = parseSnapshot(window.ROC_BENCH_SNAPSHOT || "");
     let activeMs = "m3";
     let selectedPrIds = new Set(snap.prs.filter(p => p.verdict === "EXPANSION" && !p.canary).map(p => p.id));
     let repoFilter = "all";
@@ -974,13 +976,11 @@
         controls.appendChild(btn);
       }
 
-      // Axis sub-bars
-      const hasGlobal = selectedPrIds.has(34);
-      const hasNiche = selectedPrIds.has(35);
-      axesGrid.innerHTML = snap.axes.map((ax, i) => {
-        const showGhost = hasGlobal || (hasNiche && (i === 0 || i === 2 || i === 3));
-        const gPct = showGhost ? ax.ghostPct : ax.solidPct;
-        const pRatio = showGhost ? ax.preview : ax.main;
+      // Axis sub-bars (dynamically reflect any selected open PRs!)
+      const hasAnySelected = selectedPrIds.size > 0;
+      axesGrid.innerHTML = snap.axes.map(ax => {
+        const gPct = hasAnySelected ? ax.ghostPct : ax.solidPct;
+        const pRatio = hasAnySelected ? ax.preview : ax.main;
         const beats = ax.main <= 1.00;
         return `
           <div class="axis-box">
@@ -1017,7 +1017,11 @@
       if (bestWorker) {
         items.push(`<div class="tick-item"><strong>TOP FLEET NODE</strong> ${bestWorker.name} (${bestWorker.arch}, Grade ${bestWorker.grade}) delivered ${bestWorker.infoGain.toFixed(1)} info gain</div>`);
       }
-      document.getElementById("live-ticker").innerHTML = items.join("");
+      for (const ev of snap.events.slice(-3).reverse()) {
+        const cls = ev.kind === "MISCOMPILE" ? "canary" : ev.kind === "APPROVE" ? "win" : "";
+        items.push(`<div class="tick-item ${cls}"><strong>${ev.kind}</strong> ${ev.msg}</div>`);
+      }
+      document.getElementById("live-ticker").innerHTML = items.slice(0, 4).join("");
     }
 
     function renderPillars() {
@@ -1172,12 +1176,34 @@
       };
     });
 
-    if (snap.milestone) {
+    function renderAll() {
+      if (!snap.milestone) return;
       renderHeader();
       renderHero();
       renderTicker();
       renderPillars();
       renderRepos();
+    }
+
+    renderAll();
+
+    // When served over HTTP by `roc-bench coordinator start`, auto-refresh from live `/snapshot.txt`
+    if (window.location.protocol.startsWith("http")) {
+      const refreshLive = async () => {
+        try {
+          const r = await fetch("/snapshot.txt", { cache: "no-store" });
+          if (!r.ok) return;
+          const txt = await r.text();
+          if (!txt.includes("FORMAT|roc-bench-snapshot-v1")) return;
+          snap = parseSnapshot(txt);
+          if (selectedPrIds.size === 0) {
+            selectedPrIds = new Set(snap.prs.filter(p => p.verdict === "EXPANSION" && !p.canary).map(p => p.id));
+          }
+          renderAll();
+        } catch (_) {}
+      };
+      refreshLive();
+      setInterval(refreshLive, 8000);
     }
   </script>
 </body>

@@ -15,6 +15,11 @@ Scheduler :: [].{
 	## expected manifold variance reduction + canary confirmation value per unit repo cost.
 	select_job : Estimator, World, List(U64), List(F64), U64, U64, F64, Rng -> (Job, Rng)
 	select_job = |est, w, active_variants, frontier_rel, m, cand_start, canary_beta, rng| {
+		select_job_with_costs(est, w.repo_cost, active_variants, frontier_rel, m, cand_start, canary_beta, rng)
+	}
+
+	select_job_with_costs : Estimator, List(F64), List(U64), List(F64), U64, U64, F64, Rng -> (Job, Rng)
+	select_job_with_costs = |est, repo_cost, active_variants, frontier_rel, m, cand_start, canary_beta, rng| {
 		d = est.latent_dim
 		p_cnt = est.num_repos
 		m_cnt = est.num_machines
@@ -32,7 +37,7 @@ Scheduler :: [].{
 				cov_off = x * d * d
 
 				for p in 0.U64..<p_cnt {
-					cost = Math.get_f64(w.repo_cost, p).max(0.25)
+					cost = Math.get_f64(repo_cost, p).max(0.25)
 
 					# Exact Sherman-Morrison trace(Delta Sigma_z(x)) across all K metrics observed in one run
 					var $trace_red = 0.0
