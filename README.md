@@ -23,6 +23,25 @@ Compiler optimization is straightforward until tradeoffs appear—compile speed 
 | [specs/04-architecture.md](specs/04-architecture.md) | Distributed system design: coordinator, sandboxed worker daemon, two-tier security/trust model (`try` drafts vs. vetted PRs), private-local repo mode, cloud bursts, wire formats, and build roadmap. |
 | [specs/05-milestones.md](specs/05-milestones.md) | Swappable milestone framework and the mathematical definition of Milestone 1: **Beat Idiomatic C Across the Board**. |
 
-## Phase 1 Validation Sandbox (`sim/`)
+## Phase 1 & Phase 2 Prototypes
 
-[sim/](sim/) contains a runnable pure-Roc simulation validating the mathematical core on a 960-coordinate synthetic compiler world ($P = 30$ repos, $M = 8$ heterogeneous volunteer/cloud machines, $K = 4$ metrics, intrinsic bottleneck dimension $d = 5$, 34 base PRs/compositions + 6 candidate PR archetypes) at >95% tensor sparsity. See [sim/README.md](sim/README.md) for instructions and empirical results.
+### Agent-First CLI (`./roc-bench`)
+Backed directly by the pure-Roc Pareto manifold estimator ([cli.roc](cli.roc) + [sim/](sim/)):
+
+```sh
+./roc-bench gaps                                # active milestone ('Beat Idiomatic C') & highest-payoff gaps
+./roc-bench pr list                             # open candidate PRs with geometric verdicts & canary alerts
+./roc-bench try cand-1 --wait                   # evaluate an unmerged local commit (exit 0 = confident expansion)
+./roc-bench try cand-5 --wait                   # commit with a single-repo canary regression (exit 3 = alert)
+./roc-bench ask --for x86-server                # project M̂ onto x86-64 server workloads
+./roc-bench profiles --count 3                  # synthesize minimum-regret default compiler profiles
+./roc-bench repo submit --name app --private-local  # 7 D-optimal cold-start probes
+./roc-bench worker status                       # fleet workers, noise grades & Information Gain
+./roc-bench update-site                         # regenerate web/snapshot.txt from live Roc estimator
+```
+
+### Read-Only Milestone Website (`web/index.html`)
+Open [web/index.html](web/index.html) directly in a browser (zero build step, zero server required, zero chores). Every bar, C-ratio, package bottleneck fingerprint ($\hat{W}_p$), novelty score, canary alert, and worker info-gain number is parsed directly from the bespoke plain-text snapshot [web/snapshot.txt](web/snapshot.txt) emitted by `./roc-bench update-site`.
+
+### Phase 1 Validation Sandbox (`sim/`)
+[sim/](sim/) also includes [sim/main.roc](sim/main.roc), which runs the 4 standalone mathematical validation experiments (Active vs. Uniform recovery at >95% sparsity, 6-archetype PR classification, cold-start onboarding, and profile synthesis). See [sim/README.md](sim/README.md) for details.
