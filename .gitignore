@@ -9,4 +9,7 @@ a.out
 /tmp/
 /data/
 benchmarks/*/bench_c/bench_c
+benchmarks/**/c_idiomatic_bin
+benchmarks/**/c_tuned_bin
+**/.upstream/
 tests/.tmp/

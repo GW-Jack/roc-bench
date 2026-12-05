@@ -61,9 +61,9 @@ echo "=== 5. Register two workers (volunteer public-signed + cloud all-cloud-san
 "$RB" --url "$URL" worker init --name cloud-sandbox --trust all-cloud-sandbox --owner jack --config "$DATA_DIR/w1.cfg"
 
 echo "=== 6. Submit 2 public C-baselined repos + 1 private-local repo ==="
-"$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/sieve_primes" --public
-"$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/hash_mix" --public
-"$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/tree_alloc" --private-local --worker cloud-sandbox
+"$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/beat_c/collatz_400k" --public
+"$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/beat_c/sieve_2m" --public
+"$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/beat_c/binary_trees" --private-local --worker cloud-sandbox
 
 echo "=== 7. Submit unmerged Tier-1 try commit ==="
 "$RB" --url "$URL" --allow-debug-compiler try try-opt-experiment --compiler "$ROC_BIN" --author jack
@@ -77,10 +77,10 @@ echo "$OUT_VOL" | grep -q "IDLE|no_eligible_variants_for_trust_public-signed"
 echo "PASS: Two-tier trust isolation verified (volunteer-node never received Tier-1 try or private repo)"
 
 echo "=== 9. Verify cloud-sandbox executes private-local repo + Tier-1 try commit ==="
-# 3 A/A + 1 private tree_alloc C-baseline + 2 Tier-1 try paired runs
-OUT_CLOUD="$("$RB" --url "$URL" --allow-debug-compiler worker start --worker-id 1 --max-jobs 6 --pairs 1 --private-repo-dir "$ROOT/benchmarks/tree_alloc")"
+# 3 A/A + 1 private binary_trees C-baseline + 2 Tier-1 try paired runs
+OUT_CLOUD="$("$RB" --url "$URL" --allow-debug-compiler worker start --worker-id 1 --max-jobs 6 --pairs 1 --private-repo-dir "$ROOT/benchmarks/beat_c/binary_trees")"
 echo "$OUT_CLOUD"
-echo "$OUT_CLOUD" | grep -q "repo=tree_alloc"
+echo "$OUT_CLOUD" | grep -q "repo=binary_trees"
 echo "$OUT_CLOUD" | grep -q "x=1"
 echo "PASS: cloud-sandbox executed both private-local repo and Tier-1 try commit"
 

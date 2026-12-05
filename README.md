@@ -44,10 +44,12 @@ zig build test
 ./roc-bench --url http://127.0.0.1:8787 worker init --name my-m5 --trust public-signed
 ./roc-bench --url http://127.0.0.1:8787 worker init --name cloud-x86 --trust all-cloud-sandbox
 
-# Verify & submit real Roc + Idiomatic C benchmarks (or private-local proprietary repos)
-./roc-bench repo verify --dir benchmarks/sieve_primes
-./roc-bench --url http://127.0.0.1:8787 repo submit --dir benchmarks/sieve_primes --public
-./roc-bench --url http://127.0.0.1:8787 repo submit --dir benchmarks/tree_alloc --private-local --worker cloud-x86
+# Verify & submit real benchmark suites (Beat-C, 17-app, Game Boy emulators, Exercism, Concave, compile-time)
+./roc-bench suite list
+./roc-bench suite verify --suite beat-c
+./roc-bench suite verify --suite gameboy
+./roc-bench --url http://127.0.0.1:8787 suite submit --suite beat-c
+./roc-bench --url http://127.0.0.1:8787 repo submit --dir benchmarks/beat_c/binary_trees --private-local --worker cloud-x86
 
 # Test an unmerged local compiler build (Tier-1 isolated from other volunteers)
 ./roc-bench --url http://127.0.0.1:8787 try my-opt-pass --compiler /path/to/releasefast/roc --wait
@@ -64,6 +66,12 @@ zig build test
 ### 4. Repository Layout
 - [engine.roc](engine.roc) & [sim/](sim/) — Pure-Roc mathematical core (Student-$t_4$ A/A EM, conic $W \ge 0$ IRLS, Empirical-Bayes canary residuals, Chebyshev Pareto manifold, 5D Halton QMC hypervolume, ROPE PR classifier, Sherman-Morrison in-flight active scheduler, Beat Idiomatic C milestone engine, and standalone 4-experiment validation suite [sim/main.roc](sim/main.roc)).
 - [src/](src/) & [build.zig](build.zig) — Native Zig 0.17 runtime (`coordinator`, bespoke HTTP wire API, append-only log store, `roc-bench.roc` parser, sandboxed interleaved A/B runner with `roc build --timings` + `clang -O3` + BLAKE3 miscompile verification, Ed25519 signing, and full CLI).
-- [benchmarks/](benchmarks/) — Real deterministic Roc + Idiomatic C (`clang -O3`) benchmark corpus (`sieve_primes`, `tree_alloc`, `nbody`, `hash_mix`) with pinned BLAKE3 stdout digests.
+- [benchmarks/](benchmarks/) — Real deterministic Roc benchmark suites (153 total manifests across 7 suites):
+  - `beat-c` (16 apps): Full Beat-C Campaign scaled workloads (`collatz_400k`, `list_sum_200m`, `aoc_parse_960k`, `dict_800k`, `json_to_str_2m`, `sort_2m`, `nbody_f64`, `matmul_f64`, `dec_finance`, `binary_trees`, `bytecode_vm`, `sha256_4mb`, `json_parse_100k`, `closure_pipe`, `sieve_2m`, `dijkstra_512`) paired with both `IdiomaticC` (`clang -O3`) and `TunedC` (`clang -O3 -march=native -flto`) baselines, perturbed-input anti-CTFE checks, and clean libc host (`benchmarks/platform/`).
+  - `suite-17` (1 + 16 apps): `sort_property` (with `benchmarks/platform_alloc/` in-place allocation verification) completing the 17-app native suite alongside the 16 Beat-C workloads.
+  - `gameboy` (2 emulators): Headless, zero-SDL, deterministic DMG benchmarks for both [RocBoy](https://github.com/D35P4C1T0/rocboy) (MIT) and [roc-ngb-emu](https://github.com/ricardo-valero/roc-ngb-emu) (fetched on demand at pinned commit + minimal Roc 0.1.0 patch), both running the open-source 32 KiB `BenchRom.roc` exercising SM83 CPU, CB opcodes, WRAM, VRAM tiles/map, 16 animated OAM sprites, PPU scanlines, Timer, and APU.
+  - `exercism` (15 flagship) + `exercism-full` (114 additional = 129 total): MIT-licensed self-contained [exercism/roc](https://github.com/exercism/roc) exercises verified via `roc test --no-cache --opt=speed`.
+  - `compile-time` (2 suites): `all_syntax_modules` (12-module frontend dependency graph) and `all_syntax_single` (single-file syntax/type-checker stress) via `roc check --no-cache`.
+  - `concave` (3 real-world packages): [GW-Jack/concave](https://github.com/GW-Jack/concave) multi-module pure-Roc packages (`analytics`, `monitor`, `auth`) fetched at pinned commit.
 - [web/index.html](web/index.html) — Read-only "Fill Up the Bar" milestone showcase (auto-fetches live `/snapshot.txt` when served by the coordinator, or opens offline directly via `file://`).
 - [tests/e2e.sh](tests/e2e.sh) — Full end-to-end integration test covering Debug-compiler guard, HTTP coordinator, website endpoints, Ed25519 workers, two-tier trust isolation, private-local repos, Tier-2 promotion, real Roc-vs-C and Roc-vs-Roc paired execution, and swappable milestones.

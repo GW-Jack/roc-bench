@@ -1,0 +1,123 @@
+diff --git a/package/Cartridge/Header.roc b/package/Cartridge/Header.roc
+index 6e9147a..9cbf82c 100644
+--- a/package/Cartridge/Header.roc
++++ b/package/Cartridge/Header.roc
+@@ -330,8 +330,8 @@ map_checksum : List(U8), List(U8) -> Try([ValidChecksum(U8)], [InvalidChecksum(U
+ map_checksum = |value, data| {
+ 	exp = value.get(0)?
+ 	actual = actual_checksum(data)
+-	match U8.compare(exp, actual) {
+-		EQ => Ok(ValidChecksum(actual))
++	match U8.order_relative_to(exp, actual) {
++		Same => Ok(ValidChecksum(actual))
+ 		_ => Err(InvalidChecksum(actual))
+ 	}
+ }
+diff --git a/package/Cpu/Instruction.roc b/package/Cpu/Instruction.roc
+index d2011e2..bbda4c8 100644
+--- a/package/Cpu/Instruction.roc
++++ b/package/Cpu/Instruction.roc
+@@ -2,13 +2,14 @@
+ # https://www.pastraiser.com/cpu/gameboy/gameboy_opcodes.html
+ # https://gbdev.io/gb-opcodes/optables/
+ 
++import /Cpu/Register
+ import /Cpu/Register/Status
+ 
+ # Structural copies of Status.Member / Register.Type8 / Register.Type16: the
+ # nightly compiler cannot yet reference nested types through subdirectory
+ # imports (works for root-level modules only). Values still flow into the
+ # nominal types at call sites. Swap back to the qualified names once fixed.
+-Condition : [Always, Status([Zero, Subtract, HalfCarry, Carry], Bool)]
++Condition : [Always, Status(Status.Member, Bool)]
+ 
+ check_condition : Condition, U8 -> Bool
+ check_condition = |condition, flag|
+@@ -19,8 +20,8 @@ check_condition = |condition, flag|
+ 
+ AddressingMode : [
+ 	Immediate,
+-	Direct8([Accumulator, Status, B, C, D, E, H, L]),
+-	Direct16([ProgramCounter, StackPointer, AccumulatorStatus, BC, DE, HL]),
++	Direct8(Register.Type8),
++	Direct16(Register.Type16),
+ 	Indirect([C, BC, DE, HL, HLPostDecrement, HLPostIncrement, Word8Operand, Word16Operand]),
+ ]
+ 
+diff --git a/package/Cpu/Register.roc b/package/Cpu/Register.roc
+index 775b8fc..7fbb6e4 100644
+--- a/package/Cpu/Register.roc
++++ b/package/Cpu/Register.roc
+@@ -15,8 +15,32 @@ Register := {
+ 	h : U8,
+ 	l : U8,
+ }.{
+-	Type8 := [Accumulator, Status, B, C, D, E, H, L]
+-	Type16 := [ProgramCounter, StackPointer, AccumulatorStatus, BC, DE, HL]
++	Type8 := [Accumulator, Status, B, C, D, E, H, L].{
++		is_eq : Type8, Type8 -> Bool
++		is_eq = |a, b| match (a, b) {
++			(Accumulator, Accumulator) => True
++			(Status, Status) => True
++			(B, B) => True
++			(C, C) => True
++			(D, D) => True
++			(E, E) => True
++			(H, H) => True
++			(L, L) => True
++			_ => False
++		}
++	}
++	Type16 := [ProgramCounter, StackPointer, AccumulatorStatus, BC, DE, HL].{
++		is_eq : Type16, Type16 -> Bool
++		is_eq = |a, b| match (a, b) {
++			(ProgramCounter, ProgramCounter) => True
++			(StackPointer, StackPointer) => True
++			(AccumulatorStatus, AccumulatorStatus) => True
++			(BC, BC) => True
++			(DE, DE) => True
++			(HL, HL) => True
++			_ => False
++		}
++	}
+ 
+ 	# DMG post-boot values (no boot ROM)
+ 	init : {} -> Register
+diff --git a/package/Cpu/Register/Status.roc b/package/Cpu/Register/Status.roc
+index 94e4f25..60d7603 100644
+--- a/package/Cpu/Register/Status.roc
++++ b/package/Cpu/Register/Status.roc
+@@ -1,4 +1,4 @@
+-import /Bit exposing [Bit]
++import /Bit
+ 
+ Status :: [].{
+ 
+diff --git a/package/Ppu.roc b/package/Ppu.roc
+index aa9839f..2f0d1de 100644
+--- a/package/Ppu.roc
++++ b/package/Ppu.roc
+@@ -199,9 +199,9 @@ Ppu := {
+ 	tile_color : Bus, U8, U8, U16, U16 -> U8
+ 	tile_color = |bus, lcdc, map_mask, px, py| {
+ 		map_base = if lcdc.bitwise_and(map_mask) != 0x00 {
+-			0x9C00
++			0x9C00.U16
+ 		} else {
+-			0x9800
++			0x9800.U16
+ 		}
+ 		tile_index = bus.read(map_base.plus(py.shr_zf_wrap(3).shl_wrap(5)).plus(px.shr_zf_wrap(3)))
+ 		row = py.bitwise_and(0x07)
+@@ -360,9 +360,9 @@ Ppu := {
+ 	cgb_tile_pixel : Bus, U8, U8, U16, U16 -> { color : U8, pal : U8, priority : U8 }
+ 	cgb_tile_pixel = |bus, lcdc, map_mask, px, py| {
+ 		map_base = if lcdc.bitwise_and(map_mask) != 0x00 {
+-			0x9C00
++			0x9C00.U16
+ 		} else {
+-			0x9800
++			0x9800.U16
+ 		}
+ 		entry_addr = map_base.plus(py.shr_zf_wrap(3).shl_wrap(5)).plus(px.shr_zf_wrap(3))
+ 		tile_index = Bus.read_vram(bus, 0, entry_addr)

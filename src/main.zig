@@ -53,6 +53,9 @@ fn printHelp(io: Io) void {
         \\  repo verify [--dir .] [--pairs 3]        Verify determinism, BLAKE3, phase timings & A/A jitter
         \\  repo submit [--dir .] [--public | --private-local] [--worker NAME]
         \\  repo list                                List submitted repos with C-ratios & novelty
+        \\  suite list [--root benchmarks] [--suite S] [--filter Q]
+        \\  suite verify [--root benchmarks] [--suite S] [--filter Q] [--pairs 2]
+        \\  suite submit [--root benchmarks] [--suite S] [--filter Q]
         \\  worker init [--name N] [--trust public-signed|self-only|all-cloud-sandbox] [--owner U]
         \\  worker start [--worker-id ID] [--once | --max-jobs N] [--pairs 3] [--private-repo-dir DIR]
         \\  worker status                            Show fleet workers, noise grades & Information Gain
@@ -76,6 +79,52 @@ fn hasFlag(args: []const []const u8, name: []const u8) bool {
         if (std.mem.eql(u8, a, name)) return true;
     }
     return false;
+}
+
+fn discoverBenchDirs(gpa: Allocator, io: Io, root: []const u8) ![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (dirs.items) |d| gpa.free(d);
+        dirs.deinit(gpa);
+    }
+    var root_dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer root_dir.close(io);
+    var walker = try root_dir.walk(gpa);
+    defer walker.deinit();
+
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.eql(u8, entry.basename, "roc-bench.roc")) continue;
+        if (std.mem.indexOf(u8, entry.path, ".upstream") != null) continue;
+        if (std.mem.indexOf(u8, entry.path, ".git") != null) continue;
+        const rel_dir = std.fs.path.dirname(entry.path) orelse "";
+        const full_dir = if (rel_dir.len == 0)
+            try gpa.dupe(u8, root)
+        else
+            try std.fs.path.join(gpa, &.{ root, rel_dir });
+        try dirs.append(gpa, full_dir);
+    }
+
+    const slice = try dirs.toOwnedSlice(gpa);
+    std.mem.sort([]const u8, slice, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return slice;
+}
+
+fn manifestMatchesFilter(m: manifest_mod.Manifest, suite_filter: ?[]const u8, substr_filter: ?[]const u8) bool {
+    if (suite_filter) |sf| {
+        if (!std.mem.eql(u8, m.suite, sf)) return false;
+    }
+    if (substr_filter) |qf| {
+        if (std.mem.indexOf(u8, m.name, qf) == null and
+            std.mem.indexOf(u8, m.archetype, qf) == null and
+            std.mem.indexOf(u8, m.suite, qf) == null)
+            return false;
+    }
+    return true;
 }
 
 fn queryEngine(
@@ -490,25 +539,38 @@ pub fn main(init: std.process.Init) !u8 {
             defer m.deinit(gpa);
 
             const aa = try runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify");
+            const perturb_s: []const u8 = if (aa.perturbed_ok) "OK (input-sensitive)" else "n/a";
             const msg = try std.fmt.allocPrint(
                 gpa,
-                "REPO VERIFY:  {s} ({s})\nBUILD + RUN:  OK ({d} interleaved A/A pairs)\nDETERMINISM:  OK (stdout blake3={s})\nA/A DRIFT:    |y_rt|={d:.4}  |y_rss|={d:.4}\n",
-                .{ m.name, m.archetype, pairs, &aa.stdout_blake3, @abs(aa.y_rt), @abs(aa.y_rss) },
+                "REPO VERIFY:  {s}  [suite={s} mode={s} archetype={s}]\nBUILD + RUN:  OK ({d} interleaved A/A pairs)\nDETERMINISM:  OK (stdout blake3={s})\nPERTURBED:    {s}\nA/A DRIFT:    |y_fe|={d:.4}  |y_rt|={d:.4}  |y_rss|={d:.4}\n",
+                .{ m.name, m.suite, m.mode, m.archetype, pairs, &aa.stdout_blake3, perturb_s, @abs(aa.y_fe), @abs(aa.y_rt), @abs(aa.y_rss) },
             );
             defer gpa.free(msg);
             writeStdout(io, msg);
 
             if (m.c_baseline != null) {
                 const vsc = try runner.runInterleavedVsC(gpa, io, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify-c");
+                const agree_s: []const u8 = if (vsc.agreed_via_tol) "tol" else "exact";
                 const cmsg = try std.fmt.allocPrint(
                     gpa,
-                    "C BASELINE:   OK (stdout matches Roc blake3! log(Roc/C): rt={d:.4}, rss={d:.4})\n",
-                    .{ vsc.y_rt, vsc.y_rss },
+                    "C IDIOMATIC:  OK (agree={s}, perturbed={}, log(Roc/C): rt={d:.4}, rss={d:.4})\n",
+                    .{ agree_s, vsc.perturbed_ok, vsc.y_rt, vsc.y_rss },
                 );
                 defer gpa.free(cmsg);
                 writeStdout(io, cmsg);
             }
-            writeStdout(io, "\nnext:\n  roc-bench repo submit --dir " );
+            if (m.c_tuned) |ct| {
+                const vst = try runner.runInterleavedVsCBaseline(gpa, io, opts.roc_bin, dir, m, ct, pairs, "/tmp/roc-bench-verify-ct");
+                const agree_s: []const u8 = if (vst.agreed_via_tol) "tol" else "exact";
+                const ctmsg = try std.fmt.allocPrint(
+                    gpa,
+                    "C TUNED:      OK (agree={s}, perturbed={}, log(Roc/C-tuned): rt={d:.4}, rss={d:.4})\n",
+                    .{ agree_s, vst.perturbed_ok, vst.y_rt, vst.y_rss },
+                );
+                defer gpa.free(ctmsg);
+                writeStdout(io, ctmsg);
+            }
+            writeStdout(io, "\nnext:\n  roc-bench repo submit --dir ");
             writeStdout(io, dir);
             writeStdout(io, "\n");
             return 0;
@@ -548,6 +610,160 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, msg);
                 return 0;
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE (list | verify | submit)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "suite")) {
+        const sub = if (rest.len > 0) rest[0] else "list";
+        const root = findFlagValue(rest, "--root") orelse "benchmarks";
+        const suite_filter = findFlagValue(rest, "--suite");
+        const substr_filter = findFlagValue(rest, "--filter");
+
+        const dirs = try discoverBenchDirs(gpa, io, root);
+        defer {
+            for (dirs) |d| gpa.free(d);
+            gpa.free(dirs);
+        }
+
+        if (std.mem.eql(u8, sub, "list")) {
+            writeStdout(io, "NAME                  SUITE         MODE   ARCHETYPE      C_BASE     DIR\n");
+            var count: usize = 0;
+            for (dirs) |d| {
+                var m = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                defer m.deinit(gpa);
+                if (!manifestMatchesFilter(m, suite_filter, substr_filter)) continue;
+                const c_label: []const u8 = if (m.c_baseline != null and m.c_tuned != null)
+                    "idio+tuned"
+                else if (m.c_baseline != null)
+                    "idio"
+                else
+                    "none";
+                const line = try std.fmt.allocPrint(
+                    gpa,
+                    "{s:<21} {s:<13} {s:<6} {s:<14} {s:<10} {s}\n",
+                    .{ m.name, m.suite, m.mode, m.archetype, c_label, d },
+                );
+                defer gpa.free(line);
+                writeStdout(io, line);
+                count += 1;
+            }
+            const foot = try std.fmt.allocPrint(gpa, "\nTOTAL: {d} benchmark(s)\n", .{count});
+            defer gpa.free(foot);
+            writeStdout(io, foot);
+            return 0;
+        } else if (std.mem.eql(u8, sub, "verify")) {
+            const pairs_s = findFlagValue(rest, "--pairs") orelse "1";
+            const pairs = std.fmt.parseInt(u64, pairs_s, 10) catch 1;
+
+            runner.checkCompilerBuildMode(gpa, io, opts.roc_bin, opts.allow_debug_compiler) catch |err| {
+                if (err == error.DebugCompilerRejected) {
+                    writeStderr(io, "error: refusing to verify with a Debug roc compiler. Pass --allow-debug-compiler for correctness verification.\n");
+                    return 1;
+                }
+                return err;
+            };
+
+            var passed: usize = 0;
+            var failed: usize = 0;
+            writeStdout(io, "NAME                  SUITE         MODE   STATUS   AGREE   PERTURB  BLAKE3_PREFIX\n");
+            for (dirs) |d| {
+                var m = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                defer m.deinit(gpa);
+                if (!manifestMatchesFilter(m, suite_filter, substr_filter)) continue;
+
+                const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-sv-{s}", .{m.name});
+                defer gpa.free(scratch);
+                const aa = runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, d, m, pairs, scratch) catch |err| {
+                    const fline = try std.fmt.allocPrint(gpa, "{s:<21} {s:<13} {s:<6} FAIL({s})\n", .{ m.name, m.suite, m.mode, @errorName(err) });
+                    defer gpa.free(fline);
+                    writeStdout(io, fline);
+                    failed += 1;
+                    continue;
+                };
+
+                var agree_s: []const u8 = "exact";
+                var pert_ok = aa.perturbed_ok;
+                var c_ok = true;
+                if (m.c_baseline != null) {
+                    const cscratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-svc-{s}", .{m.name});
+                    defer gpa.free(cscratch);
+                    if (runner.runInterleavedVsC(gpa, io, opts.roc_bin, d, m, pairs, cscratch)) |vsc| {
+                        if (vsc.agreed_via_tol) agree_s = "tol";
+                        pert_ok = pert_ok or vsc.perturbed_ok;
+                    } else |err| {
+                        const fline = try std.fmt.allocPrint(gpa, "{s:<21} {s:<13} {s:<6} FAIL_C({s})\n", .{ m.name, m.suite, m.mode, @errorName(err) });
+                        defer gpa.free(fline);
+                        writeStdout(io, fline);
+                        failed += 1;
+                        c_ok = false;
+                    }
+                }
+                if (c_ok and m.c_tuned != null) {
+                    const tscratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-svt-{s}", .{m.name});
+                    defer gpa.free(tscratch);
+                    if (runner.runInterleavedVsCBaseline(gpa, io, opts.roc_bin, d, m, m.c_tuned.?, 1, tscratch)) |vst| {
+                        if (vst.agreed_via_tol) agree_s = "tol";
+                    } else |err| {
+                        const fline = try std.fmt.allocPrint(gpa, "{s:<21} {s:<13} {s:<6} FAIL_CT({s})\n", .{ m.name, m.suite, m.mode, @errorName(err) });
+                        defer gpa.free(fline);
+                        writeStdout(io, fline);
+                        failed += 1;
+                        c_ok = false;
+                    }
+                }
+                if (!c_ok) continue;
+
+                const p_s: []const u8 = if (pert_ok) "yes" else "n/a";
+                const oline = try std.fmt.allocPrint(
+                    gpa,
+                    "{s:<21} {s:<13} {s:<6} OK       {s:<7} {s:<8} {s}\n",
+                    .{ m.name, m.suite, m.mode, agree_s, p_s, aa.stdout_blake3[0..16] },
+                );
+                defer gpa.free(oline);
+                writeStdout(io, oline);
+                passed += 1;
+            }
+            const summary = try std.fmt.allocPrint(gpa, "\nSUITE VERIFY: {d} passed, {d} failed\n", .{ passed, failed });
+            defer gpa.free(summary);
+            writeStdout(io, summary);
+            return if (failed == 0) 0 else 1;
+        } else if (std.mem.eql(u8, sub, "submit")) {
+            var submitted: usize = 0;
+            for (dirs) |d| {
+                var m = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                defer m.deinit(gpa);
+                if (!manifestMatchesFilter(m, suite_filter, substr_filter)) continue;
+                const has_c: u8 = if (m.c_baseline != null) 1 else 0;
+                const payload = try std.fmt.allocPrint(
+                    gpa,
+                    "REPO|{s}|{s}|public|1.000|{d}||{s}\n",
+                    .{ m.name, m.archetype, has_c, d },
+                );
+                defer gpa.free(payload);
+
+                if (opts.url) |url| {
+                    var resp = try client.postText(gpa, io, url, "/api/repos/register", payload);
+                    defer resp.deinit(gpa);
+                    const msg = try std.fmt.allocPrint(gpa, "SUBMITTED: {s:<21} ({s}) -> {s}", .{ m.name, m.suite, resp.body });
+                    defer gpa.free(msg);
+                    writeStdout(io, msg);
+                } else {
+                    var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                    defer store.deinit();
+                    const rid = try store.addRepo(io, m.name, m.archetype, "public", 1.0, m.c_baseline != null, "", d);
+                    const msg = try std.fmt.allocPrint(gpa, "SUBMITTED: {s:<21} ({s}) -> id={d}\n", .{ m.name, m.suite, rid });
+                    defer gpa.free(msg);
+                    writeStdout(io, msg);
+                }
+                submitted += 1;
+            }
+            const foot = try std.fmt.allocPrint(gpa, "\nSUITE SUBMIT: {d} repo(s) registered\n", .{submitted});
+            defer gpa.free(foot);
+            writeStdout(io, foot);
+            return 0;
         }
     }
 
