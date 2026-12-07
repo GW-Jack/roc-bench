@@ -55,12 +55,23 @@ CRefObs : {
 ObsMeta : {
 	x : U64,
 	x_ref : U64,
+	p : U64,
 	y_fe : F64,
 	y_cg : F64,
 	y_rt : F64,
 	y_rss : F64,
 	y_text : F64,
 	same_code : Bool,
+}
+
+pad_right : Str, U64 -> Str
+pad_right = |s, width| {
+	len = Str.count_utf8_bytes(s)
+	if len >= width {
+		s
+	} else {
+		Str.concat(s, Str.repeat(" ", width - len))
+	}
 }
 
 RegimeInfo : {
@@ -340,6 +351,7 @@ main! = || {
 							$obs_meta = $obs_meta.append({
 								x: x,
 								x_ref: x_ref,
+								p: p,
 								y_fe: y0,
 								y_cg: y1,
 								y_rt: y2,
@@ -707,46 +719,53 @@ main! = || {
 		launch2 = arch2_c.max(target_log + 0.16)
 		launch_mem = mem_c.max(target_log + 0.15)
 
-		prev0 = arch0_c + Math.get_f64(est.z_mean, $best_prev * d + 2).min(0.0)
-		prev1 = arch1_c + Math.get_f64(est.z_mean, $best_prev * d + 3).min(0.0)
-		prev2 = arch2_c + (0.7 * Math.get_f64(est.z_mean, $best_prev * d + 2) + 0.3 * Math.get_f64(est.z_mean, $best_prev * d + 4)).min(0.0)
-		prev_mem = mem_c + Math.get_f64(est.z_mean, $best_prev * d + 4).min(0.0)
-
-		ax_rows = [
-			{ name: "ARM64 Mac Runtime", launch: Math.exp(launch0), main: Math.exp(arch0_c), prev: Math.exp(prev0), solid: axis_fill_against(arch0_c, launch0, target_log), ghost: axis_fill_against(prev0, launch0, target_log) },
-			{ name: "x86-64 Linux Runtime", launch: Math.exp(launch1), main: Math.exp(arch1_c), prev: Math.exp(prev1), solid: axis_fill_against(arch1_c, launch1, target_log), ghost: axis_fill_against(prev1, launch1, target_log) },
-			{ name: "ARM64 Server Runtime", launch: Math.exp(launch2), main: Math.exp(arch2_c), prev: Math.exp(prev2), solid: axis_fill_against(arch2_c, launch2, target_log), ghost: axis_fill_against(prev2, launch2, target_log) },
-			{ name: "Peak Memory / ARC", launch: Math.exp(launch_mem), main: Math.exp(mem_c), prev: Math.exp(prev_mem), solid: axis_fill_against(mem_c, launch_mem, target_log), ghost: axis_fill_against(prev_mem, launch_mem, target_log) },
-		]
-
-		# Per-repo telemetry
+		# Per-repo telemetry (using FULL model prediction W*z + res_mean, and tracking C-baselined repos cleanly)
 		var $repo_rows = []
 		var $beats_main_cnt = 0.U64
 		var $beats_prev_cnt = 0.U64
+		var $c_repos_cnt = 0.U64
 		var $sum_cov_main = 0.0
 		var $sum_cov_prev = 0.0
 		var $cert_cnt = 0.U64
+		var $sum_prev_rt_delta = 0.0
+		var $sum_prev_rss_delta = 0.0
 
 		for r in $repos {
 			cnt_p = Math.get_f64($c_cnt_p, r.id)
 			log_main_p = if cnt_p > 0.0 { Math.get_f64($c_rt_sum_p, r.id) / cnt_p } else { global_c_rt }
 			c_rt = World.coord(r.id, 0, 2, m_cnt, k_cnt)
-			prev_delta = if $best_prev > 0 { Math.dot(est.w_est, c_rt * d, est.z_mean, $best_prev * d, d).min(0.0) } else { 0.0 }
-			log_prev_p = log_main_p + prev_delta
+			c_rss = World.coord(r.id, 0, 3, m_cnt, k_cnt)
+			prev_rt_pred = if $best_prev > 0 {
+				(Math.dot(est.w_est, c_rt * d, est.z_mean, $best_prev * d, d)
+					+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 2)).min(0.0)
+			} else {
+				0.0
+			}
+			prev_rss_pred = if $best_prev > 0 {
+				(Math.dot(est.w_est, c_rss * d, est.z_mean, $best_prev * d, d)
+					+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 3)).min(0.0)
+			} else {
+				0.0
+			}
+			log_prev_p = log_main_p + prev_rt_pred
 
 			std_p = if cnt_p > 0.0 { 0.025 / cnt_p.sqrt() } else { 0.06 }
-			p_beats_m = approx_norm_cdf((target_log - log_main_p) / std_p)
-			p_beats_p = approx_norm_cdf((target_log - log_prev_p) / std_p)
-			$sum_cov_main = $sum_cov_main + p_beats_m
-			$sum_cov_prev = $sum_cov_prev + p_beats_p
-
-			bm = log_main_p <= target_log
-			bp = log_prev_p <= target_log
-			if bm {
-				$beats_main_cnt = $beats_main_cnt + 1
-			}
-			if bp {
-				$beats_prev_cnt = $beats_prev_cnt + 1
+			p_beats_m = if r.has_c { approx_norm_cdf((target_log - log_main_p) / std_p) } else { 0.0 }
+			p_beats_p = if r.has_c { approx_norm_cdf((target_log - log_prev_p) / std_p) } else { 0.0 }
+			bm = r.has_c and log_main_p <= target_log
+			bp = r.has_c and log_prev_p <= target_log
+			if r.has_c {
+				$c_repos_cnt = $c_repos_cnt + 1
+				$sum_cov_main = $sum_cov_main + p_beats_m
+				$sum_cov_prev = $sum_cov_prev + p_beats_p
+				$sum_prev_rt_delta = $sum_prev_rt_delta + prev_rt_pred
+				$sum_prev_rss_delta = $sum_prev_rss_delta + prev_rss_pred
+				if bm {
+					$beats_main_cnt = $beats_main_cnt + 1
+				}
+				if bp {
+					$beats_prev_cnt = $beats_prev_cnt + 1
+				}
 			}
 			if cnt_p > 0.0 {
 				$cert_cnt = $cert_cnt + 1
@@ -783,6 +802,7 @@ main! = || {
 				name: r.name,
 				archetype: r.archetype,
 				vis: r.vis,
+				has_c: r.has_c,
 				main_vs_c: Math.exp(log_main_p),
 				prev_vs_c: Math.exp(log_prev_p),
 				beats_prob: p_beats_m,
@@ -794,32 +814,53 @@ main! = || {
 			})
 		}
 
+		# Update axis previews using full per-repo W*z + res_mean geomean across C-baselined repos
+		c_denom = if $c_repos_cnt > 0 { $c_repos_cnt.to_f64() } else { 1.0 }
+		mean_rt_delta = if $c_repos_cnt > 0 { $sum_prev_rt_delta / c_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 2).min(0.0) }
+		mean_rss_delta = if $c_repos_cnt > 0 { $sum_prev_rss_delta / c_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 4).min(0.0) }
+		prev0_full = arch0_c + mean_rt_delta.min(Math.get_f64(est.z_mean, $best_prev * d + 2).min(0.0))
+		prev1_full = arch1_c + Math.get_f64(est.z_mean, $best_prev * d + 3).min(0.0)
+		prev2_full = arch2_c + mean_rt_delta.min(0.0)
+		prev_mem_full = mem_c + mean_rss_delta.min(Math.get_f64(est.z_mean, $best_prev * d + 4).min(0.0))
+
+		ax_rows_full = [
+			{ name: "ARM64 Mac Runtime", launch: Math.exp(launch0), main: Math.exp(arch0_c), prev: Math.exp(prev0_full), solid: axis_fill_against(arch0_c, launch0, target_log), ghost: axis_fill_against(prev0_full, launch0, target_log) },
+			{ name: "x86-64 Linux Runtime", launch: Math.exp(launch1), main: Math.exp(arch1_c), prev: Math.exp(prev1_full), solid: axis_fill_against(arch1_c, launch1, target_log), ghost: axis_fill_against(prev1_full, launch1, target_log) },
+			{ name: "ARM64 Server Runtime", launch: Math.exp(launch2), main: Math.exp(arch2_c), prev: Math.exp(prev2_full), solid: axis_fill_against(arch2_c, launch2, target_log), ghost: axis_fill_against(prev2_full, launch2, target_log) },
+			{ name: "Peak Memory / ARC", launch: Math.exp(launch_mem), main: Math.exp(mem_c), prev: Math.exp(prev_mem_full), solid: axis_fill_against(mem_c, launch_mem, target_log), ghost: axis_fill_against(prev_mem_full, launch_mem, target_log) },
+		]
+
 		var $ax_s_sum = 0.0
 		var $ax_g_sum = 0.0
-		for ax in ax_rows {
+		for ax in ax_rows_full {
 			$ax_s_sum = $ax_s_sum + ax.solid
 			$ax_g_sum = $ax_g_sum + ax.ghost
 		}
-		solid_fill = (0.60 * ($ax_s_sum / 4.0) + 0.40 * ($sum_cov_main / p_cnt.to_f64())).max(0.0).min(1.0)
-		ghost_fill = (0.60 * ($ax_g_sum / 4.0) + 0.40 * ($sum_cov_prev / p_cnt.to_f64())).max(solid_fill).min(1.0)
+		solid_fill = (0.60 * ($ax_s_sum / 4.0) + 0.40 * ($sum_cov_main / c_denom)).max(0.0).min(1.0)
+		ghost_fill = (0.60 * ($ax_g_sum / 4.0) + 0.40 * ($sum_cov_prev / c_denom)).max(solid_fill).min(1.0)
 		cert_pct = ($cert_cnt.to_f64() / p_cnt.to_f64()).max(0.0).min(1.0)
 
+		var $all_variants = []
+		for v in $variants {
+			$all_variants = $all_variants.append(v.id)
+		}
+
 		if $cmd == "gaps" {
-			q_dev = Manifold.query_manifold(est.z_mean, $base_set, d, [0.45, 0.45, 0.04, 0.03, 0.03], utopia)
-			q_arm = Manifold.query_manifold(est.z_mean, $base_set, d, [0.04, 0.04, 0.52, 0.05, 0.35], utopia)
-			q_x86 = Manifold.query_manifold(est.z_mean, $base_set, d, [0.04, 0.04, 0.05, 0.55, 0.32], utopia)
+			q_dev = Manifold.query_manifold(est.z_mean, $all_variants, d, [0.45, 0.45, 0.04, 0.03, 0.03], utopia)
+			q_arm = Manifold.query_manifold(est.z_mean, $all_variants, d, [0.04, 0.04, 0.52, 0.05, 0.35], utopia)
+			q_x86 = Manifold.query_manifold(est.z_mean, $all_variants, d, [0.04, 0.04, 0.05, 0.55, 0.32], utopia)
 
 			var $lines = [
 				"MILESTONE:    ${$ms_title} (${$ms_id}, target <= ${Format.fmt2($ms_target_ratio)}x C)",
 				"PROGRESS:     ${Format.bar(solid_fill, 24)} ${Format.fmt1_pct_unsigned(solid_fill)} solid (main)  |  ${Format.fmt1_pct_unsigned(ghost_fill)} w/ open PRs",
-				"BEATING C:    ${$beats_main_cnt.to_str()}/${p_cnt.to_str()} repos on main  (${$beats_prev_cnt.to_str()}/${p_cnt.to_str()} w/ open PRs)  |  C-baseline coverage: ${Format.fmt1_pct_unsigned(cert_pct)}",
+				"BEATING C:    ${$beats_main_cnt.to_str()}/${$c_repos_cnt.to_str()} C-baselined repos on main  (${$beats_prev_cnt.to_str()}/${$c_repos_cnt.to_str()} w/ open PRs)  |  C-baseline coverage: ${Format.fmt1_pct_unsigned(cert_pct)}",
 				"DATA:         ${$obs.len().to_str()} paired Roc runs, ${$c_obs.len().to_str()} Roc-vs-C anchor runs, ${$workers.len().to_str()} workers, ${$variants.len().to_str()} variants",
 				"",
 				"AXIS PROGRESS VS IDIOMATIC C:",
 			]
-			for ax in ax_rows {
+			for ax in ax_rows_full {
 				st = if ax.main <= $ms_target_ratio { "BEATS TARGET" } else { "gap ${Format.fmt2(ax.main - $ms_target_ratio)}x" }
-				$lines = $lines.append("  ${ax.name}: ${Format.fmt2(ax.main)}x C  (preview ${Format.fmt2(ax.prev)}x C)  ${Format.bar(ax.solid, 16)} ${Format.fmt1_pct_unsigned(ax.solid)}  [${st}]")
+				$lines = $lines.append("  ${pad_right(ax.name, 22)} ${Format.fmt2(ax.main)}x C  (preview ${Format.fmt2(ax.prev)}x C)  ${Format.bar(ax.solid, 16)} ${Format.fmt1_pct_unsigned(ax.solid)}  [${st}]")
 			}
 			$lines = $lines.append("")
 			$lines = $lines.append("HIGHEST REGRET ON MAIN (relative to estimated manifold M̂):")
@@ -848,7 +889,7 @@ main! = || {
 					Err(_) => { code: 0, label: "BOUNDARY", detail: "" }
 				}
 				can = if rep.canary_alert { "ALERT ${rname($repos, rep.canary_repo)} ${Math.fmt_pct(rep.canary_delta)}" } else { "none" }
-				$lines = $lines.append("  ${vr.id.to_str()}  | ${vr.name} | ${vr.kind} | ${vr.trust} | ${ri.label} | ${Format.class_str(rep.classification)} | ${Math.fmt3(rep.p_expands)}  | +${Math.fmt3(rep.mean_delta_hv)} | ${can}")
+				$lines = $lines.append("  ${pad_right(vr.id.to_str(), 2)} | ${pad_right(vr.name, 26)} | ${pad_right(vr.kind, 4)} | ${pad_right(vr.trust, 5)} | ${pad_right(ri.label, 12)} | ${pad_right(Format.class_str(rep.classification), 9)} | ${Math.fmt3(rep.p_expands)}  | +${Math.fmt3(rep.mean_delta_hv)} | ${can}")
 			}
 			$lines = $lines.append("")
 			$lines = $lines.append("next:")
@@ -921,6 +962,35 @@ main! = || {
 					zm = Math.get_f64(est.z_mean, cid * d + j)
 					zs = Math.get_f64(est.z_cov, cid * d * d + j * d + j).max(0.0).sqrt()
 					$lines = $lines.append("  ${Format.factor_name(j)}  ${Math.fmt_pct(zm)} +/- ${Format.fmt1_pct_unsigned(zs)}")
+				}
+				# Per-repo measured breakdown for compiler engineers
+				var $has_repo_obs = False
+				for r in $repos {
+					var $rcnt = 0.U64
+					var $s_rt = 0.0
+					var $s_rss = 0.0
+					var $s_txt = 0.0
+					var $s_cg = 0.0
+					for om in $obs_meta {
+						if om.x == cid and om.x_ref != cid and om.p == r.id {
+							$rcnt = $rcnt + 1
+							$s_rt = $s_rt + om.y_rt
+							$s_rss = $s_rss + om.y_rss
+							$s_txt = $s_txt + om.y_text
+							$s_cg = $s_cg + om.y_cg
+						}
+					}
+					if $rcnt > 0 {
+						if !$has_repo_obs {
+							$lines = $lines.append("")
+							$lines = $lines.append("PER-REPO MEASURED DELTAS (mean vs main):")
+							$lines = $lines.append("  REPO                   | RUNS | RT       | RSS      | .TEXT    | CODEGEN")
+							$lines = $lines.append("  -----------------------+------+----------+----------+----------+---------")
+							$has_repo_obs = True
+						}
+						rf = $rcnt.to_f64()
+						$lines = $lines.append("  ${pad_right(r.name, 22)} | ${pad_right($rcnt.to_str(), 4)} | ${pad_right(Math.fmt_pct($s_rt / rf), 8)} | ${pad_right(Math.fmt_pct($s_rss / rf), 8)} | ${pad_right(Math.fmt_pct($s_txt / rf), 8)} | ${Math.fmt_pct($s_cg / rf)}")
+					}
 				}
 				$lines = $lines.append("")
 				if rep.canary_alert {
@@ -1035,12 +1105,14 @@ main! = || {
 			print_and_exit!($lines, 0)
 		} else if $cmd == "repo-list" {
 			var $lines = [
-				"BENCHMARK CORPUS (${$beats_main_cnt.to_str()}/${p_cnt.to_str()} beating target ${Format.fmt2($ms_target_ratio)}x C):",
-				"  ID | REPO                   | ARCHETYPE    | VIS     | MAIN vs C | FRONTIER | NOVELTY | CANARY",
-				"  ---+------------------------+--------------+---------+-----------+----------+---------+------------------------",
+				"BENCHMARK CORPUS (${$beats_main_cnt.to_str()}/${$c_repos_cnt.to_str()} C-baselined beating target ${Format.fmt2($ms_target_ratio)}x C; ${p_cnt.to_str()} total):",
+				"  ID | REPO                   | ARCHETYPE    | VIS     | MAIN vs C | FRONTIER  | NOVELTY | CANARY",
+				"  ---+------------------------+--------------+---------+-----------+-----------+---------+------------------------",
 			]
 			for rr in $repo_rows {
-				$lines = $lines.append("  ${rr.id.to_str()}  | ${rr.name} | ${rr.archetype} | ${rr.vis} | ${Format.fmt2(rr.main_vs_c)}x C   | ${Format.fmt2(rr.prev_vs_c)}x C  | ${Math.fmt3(rr.novelty)}   | ${rr.canary_info}")
+				main_col = if rr.has_c { "${Format.fmt2(rr.main_vs_c)}x C" } else { "n/a" }
+				prev_col = if rr.has_c { "${Format.fmt2(rr.prev_vs_c)}x C" } else { "n/a" }
+				$lines = $lines.append("  ${pad_right(rr.id.to_str(), 2)} | ${pad_right(rr.name, 22)} | ${pad_right(rr.archetype, 12)} | ${pad_right(rr.vis, 7)} | ${pad_right(main_col, 9)} | ${pad_right(prev_col, 9)} | ${Math.fmt3(rr.novelty)}   | ${rr.canary_info}")
 			}
 			print_and_exit!($lines, 0)
 		} else if $cmd == "worker-status" {
@@ -1057,7 +1129,7 @@ main! = || {
 				}
 				prec_w = 1.0 / (1.0 + (sig / 0.015) * (sig / 0.015))
 				info = runs.to_f64() * prec_w
-				$lines = $lines.append("  ${wk.id.to_str()}  | ${wk.name} | ${Format.arch_name(wk.arch)} | ${wk.trust} | ${Math.fmt3(sig)}    | ${Format.noise_grade(sig)}     | ${runs.to_str()}  | ${Format.fmt2(info)}")
+				$lines = $lines.append("  ${pad_right(wk.id.to_str(), 2)} | ${pad_right(wk.name, 20)} | ${pad_right(Format.arch_name(wk.arch), 12)} | ${pad_right(wk.trust, 17)} | ${Math.fmt3(sig)}    | ${Format.noise_grade(sig)}     | ${pad_right(runs.to_str(), 4)} | ${Format.fmt2(info)}")
 			}
 			print_and_exit!($lines, 0)
 		} else if $cmd == "export-snapshot" {
@@ -1068,10 +1140,10 @@ main! = || {
 			synth = Manifold.synthesize_profiles(est.z_mean, $all_v, (3.U64).min(n), d, pref_grid, num_prefs, utopia)
 			var $lines = [
 				"FORMAT|roc-bench-snapshot-v1",
-				"MILESTONE|${$ms_id}|${$ms_title}|${Math.fmt3(solid_fill)}|${Math.fmt3(ghost_fill)}|${Math.fmt3(cert_pct)}|${$beats_main_cnt.to_str()}|${$beats_prev_cnt.to_str()}|${p_cnt.to_str()}|0.000|ok",
+				"MILESTONE|${$ms_id}|${$ms_title}|${Math.fmt3(solid_fill)}|${Math.fmt3(ghost_fill)}|${Math.fmt3(cert_pct)}|${$beats_main_cnt.to_str()}|${$beats_prev_cnt.to_str()}|${$c_repos_cnt.to_str()}|0.000|ok",
 				"REGRET|${Math.fmt3(synth.single_main_regret)}|${Math.fmt3(synth.expected_regret)}|${synth.profiles.len().to_str()}",
 			]
-			for ax in ax_rows {
+			for ax in ax_rows_full {
 				$lines = $lines.append("AXIS|${ax.name}|${Format.fmt2(ax.launch)}|${Format.fmt2(ax.main)}|${Format.fmt2(ax.prev)}|${Math.fmt3(ax.solid)}|${Math.fmt3(ax.ghost)}")
 			}
 			for rep in $cand_reps {

@@ -62,6 +62,8 @@ Estimator := {
 
 	## Structural metric-architecture prior loading on simplex Delta^{d-1}.
 	## Metrics: 0=frontend_time, 1=codegen_time, 2=runtime, 3=peak_rss.
+	## Strictly zero cross-arch loading in W (cross-arch correlation lives solely in the
+	## hierarchical runtime prior Sigma_rt, preventing ARM64 residuals from leaking into x86_rt).
 	prior_loading : U64, U64 -> List(F64)
 	prior_loading = |arch, k| {
 		if k == 0 {
@@ -70,12 +72,32 @@ Estimator := {
 			[0.06, 0.80, 0.0, 0.0, 0.14]
 		} else if k == 2 {
 			if arch == 1 {
-				[0.0, 0.0, 0.06, 0.64, 0.30]
+				[0.0, 0.0, 0.0, 0.70, 0.30]
 			} else {
-				[0.0, 0.0, 0.64, 0.06, 0.30]
+				[0.0, 0.0, 0.70, 0.0, 0.30]
 			}
 		} else {
 			[0.10, 0.12, 0.0, 0.0, 0.78]
+		}
+	}
+
+	## Project candidate loading vector onto the structurally permitted face of Delta^{d-1}
+	## for `(arch, k)` so gradient updates never leak across architectures or metric groups.
+	project_structural_simplex : List(F64), U64, U64 -> List(F64)
+	project_structural_simplex = |cand, arch, k| {
+		if k == 2 {
+			rt_idx = if arch == 1 { 3.U64 } else { 2.U64 }
+			sub = Math.project_simplex([Math.get_f64(cand, rt_idx), Math.get_f64(cand, 4)])
+			w_rt = Math.get_f64(sub, 0)
+			w_mem = Math.get_f64(sub, 1)
+			if arch == 1 {
+				[0.0, 0.0, 0.0, w_rt, w_mem]
+			} else {
+				[0.0, 0.0, w_rt, 0.0, w_mem]
+			}
+		} else {
+			sub = Math.project_simplex([Math.get_f64(cand, 0), Math.get_f64(cand, 1), Math.get_f64(cand, 4)])
+			[Math.get_f64(sub, 0), Math.get_f64(sub, 1), 0.0, 0.0, Math.get_f64(sub, 2)]
 		}
 	}
 
@@ -340,7 +362,11 @@ Estimator := {
 						pred_x = Math.dot($w_est, w_off, $z_mean, obs.x * d, d)
 						pred_ref = Math.dot($w_est, w_off, $z_mean, obs.x_ref * d, d)
 						err = y - r_diff - (pred_x - pred_ref)
-						wt = (nu + 1.0) / (nu * s2 + err * err)
+						# On outer == 0 (before per-repo residuals r_{x,p,k} are fit), use a broad
+						# scale floor so large repeatable per-repo wins (e.g. -1.50 on binary_trees)
+						# inform the corpus mean Z instead of being clipped as noise glitches.
+						s2_eff = if outer == 0 { s2.max(0.04) } else { s2 }
+						wt = (nu + 1.0) / (nu * s2_eff + err * err)
 
 						# Contribution to obs.x (if not anchor main)
 						if obs.x > 0 {
@@ -418,8 +444,12 @@ Estimator := {
 			}
 
 			# --- Step 2b: Update sparse canary residuals r_{x, p, k} (Empirical Bayes shrinkage) ---
+			# Use calibrated measurement precision (1/s2) on outer == 0 so a large true per-repo
+			# shift (e.g. -1.50 on binary_trees) is never trapped at cur_r = 0 by Student-t self-clipping;
+			# on outer >= 1, Student-t4 IRLS rejects one-off noise glitches within multi-run cells.
 			var $r_sum = Math.zeros(n * p_cnt * k_cnt)
 			var $r_wt = Math.zeros(n * p_cnt * k_cnt)
+			var $r_prec = Math.zeros(n * p_cnt * k_cnt)
 			for obs in obs_list {
 				if obs.x != obs.x_ref and obs.x > 0 {
 					for k in 0.U64..<k_cnt {
@@ -434,17 +464,23 @@ Estimator := {
 						raw_res = y - sys_diff + r_ref
 						cur_r = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
 						err = raw_res - cur_r
-						wt = (nu + 1.0) / (nu * s2 + err * err)
+						wt = if outer == 0 {
+							1.0 / s2
+						} else {
+							(nu + 1.0) / (nu * s2 + err * err)
+						}
 						ridx = (obs.x * p_cnt + obs.p) * k_cnt + k
 						$r_sum = Math.add_at($r_sum, ridx, wt * raw_res)
 						$r_wt = Math.add_at($r_wt, ridx, wt)
+						$r_prec = Math.add_at($r_prec, ridx, 1.0 / s2)
 					}
 				}
 			}
 			for ridx in 0.U64..<(n * p_cnt * k_cnt) {
 				sw = Math.get_f64($r_wt, ridx)
-				if sw > 1.0e-6 {
-					v_obs = 1.0 / sw
+				sp = Math.get_f64($r_prec, ridx)
+				if sw > 1.0e-6 and sp > 1.0e-6 {
+					v_obs = 1.0 / sp
 					u_bar = Math.get_f64($r_sum, ridx) / sw
 					# Empirical-Bayes adaptive variance: stays tiny unless evidence exceeds ~3 sigma
 					excess = u_bar * u_bar - 9.0 * v_obs
@@ -526,7 +562,7 @@ Estimator := {
 									grad = Math.get_f64($w_grad_num, pak * d + j) + prior_reg * (Math.get_f64(pl, j) - cur)
 									$cand = $cand.append(cur + 0.5 * grad / denom)
 								}
-								proj = Math.project_simplex($cand)
+								proj = project_structural_simplex($cand, arch, k)
 								# Broadcast updated conic loading to all machines in this architecture
 								for m in 0.U64..<m_cnt {
 									ma = match est.machine_arch.get(m) {

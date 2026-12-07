@@ -496,19 +496,54 @@ pub fn main(init: std.process.Init) !u8 {
     // -------------------------------------------------------------------------
     if (std.mem.eql(u8, cmd, "repro")) {
         const repo_dir = findFlagValue(rest, "--repo") orelse ".";
-        const cand_bin = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
         const pairs_s = findFlagValue(rest, "--pairs") orelse "3";
         const pairs = std.fmt.parseInt(u64, pairs_s, 10) catch 3;
 
+        var owned_cand: ?[]u8 = null;
+        defer if (owned_cand) |p| gpa.free(p);
+        var owned_ref: ?[]u8 = null;
+        defer if (owned_ref) |p| gpa.free(p);
+        var owned_vname: ?[]u8 = null;
+        defer if (owned_vname) |p| gpa.free(p);
+
+        var cand_bin: []const u8 = opts.roc_bin;
+        var ref_bin: []const u8 = opts.roc_bin;
+        var vlabel: []const u8 = "custom";
+
+        if (findFlagValue(rest, "--compiler")) |explicit_cand| {
+            cand_bin = explicit_cand;
+        } else if (rest.len > 0 and !std.mem.startsWith(u8, rest[0], "-")) {
+            if (std.fmt.parseInt(u64, rest[0], 10)) |vid| {
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                defer store.deinit();
+                if (vid < store.variants.items.len) {
+                    owned_cand = try gpa.dupe(u8, store.variants.items[vid].compiler_path);
+                    cand_bin = owned_cand.?;
+                    owned_vname = try gpa.dupe(u8, store.variants.items[vid].name);
+                    vlabel = owned_vname.?;
+                    if (store.variants.items.len > 0 and store.variants.items[0].compiler_path.len > 0) {
+                        owned_ref = try gpa.dupe(u8, store.variants.items[0].compiler_path);
+                        ref_bin = owned_ref.?;
+                    }
+                } else {
+                    const em = try std.fmt.allocPrint(gpa, "error: variant id {d} not found in {s}\n", .{ vid, opts.data_dir });
+                    defer gpa.free(em);
+                    writeStderr(io, em);
+                    return 1;
+                }
+            } else |_| {}
+        }
+
         try runner.checkCompilerBuildMode(gpa, io, cand_bin, opts.allow_debug_compiler);
+        try runner.checkCompilerBuildMode(gpa, io, ref_bin, opts.allow_debug_compiler);
         var m = try manifest_mod.loadFromDir(gpa, io, repo_dir);
         defer m.deinit(gpa);
 
-        const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, opts.roc_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro", false);
+        const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, ref_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro", false);
         const out = try std.fmt.allocPrint(
             gpa,
-            "REPRO:        repo={s}  pairs={d}\nSTDOUT_B3:    {s}\nCODE_TEXT:    base={d}B  cand={d}B  y_text={d:.4}  same_code={}\nLOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}\n",
-            .{ m.name, pairs, &res.stdout_blake3, res.base_text_bytes, res.cand_text_bytes, res.y_text, res.same_code, res.y_fe, res.y_cg, res.y_rt, res.y_rss },
+            "REPRO:        variant={s}  repo={s}  pairs={d}\nBASE_ROC:     {s}\nCAND_ROC:     {s}\nSTDOUT_B3:    {s}\nCODE_TEXT:    base={d}B  cand={d}B  y_text={d:.4}  same_code={}\nLOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}\n",
+            .{ vlabel, m.name, pairs, ref_bin, cand_bin, &res.stdout_blake3, res.base_text_bytes, res.cand_text_bytes, res.y_text, res.same_code, res.y_fe, res.y_cg, res.y_rt, res.y_rss },
         );
         defer gpa.free(out);
         writeStdout(io, out);

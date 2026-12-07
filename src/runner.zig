@@ -497,6 +497,7 @@ pub fn buildRocBinary(
         .argv = &.{ roc_bin, "build", "--no-cache", "--opt=speed", "--timings", out_flag, entry_abs },
         .stdout_limit = .limited(4 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(60), .clock = .awake } },
     });
     const t1 = Io.Clock.awake.now(io);
     defer gpa.free(res.stdout);
@@ -573,6 +574,7 @@ pub fn runSandboxedOnce(
         .environ_map = &timed_env,
         .stdout_limit = .limited(16 * 1024 * 1024),
         .stderr_limit = .limited(2 * 1024 * 1024),
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(60), .clock = .awake } },
     });
     const t1 = Io.Clock.awake.now(io);
     defer gpa.free(res.stderr);
@@ -733,6 +735,9 @@ pub fn runInterleavedRocPair(
     const cand_out = try std.fs.path.join(gpa, &.{ scratch_dir, "bench_cand" });
     defer gpa.free(cand_out);
 
+    // 1 untimed warmup build warms OS page cache, dyld cache, and platform libhost.a
+    // so cold-filesystem latency does not bias ct_ref vs ct_cand (or A/A calibration).
+    _ = try buildRocBinary(gpa, io, ref_roc_bin, repo_dir, m.roc_entry, ref_out);
     const ct_ref = try buildRocBinary(gpa, io, ref_roc_bin, repo_dir, m.roc_entry, ref_out);
     const ct_cand = try buildRocBinary(gpa, io, cand_roc_bin, repo_dir, m.roc_entry, cand_out);
 

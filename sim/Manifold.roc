@@ -124,7 +124,10 @@ Manifold :: [].{
 			}
 		}
 
-		# 52 Halton interior directions strictly inside the --opt=speed cone
+		# 52 Halton interior directions strictly inside the --opt=speed cone:
+		# - compile weight (fe + cg) in [0.10, 0.25] (3:1 to 9:1 runtime:compile exchange)
+		# - memory/ARC weight in [0.10, 0.45] of the non-compile budget (never starving CPU runtime)
+		# - ARM64 vs x86-64 share in [0.15, 0.85] of the CPU runtime budget
 		for s in 1.U64..=52 {
 			u_ct = halton(s + 3, 2)
 			ct_total = 0.10 + 0.15 * u_ct
@@ -133,13 +136,12 @@ Manifold :: [].{
 			w_cg = ct_total - w_fe
 
 			rt_budget = 1.0 - ct_total
-			e_arm = (-Math.ln(halton(s + 11, 5).max(0.03).min(0.97))).max(0.08)
-			e_x86 = (-Math.ln(halton(s + 11, 7).max(0.03).min(0.97))).max(0.08)
-			e_mem = (-Math.ln(halton(s + 11, 11).max(0.03).min(0.97))).max(0.05)
-			esum = e_arm + e_x86 + e_mem
-			w_arm = rt_budget * e_arm / esum
-			w_x86 = rt_budget * e_x86 / esum
-			w_mem = rt_budget * e_mem / esum
+			u_mem = halton(s + 11, 5)
+			w_mem = rt_budget * (0.10 + 0.35 * u_mem)
+			cpu_budget = rt_budget - w_mem
+			u_arm = halton(s + 11, 7)
+			w_arm = cpu_budget * (0.15 + 0.70 * u_arm)
+			w_x86 = cpu_budget - w_arm
 
 			row = [w_fe, w_cg, w_arm, w_x86, w_mem]
 			for j in 0.U64..<d {

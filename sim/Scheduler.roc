@@ -62,7 +62,12 @@ Scheduler :: [].{
 						$trace_red = $trace_red + $v_norm2 / (s2 + $w_dot_v)
 					}
 
-					# Canary exploration / confirmation bonus for candidate PRs
+					# Broad suite coverage first, then canary regression confirmation:
+					# 1. Every unprobed (candidate PR, repo) gets first priority so no repo in the
+					#    corpus is starved while repeating already-measured repos.
+					# 2. Only positive regression residuals (rm > +0.07) trigger canary confirmation
+					#    re-runs (never waste re-runs re-confirming a huge speedup before covering
+					#    the rest of the suite).
 					var $canary_bonus = 0.0
 					if x >= cand_start and canary_beta > 0.0 {
 						cnt = match est.obs_count_xp.get(x * p_cnt + p) {
@@ -70,18 +75,16 @@ Scheduler :: [].{
 							Err(_) => 0
 						}
 						if cnt == 0 {
-							# Unprobed (candidate PR, repo) pair: encourage broad canary sweep
-							$canary_bonus = canary_beta * 0.0018
-						} else if cnt < 4 {
-							# Check if a suspicious residual has already appeared on this (x, p)
-							var $max_r = 0.0
+							$canary_bonus = canary_beta * 0.030
+						} else if cnt < 3 {
+							var $max_pos_r = 0.0
 							for k in 0.U64..<k_cnt {
-								rm = Math.get_f64(est.res_mean, (x * p_cnt + p) * k_cnt + k).abs()
-								if rm > $max_r {
-									$max_r = rm
+								rm = Math.get_f64(est.res_mean, (x * p_cnt + p) * k_cnt + k)
+								if rm > $max_pos_r {
+									$max_pos_r = rm
 								}
 							}
-							if $max_r > 0.07 {
+							if $max_pos_r > 0.07 {
 								$canary_bonus = canary_beta * 0.015
 							}
 						}

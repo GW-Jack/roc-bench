@@ -214,7 +214,8 @@ Math :: [].{
 	## Format F64 as percentage with 1 decimal place (e.g. +4.2% or -1.5%).
 	fmt_pct : F64 -> Str
 	fmt_pct = |x| {
-		pct = x * 100.0
+		# Convert log-ratio x = ln(cand / base) to exact percentage change (exp(x) - 1) * 100
+		pct = (exp(x) - 1.0) * 100.0
 		neg = pct < 0.0
 		ap = pct.abs()
 		scaled = ap * 10.0 + 0.5
