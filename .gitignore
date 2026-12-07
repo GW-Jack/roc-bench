@@ -13,3 +13,7 @@ benchmarks/**/c_idiomatic_bin
 benchmarks/**/c_tuned_bin
 **/.upstream/
 tests/.tmp/
+worker/node_modules/
+worker/.wrangler/
+worker/platform/targets/wasm32/host.wasm
+worker/src/engine.wasm

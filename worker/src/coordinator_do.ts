@@ -1,0 +1,558 @@
+/// Single-writer Durable Object Coordinator backed by embedded SQLite + pure-Roc `engine.wasm`.
+/// Implements 100% of the bespoke zero-JSON pipe-delimited wire protocol in `src/coordinator.zig`,
+/// plus snapshot caching and optional Cloudflare R2 backup archival.
+
+import { runWasmEngine, type EngineResult } from "./engine.ts";
+
+export interface CoordinatorEnv {
+  COORDINATOR: DurableObjectNamespace;
+  ASSETS?: Fetcher;
+  ARCHIVE?: R2Bucket;
+  ADMIN_TOKEN?: string;
+  DEFAULT_ROC_BIN?: string;
+}
+
+interface VariantRow {
+  id: number;
+  name: string;
+  kind: string;
+  trust: string;
+  parents: string;
+  author: string;
+  compiler_path: string;
+  binary_blake3: string;
+  maintainer_sig: string;
+  scope: string;
+}
+
+interface RepoRow {
+  id: number;
+  name: string;
+  archetype: string;
+  vis: string;
+  cost: number;
+  has_c: number;
+  owner_worker: string;
+  source_path: string;
+}
+
+interface WorkerRow {
+  id: number;
+  name: string;
+  arch: number;
+  trust: string;
+  owner: string;
+  pubkey_hex: string;
+}
+
+interface ObsRow {
+  ts: number;
+  x: number;
+  x_ref: number;
+  p: number;
+  m: number;
+  y_fe: number;
+  y_cg: number;
+  y_rt: number;
+  y_rss: number;
+  is_c_ref: number;
+  stdout_blake3: string;
+  y_text: number;
+  same_code: number;
+  worker_sig: string;
+}
+
+interface LeaseRow {
+  lease_id: number;
+  x: number;
+  p: number;
+  m: number;
+}
+
+interface EventRow {
+  ts: number;
+  kind: string;
+  msg: string;
+}
+
+function nowSec(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function parseIntOr(s: string | undefined, fallback: number): number {
+  if (!s) return fallback;
+  const v = Number.parseInt(s.trim(), 10);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function parseFloatOr(s: string | undefined, fallback: number): number {
+  if (!s) return fallback;
+  const v = Number.parseFloat(s.trim());
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function textResp(
+  body: string,
+  status = 200,
+  contentType = "text/plain; charset=utf-8",
+  exitCode?: number,
+): Response {
+  const headers: Record<string, string> = {
+    "content-type": contentType,
+    "cache-control": "no-cache",
+  };
+  if (exitCode !== undefined) {
+    headers["x-exit-code"] = String(exitCode);
+  }
+  return new Response(body, { status, headers });
+}
+
+export class CoordinatorDOBase {
+  private readonly sql: SqlStorage;
+  private readonly ctx: DurableObjectState;
+  private readonly env: CoordinatorEnv;
+  private readonly wasmModule: WebAssembly.Module;
+  private initialized = false;
+  private cachedSnapshotVersion = -1;
+  private cachedSnapshotText = "";
+  private stateVersion = 0;
+
+  constructor(ctx: DurableObjectState, env: CoordinatorEnv, wasmModule: WebAssembly.Module) {
+    this.ctx = ctx;
+    this.env = env;
+    this.sql = ctx.storage.sql;
+    this.wasmModule = wasmModule;
+  }
+
+  private ensureSchema(): void {
+    if (this.initialized) return;
+
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS milestone (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        target_ratio REAL NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS variants (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        trust TEXT NOT NULL,
+        parents TEXT NOT NULL,
+        author TEXT NOT NULL,
+        compiler_path TEXT NOT NULL,
+        binary_blake3 TEXT NOT NULL,
+        maintainer_sig TEXT NOT NULL,
+        scope TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS repos (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        archetype TEXT NOT NULL,
+        vis TEXT NOT NULL,
+        cost REAL NOT NULL,
+        has_c INTEGER NOT NULL,
+        owner_worker TEXT NOT NULL,
+        source_path TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS workers (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        arch INTEGER NOT NULL,
+        trust TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        pubkey_hex TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS observations (
+        obs_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        x INTEGER NOT NULL,
+        x_ref INTEGER NOT NULL,
+        p INTEGER NOT NULL,
+        m INTEGER NOT NULL,
+        y_fe REAL NOT NULL,
+        y_cg REAL NOT NULL,
+        y_rt REAL NOT NULL,
+        y_rss REAL NOT NULL,
+        is_c_ref INTEGER NOT NULL,
+        stdout_blake3 TEXT NOT NULL,
+        y_text REAL NOT NULL,
+        same_code INTEGER NOT NULL,
+        worker_sig TEXT NOT NULL DEFAULT '-'
+      );
+      CREATE TABLE IF NOT EXISTS leases (
+        lease_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        x INTEGER NOT NULL,
+        x_ref INTEGER NOT NULL,
+        p INTEGER NOT NULL,
+        m INTEGER NOT NULL,
+        is_aa INTEGER NOT NULL,
+        is_c_ref INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        msg TEXT NOT NULL
+      );
+    `);
+
+    const msCount = this.sql.exec("SELECT COUNT(*) AS c FROM milestone").one();
+    if (Number(msCount.c) === 0) {
+      this.sql.exec(
+        "INSERT INTO milestone (singleton, id, title, target_ratio) VALUES (1, ?, ?, ?)",
+        "beat-idiomatic-c",
+        "Beat Idiomatic C Across the Board",
+        1.0,
+      );
+    }
+
+    const varCount = this.sql.exec("SELECT COUNT(*) AS c FROM variants").one();
+    if (Number(varCount.c) === 0) {
+      this.sql.exec(
+        `INSERT INTO variants (id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope)
+         VALUES (0, 'main', 'main', 'tier2', '-', 'roc', ?, '-', '-', 'auto')`,
+        this.env.DEFAULT_ROC_BIN ?? "roc",
+      );
+    }
+
+    this.initialized = true;
+  }
+
+  private bumpVersion(): void {
+    this.stateVersion += 1;
+  }
+
+  private isAuthorizedAdmin(req: Request): boolean {
+    const token = this.env.ADMIN_TOKEN;
+    if (!token || token.length === 0) return true;
+    const auth = req.headers.get("authorization") ?? "";
+    return auth === `Bearer ${token}`;
+  }
+
+  private addEvent(kind: string, msg: string): void {
+    this.sql.exec("INSERT INTO events (ts, kind, msg) VALUES (?, ?, ?)", nowSec(), kind, msg);
+  }
+
+  private pruneExpiredLeases(): void {
+    this.sql.exec("DELETE FROM leases WHERE expires_at <= ?", nowSec());
+  }
+
+  private serializeForEngine(cmd: string, arg1: string, arg2: string): string {
+    this.pruneExpiredLeases();
+    const out: string[] = [];
+    out.push(`CMD|${cmd}|${arg1}|${arg2}`);
+
+    const ms = this.sql.exec("SELECT id, title, target_ratio FROM milestone WHERE singleton = 1").one();
+    out.push(`MILESTONE|${ms.id}|${ms.title}|${Number(ms.target_ratio).toFixed(3)}`);
+
+    for (const v of this.sql.exec<VariantRow>("SELECT * FROM variants ORDER BY id ASC")) {
+      out.push(`VARIANT|${v.id}|${v.name}|${v.kind}|${v.trust}|${v.parents}|${v.author}|${v.scope}`);
+    }
+    for (const r of this.sql.exec<RepoRow>("SELECT * FROM repos ORDER BY id ASC")) {
+      out.push(`REPO|${r.id}|${r.name}|${r.archetype}|${r.vis}|${Number(r.cost).toFixed(3)}|${r.has_c}|${r.owner_worker}`);
+    }
+    for (const w of this.sql.exec<WorkerRow>("SELECT * FROM workers ORDER BY id ASC")) {
+      out.push(`WORKER|${w.id}|${w.name}|${w.arch}|${w.trust}|${w.owner}`);
+    }
+    for (const l of this.sql.exec<LeaseRow>("SELECT lease_id, x, p, m FROM leases ORDER BY lease_id ASC")) {
+      out.push(`LEASE|${l.x}|${l.p}|${l.m}`);
+    }
+    for (const o of this.sql.exec<ObsRow>("SELECT * FROM observations ORDER BY obs_id ASC")) {
+      out.push(
+        `OBS|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${Number(o.y_text).toFixed(6)}|${o.same_code}`,
+      );
+    }
+    const recentEvents = [...this.sql.exec<EventRow>("SELECT ts, kind, msg FROM events ORDER BY id DESC LIMIT 12")].reverse();
+    for (const e of recentEvents) {
+      out.push(`EVENT|${e.ts}|${e.kind}|${e.msg}`);
+    }
+    out.push("END");
+    return `${out.join("\n")}\n`;
+  }
+
+  private runEngine(cmd: string, arg1 = "", arg2 = ""): EngineResult {
+    const payload = this.serializeForEngine(cmd, arg1, arg2);
+    return runWasmEngine(this.wasmModule, payload);
+  }
+
+  private getCachedSnapshot(): string {
+    if (this.cachedSnapshotVersion !== this.stateVersion) {
+      const er = this.runEngine("export-snapshot");
+      this.cachedSnapshotText = er.output;
+      this.cachedSnapshotVersion = this.stateVersion;
+    }
+    return this.cachedSnapshotText;
+  }
+
+  private exportPortableLogs(): string {
+    const lines: string[] = [];
+    const ms = this.sql.exec("SELECT id, title, target_ratio FROM milestone WHERE singleton = 1").one();
+    lines.push(`MILESTONE|${ms.id}|${ms.title}|${Number(ms.target_ratio).toFixed(3)}`);
+    for (const v of this.sql.exec<VariantRow>("SELECT * FROM variants ORDER BY id ASC")) {
+      lines.push(
+        `VARIANT|${v.id}|${v.name}|${v.kind}|${v.trust}|${v.parents}|${v.author}|${v.compiler_path}|${v.binary_blake3}|${v.maintainer_sig}|${v.scope}`,
+      );
+    }
+    for (const r of this.sql.exec<RepoRow>("SELECT * FROM repos ORDER BY id ASC")) {
+      lines.push(
+        `REPO|${r.id}|${r.name}|${r.archetype}|${r.vis}|${Number(r.cost).toFixed(3)}|${r.has_c}|${r.owner_worker}|${r.source_path}`,
+      );
+    }
+    for (const w of this.sql.exec<WorkerRow>("SELECT * FROM workers ORDER BY id ASC")) {
+      lines.push(`WORKER|${w.id}|${w.name}|${w.arch}|${w.trust}|${w.owner}|${w.pubkey_hex}`);
+    }
+    for (const o of this.sql.exec<ObsRow>("SELECT * FROM observations ORDER BY obs_id ASC")) {
+      lines.push(
+        `OBS|${o.ts}|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${o.stdout_blake3}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${o.worker_sig}`,
+      );
+    }
+    for (const e of this.sql.exec<EventRow>("SELECT ts, kind, msg FROM events ORDER BY id ASC")) {
+      lines.push(`EVENT|${e.ts}|${e.kind}|${e.msg}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  private scheduleR2Backup(): void {
+    const bucket = this.env.ARCHIVE;
+    if (!bucket) return;
+    const logs = this.exportPortableLogs();
+    const snapshot = this.getCachedSnapshot();
+    const task = Promise.all([
+      bucket.put("backups/evidence.log", logs, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
+      bucket.put("backups/snapshot.txt", snapshot, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
+    ]).catch((err) => {
+      console.error("R2 backup failed:", err);
+    });
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(task);
+    }
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    this.ensureSchema();
+    const url = new URL(req.url);
+    const path = url.pathname;
+    const method = req.method;
+
+    try {
+      // 1. Health, Live Snapshot, and Portable Evidence Export
+      if (method === "GET" && path === "/api/health") {
+        return textResp("OK|roc-bench-coordinator-v1\n", 200, "text/plain; charset=utf-8", 0);
+      }
+      if (method === "GET" && path === "/snapshot.txt") {
+        return textResp(this.getCachedSnapshot(), 200, "text/plain; charset=utf-8");
+      }
+      if (method === "GET" && path === "/snapshot_data.js") {
+        const snap = this.getCachedSnapshot();
+        return textResp(`window.ROC_BENCH_SNAPSHOT = \`\n${snap}\`;\n`, 200, "application/javascript; charset=utf-8");
+      }
+      if (method === "GET" && path === "/api/export/logs") {
+        return textResp(this.exportPortableLogs(), 200, "text/plain; charset=utf-8", 0);
+      }
+
+      // 2. Bespoke Wire POST APIs (zero JSON)
+      if (method === "POST") {
+        const body = (await req.text()).trim();
+        const parts = body.split("|");
+
+        if (path === "/api/query") {
+          const cmd = parts[1] ?? "gaps";
+          const a1 = parts[2] ?? "";
+          const a2 = parts[3] ?? "";
+          const er = this.runEngine(cmd, a1, a2);
+          return textResp(er.output, 200, "text/plain; charset=utf-8", er.exitCode);
+        }
+
+        if (path === "/api/variants/register") {
+          const name = parts[1] || "unnamed";
+          const kind = parts[2] || "try";
+          const trust = parts[3] || "tier1";
+          const parents = parts[4] || "-";
+          const author = parts[5] || "unknown";
+          const compilerPath = parts[6] || this.env.DEFAULT_ROC_BIN || "roc";
+          const blake3 = parts[7] || "-";
+          const sig = parts[8] || "-";
+          const scope = parts[9] || "auto";
+
+          const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM variants").one();
+          const vid = Number(nextRow.nid);
+          this.sql.exec(
+            `INSERT INTO variants (id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            vid, name, kind, trust, parents, author, compilerPath, blake3, sig, scope,
+          );
+          this.addEvent("VARIANT", `Registered ${name} (${kind}, ${trust}, scope=${scope}) by ${author}`);
+          this.bumpVersion();
+          return textResp(`OK|${vid}\n`, 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/variants/approve") {
+          if (!this.isAuthorizedAdmin(req)) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          const vid = parseIntOr(parts[1], -1);
+          const sig = parts[2] || "-";
+          const existing = [...this.sql.exec("SELECT id FROM variants WHERE id = ?", vid)];
+          if (existing.length === 0) {
+            return textResp("ERR|variant_not_found\n", 404, "text/plain; charset=utf-8", 1);
+          }
+          this.sql.exec("UPDATE variants SET trust = 'tier2', maintainer_sig = ? WHERE id = ?", sig, vid);
+          this.addEvent("APPROVE", `Maintainer approved variant #${vid} for Tier-2 volunteer fleet`);
+          this.bumpVersion();
+          return textResp("OK|approved\n", 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/repos/register") {
+          const name = parts[1] || "repo";
+          const archetype = parts[2] || "general";
+          const vis = parts[3] || "public";
+          const cost = parseFloatOr(parts[4], 1.0);
+          const hasC = parts[5] === "1" ? 1 : 0;
+          const ownerWk = parts[6] || "";
+          const srcPath = parts[7] || "";
+
+          const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM repos").one();
+          const rid = Number(nextRow.nid);
+          this.sql.exec(
+            `INSERT INTO repos (id, name, archetype, vis, cost, has_c, owner_worker, source_path)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            rid, name, archetype, vis, cost, hasC, ownerWk, srcPath,
+          );
+          this.addEvent("REPO", `Onboarded repo ${name} (${archetype}, ${vis})`);
+          this.bumpVersion();
+
+          const er = this.runEngine("cold-start", String(rid));
+          const probesLine = er.output.trim();
+          const probesCsv = probesLine.startsWith("PROBES|") ? probesLine.slice("PROBES|".length) : "";
+          return textResp(`OK|${rid}|${probesCsv}\n`, 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/workers/register") {
+          const name = parts[1] || "worker";
+          const arch = parseIntOr(parts[2], 0);
+          const trust = parts[3] || "public-signed";
+          const owner = parts[4] || "";
+          const pubkey = parts[5] || "-";
+
+          const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM workers").one();
+          const wid = Number(nextRow.nid);
+          this.sql.exec(
+            `INSERT INTO workers (id, name, arch, trust, owner, pubkey_hex)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            wid, name, arch, trust, owner, pubkey,
+          );
+          this.addEvent("WORKER", `Worker joined: ${name} (arch=${arch}, ${trust})`);
+          this.bumpVersion();
+          return textResp(`OK|${wid}\n`, 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/jobs/poll") {
+          const widStr = parts[1] || "0";
+          const wid = parseIntOr(widStr, 0);
+          const wkRows = [...this.sql.exec("SELECT id FROM workers WHERE id = ?", wid)];
+          const repoCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM repos").one().c);
+          if (wkRows.length === 0 || repoCnt === 0) {
+            return textResp("IDLE|no_repos_or_unknown_worker\n", 200, "text/plain; charset=utf-8", 0);
+          }
+
+          const er = this.runEngine("next-job", widStr);
+          const respLine = er.output.trim();
+          if (!respLine.startsWith("JOB|")) {
+            return textResp(`${respLine}\n`, 200, "text/plain; charset=utf-8", 0);
+          }
+
+          const jp = respLine.split("|");
+          const x = parseIntOr(jp[1], 0);
+          const xRef = parseIntOr(jp[2], 0);
+          const p = parseIntOr(jp[3], 0);
+          const isAa = jp[4] === "1" ? 1 : 0;
+          const isCRef = jp[5] === "1" ? 1 : 0;
+          const reason = jp[6] || "active";
+
+          this.pruneExpiredLeases();
+          this.sql.exec(
+            `INSERT INTO leases (x, x_ref, p, m, is_aa, is_c_ref, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            x, xRef, p, wid, isAa, isCRef, nowSec() + 300,
+          );
+          const lid = Number(this.sql.exec("SELECT last_insert_rowid() AS lid").one().lid);
+
+          const vx = this.sql.exec<VariantRow>("SELECT * FROM variants WHERE id = ?", x).one();
+          const vref = this.sql.exec<VariantRow>("SELECT * FROM variants WHERE id = ?", xRef).one();
+          const rp = this.sql.exec<RepoRow>("SELECT * FROM repos WHERE id = ?", p).one();
+
+          const jobResp = `JOB|${lid}|${x}|${xRef}|${p}|${isAa}|${isCRef}|${reason}|${vx.compiler_path}|${vref.compiler_path}|${rp.source_path}|${rp.name}|${vx.maintainer_sig}|${vx.binary_blake3}\n`;
+          return textResp(jobResp, 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/jobs/submit") {
+          const lid = parseIntOr(parts[1], 0);
+          const x = parseIntOr(parts[2], 0);
+          const xRef = parseIntOr(parts[3], 0);
+          const p = parseIntOr(parts[4], 0);
+          const m = parseIntOr(parts[5], 0);
+          const yFe = parseFloatOr(parts[6], 0.0);
+          const yCg = parseFloatOr(parts[7], 0.0);
+          const yRt = parseFloatOr(parts[8], 0.0);
+          const yRss = parseFloatOr(parts[9], 0.0);
+          const isC = parts[10] === "1" ? 1 : 0;
+          const hash = parts[11] || "-";
+          const yText = parseFloatOr(parts[12], 0.0);
+          const sameCode = parts[13] === "1" ? 1 : 0;
+          const workerSig = parts[14] || req.headers.get("x-worker-sig") || "-";
+
+          if (lid > 0) {
+            this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
+          }
+          this.sql.exec(
+            `INSERT INTO observations (ts, x, x_ref, p, m, y_fe, y_cg, y_rt, y_rss, is_c_ref, stdout_blake3, y_text, same_code, worker_sig)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            nowSec(), x, xRef, p, m, yFe, yCg, yRt, yRss, isC, hash, yText, sameCode, workerSig,
+          );
+          this.bumpVersion();
+          this.scheduleR2Backup();
+          return textResp("OK|recorded\n", 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/jobs/miscompile") {
+          const lid = parseIntOr(parts[1], 0);
+          const x = parseIntOr(parts[2], 0);
+          const p = parseIntOr(parts[3], 0);
+          const m = parseIntOr(parts[4], 0);
+          const detail = parts[5] || "stdout blake3 mismatch";
+          if (lid > 0) {
+            this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
+          }
+          this.addEvent("MISCOMPILE", `MISCOMPILE on variant #${x}, repo #${p}, worker #${m}: ${detail}`);
+          this.bumpVersion();
+          return textResp("OK|alerted\n", 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/milestone/set") {
+          if (!this.isAuthorizedAdmin(req)) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          const id = parts[1] || "beat-idiomatic-c";
+          const title = parts[2] || "Beat Idiomatic C Across the Board";
+          const ratio = parseFloatOr(parts[3], 1.0);
+          this.sql.exec(
+            "UPDATE milestone SET id = ?, title = ?, target_ratio = ? WHERE singleton = 1",
+            id, title, ratio,
+          );
+          this.addEvent("MILESTONE", `Active milestone changed to '${title}' (target <= ${ratio.toFixed(2)}x C)`);
+          this.bumpVersion();
+          this.scheduleR2Backup();
+          return textResp("OK|updated\n", 200, "text/plain; charset=utf-8", 0);
+        }
+      }
+
+      return textResp("ERR|not_found\n", 404, "text/plain; charset=utf-8", 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return textResp(`ERR|${msg}\n`, 500, "text/plain; charset=utf-8", 1);
+    }
+  }
+}

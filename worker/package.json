@@ -1,0 +1,16 @@
+{
+  "name": "roc-bench-coordinator",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "bash ./build-wasm.sh",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --experimental-strip-types ./test_local.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.0.0"
+  }
+}

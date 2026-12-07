@@ -1,0 +1,215 @@
+#!/usr/bin/env node
+/// Local end-to-end verification of `CoordinatorDOBase` + real `engine.wasm` + real SQLite (`node:sqlite`),
+/// plus byte-for-byte parity check against the native `.cache/roc-bench-engine` binary.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import cp from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { CoordinatorDOBase } from "./src/coordinator_do.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const wasmBytes = fs.readFileSync(path.join(__dirname, "src", "engine.wasm"));
+const wasmMod = new WebAssembly.Module(wasmBytes);
+
+// Wrap Node's built-in SQLite to match Cloudflare Durable Objects `ctx.storage.sql` API
+function createSqlStorage() {
+  const db = new DatabaseSync(":memory:");
+  return {
+    exec(query, ...bindings) {
+      if (bindings.length === 0 && query.includes(";") && query.trim().split(";").filter(Boolean).length > 1) {
+        db.exec(query);
+        return {
+          [Symbol.iterator]: function* () {},
+          one() { return {}; },
+          toArray() { return []; },
+        };
+      }
+      const stmt = db.prepare(query);
+      const upper = query.trim().toUpperCase();
+      if (upper.startsWith("SELECT")) {
+        const rows = stmt.all(...bindings);
+        return {
+          [Symbol.iterator]: function* () { yield* rows; },
+          one() {
+            if (rows.length === 0) throw new Error("Expected 1 row, got 0");
+            return rows[0];
+          },
+          toArray() { return rows; },
+        };
+      }
+      stmt.run(...bindings);
+      return {
+        [Symbol.iterator]: function* () {},
+        one() { return {}; },
+        toArray() { return []; },
+      };
+    },
+  };
+}
+
+// In-memory R2 bucket stub to verify automated evidence & snapshot backup writes
+const r2Store = new Map();
+const r2Bucket = {
+  async put(key, value) {
+    r2Store.set(key, String(value));
+  },
+  async get(key) {
+    if (!r2Store.has(key)) return null;
+    return { body: r2Store.get(key), httpEtag: `"${key}"` };
+  },
+};
+
+const pending = [];
+const ctx = {
+  storage: { sql: createSqlStorage() },
+  waitUntil(p) { pending.push(p); },
+};
+const env = {
+  ARCHIVE: r2Bucket,
+  ADMIN_TOKEN: "test-secret",
+  DEFAULT_ROC_BIN: "roc",
+};
+
+const coord = new CoordinatorDOBase(ctx, env, wasmMod);
+
+async function call(method, urlPath, body, headers = {}) {
+  const req = new Request(`https://roc-bench.example${urlPath}`, {
+    method,
+    body: body !== undefined ? body : undefined,
+    headers,
+  });
+  const resp = await coord.fetch(req);
+  return {
+    status: resp.status,
+    text: await resp.text(),
+    exitCode: Number(resp.headers.get("x-exit-code") ?? "0"),
+  };
+}
+
+// 1. Health
+{
+  const r = await call("GET", "/api/health");
+  assert.equal(r.status, 200);
+  assert.equal(r.text.trim(), "OK|roc-bench-coordinator-v1");
+}
+
+// 2. Register workers (volunteer public-signed + cloud all-cloud-sandbox)
+{
+  const w0 = await call("POST", "/api/workers/register", "WORKER|volunteer-node|0|public-signed||pub0");
+  assert.equal(w0.text.trim(), "OK|0");
+  const w1 = await call("POST", "/api/workers/register", "WORKER|cloud-sandbox|0|all-cloud-sandbox|jack|pub1");
+  assert.equal(w1.text.trim(), "OK|1");
+}
+
+// 3. Register repos (2 public + 1 private)
+{
+  const r0 = await call("POST", "/api/repos/register", "REPO|collatz_400k|int/branch|public|1.0|1||benchmarks/beat_c/collatz_400k");
+  assert.ok(r0.text.startsWith("OK|0|"));
+  const r1 = await call("POST", "/api/repos/register", "REPO|sieve_2m|arr/strided|public|1.0|1||benchmarks/beat_c/sieve_2m");
+  assert.ok(r1.text.startsWith("OK|1|"));
+  const r2 = await call("POST", "/api/repos/register", "REPO|binary_trees|adt/arc|private|1.0|1|cloud-sandbox|private");
+  assert.ok(r2.text.startsWith("OK|2|"));
+}
+
+// 4. Register Tier-1 monotone win & Stage 2 boundary PR
+{
+  const v1 = await call("POST", "/api/variants/register", "VARIANT|monotone-arc-win|try|tier1|-|jack|roc-cand|blake3-1|-|monotone");
+  assert.equal(v1.text.trim(), "OK|1");
+  const v2 = await call("POST", "/api/variants/register", "VARIANT|boundary-regalloc|try|tier1|-|jack|roc-cand2|blake3-2|-|boundary");
+  assert.equal(v2.text.trim(), "OK|2");
+}
+
+// 5. Verify admin auth guard on /api/variants/approve
+{
+  const unauth = await call("POST", "/api/variants/approve", "APPROVE|1|sig-maint");
+  assert.equal(unauth.status, 401);
+  const auth = await call("POST", "/api/variants/approve", "APPROVE|1|sig-maint", { authorization: "Bearer test-secret" });
+  assert.equal(auth.status, 200);
+  assert.equal(auth.text.trim(), "OK|approved");
+}
+
+// 6. Poll leases & submit calibrated A/A, C anchors, and paired runs
+for (let i = 0; i < 3; i++) {
+  const poll = await call("POST", "/api/jobs/poll", "POLL|1");
+  assert.ok(poll.text.startsWith("JOB|"), `expected JOB, got ${poll.text}`);
+  const lid = poll.text.split("|")[1];
+  const sub = await call("POST", "/api/jobs/submit", `RESULT|${lid}|0|0|0|1|0.005|-0.005|0.003|0.0|0|hash-aa|0.0|1|sig-aa-${i}`);
+  assert.equal(sub.text.trim(), "OK|recorded");
+}
+await call("POST", "/api/jobs/submit", "RESULT|0|0|0|0|1|0|0|0.10|0.05|1|hash-c0|0|0|sig-c0");
+await call("POST", "/api/jobs/submit", "RESULT|0|0|0|1|1|0|0|0.25|0.10|1|hash-c1|0|0|sig-c1");
+await call("POST", "/api/jobs/submit", "RESULT|0|0|0|2|1|0|0|1.10|0.50|1|hash-c2|0|0|sig-c2");
+
+await call("POST", "/api/jobs/submit", "RESULT|0|1|0|0|1|0.02|0.04|-0.16|-0.06|0|hash-m0|-0.02|0|sig-m0");
+await call("POST", "/api/jobs/submit", "RESULT|0|1|0|1|1|0.02|0.035|-0.17|-0.05|0|hash-m1|-0.015|0|sig-m1");
+await call("POST", "/api/jobs/submit", "RESULT|0|1|0|2|1|0.02|0.045|-0.15|-0.07|0|hash-m2|-0.01|0|sig-m2");
+
+await call("POST", "/api/jobs/submit", "RESULT|0|2|0|0|1|0.00|0.01|-0.09|0.00|0|hash-b0|0.00|0|sig-b0");
+await call("POST", "/api/jobs/submit", "RESULT|0|2|0|1|1|0.00|0.01|-0.10|0.00|0|hash-b1|0.00|0|sig-b1");
+await call("POST", "/api/jobs/submit", "RESULT|0|2|0|2|1|0.00|0.01|-0.08|0.00|0|hash-b2|0.00|0|sig-b2");
+
+await Promise.all(pending);
+
+// 7. Query Stage 1 MONOTONE (must resolve EXPANSION with exit 0) & Stage 2 BOUNDARY (must guard COLLECTING with exit 2)
+{
+  const s1 = await call("POST", "/api/query", "CMD|pr-status|1|");
+  assert.equal(s1.exitCode, 0, `expected exit 0 for monotone win, got ${s1.exitCode}:\n${s1.text}`);
+  assert.ok(s1.text.includes("REGIME:       MONOTONE"));
+  assert.ok(s1.text.includes("VERDICT:      EXPANSION"));
+
+  const s2 = await call("POST", "/api/query", "CMD|pr-status|2|");
+  assert.equal(s2.exitCode, 2, `expected exit 2 for boundary cross-arch guard, got ${s2.exitCode}:\n${s2.text}`);
+  assert.ok(s2.text.includes("REGIME:       BOUNDARY"));
+  assert.ok(s2.text.includes("VERDICT:      COLLECTING"));
+}
+
+// 8. Verify live /snapshot.txt, R2 backup archive, and portable log export (including worker_sig!)
+{
+  const snap1 = await call("GET", "/snapshot.txt");
+  const snap2 = await call("GET", "/snapshot.txt"); // cache hit
+  assert.equal(snap1.text, snap2.text);
+  assert.ok(snap1.text.includes("FORMAT|roc-bench-snapshot-v1"));
+  assert.ok(snap1.text.includes("monotone-arc-win"));
+
+  assert.ok(r2Store.has("backups/evidence.log"), "R2 evidence.log backup missing");
+  assert.ok(r2Store.has("backups/snapshot.txt"), "R2 snapshot.txt backup missing");
+  assert.ok(r2Store.get("backups/evidence.log").includes("|sig-m2"), "worker_sig not preserved in evidence backup");
+
+  const logs = await call("GET", "/api/export/logs");
+  assert.equal(logs.text, r2Store.get("backups/evidence.log"));
+}
+
+// 9. Verify swappable milestone updates cached snapshot
+{
+  const ms = await call(
+    "POST",
+    "/api/milestone/set",
+    "MILESTONE|beat-tuned-c|Beat Tuned C Across the Board|0.90",
+    { authorization: "Bearer test-secret" },
+  );
+  assert.equal(ms.text.trim(), "OK|updated");
+  const snap = await call("GET", "/snapshot.txt");
+  assert.ok(snap.text.includes("Beat Tuned C Across the Board"));
+}
+
+// 10. Byte-for-byte parity check against native `.cache/roc-bench-engine`
+const nativeBin = path.join(rootDir, ".cache", "roc-bench-engine");
+if (fs.existsSync(nativeBin)) {
+  const gapsWasm = await call("POST", "/api/query", "CMD|gaps||");
+  // Build identical stream for native binary
+  const payload = coord["serializeForEngine"]("gaps", "", "");
+  const packed = payload.split("\n").map((l) => l.trim()).filter((l) => l && l !== "END").join(";;") + "\n";
+  const nativeRaw = cp.execFileSync(nativeBin, { input: packed, encoding: "utf8" });
+  const nativeClean = nativeRaw
+    .split("\n")
+    .filter((l) => l !== "__ACK__" && !l.startsWith("__EXIT__:"))
+    .join("\n");
+  assert.equal(gapsWasm.text, nativeClean, "Native vs WASM gaps output mismatch!");
+  console.log("PASS: Exact byte-for-byte native === WASM parity verified on CoordinatorDO `gaps`!");
+}
+
+console.log("ALL CLOUDFLARE WORKER COORDINATOR TESTS PASSED!");
