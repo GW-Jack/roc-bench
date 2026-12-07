@@ -14,6 +14,7 @@ pub const Variant = struct {
     compiler_path: []const u8, // path or URL to ReleaseFast roc binary
     binary_blake3: []const u8,
     maintainer_sig: []const u8, // Ed25519 signature hex or "-"
+    scope: []const u8, // auto | monotone | boundary
 };
 
 pub const Repo = struct {
@@ -48,6 +49,8 @@ pub const Observation = struct {
     y_rss: f64,
     is_c_ref: bool,
     stdout_blake3: []const u8,
+    y_text: f64 = 0.0,
+    same_code: bool = false,
 };
 
 pub const Event = struct {
@@ -98,7 +101,7 @@ pub const Store = struct {
         };
         try s.loadAll(io);
         if (s.variants.items.len == 0) {
-            _ = try s.addVariant(io, "main", "main", "tier2", "-", "roc", default_roc_bin, "-", "-");
+            _ = try s.addVariant(io, "main", "main", "tier2", "-", "roc", default_roc_bin, "-", "-", "auto");
         }
         return s;
     }
@@ -117,6 +120,7 @@ pub const Store = struct {
             gpa.free(v.compiler_path);
             gpa.free(v.binary_blake3);
             gpa.free(v.maintainer_sig);
+            gpa.free(v.scope);
         }
         self.variants.deinit(gpa);
         for (self.repos.items) |r| {
@@ -211,6 +215,7 @@ pub const Store = struct {
                     .compiler_path = try self.gpa.dupe(u8, p.next() orelse ""),
                     .binary_blake3 = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .maintainer_sig = try self.gpa.dupe(u8, p.next() orelse "-"),
+                    .scope = try self.gpa.dupe(u8, p.next() orelse "auto"),
                 });
             }
         }
@@ -274,6 +279,8 @@ pub const Store = struct {
                     .y_rss = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
                     .is_c_ref = std.mem.eql(u8, p.next() orelse "0", "1"),
                     .stdout_blake3 = try self.gpa.dupe(u8, p.next() orelse "-"),
+                    .y_text = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .same_code = std.mem.eql(u8, p.next() orelse "0", "1"),
                 });
             }
         }
@@ -320,6 +327,7 @@ pub const Store = struct {
         compiler_path: []const u8,
         binary_blake3: []const u8,
         maintainer_sig: []const u8,
+        scope: []const u8,
     ) !u64 {
         const id: u64 = self.variants.items.len;
         try self.variants.append(self.gpa, .{
@@ -332,11 +340,12 @@ pub const Store = struct {
             .compiler_path = try self.gpa.dupe(u8, compiler_path),
             .binary_blake3 = try self.gpa.dupe(u8, binary_blake3),
             .maintainer_sig = try self.gpa.dupe(u8, maintainer_sig),
+            .scope = try self.gpa.dupe(u8, scope),
         });
         const line = try std.fmt.allocPrint(
             self.gpa,
-            "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
-            .{ id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig },
+            "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
+            .{ id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope },
         );
         defer self.gpa.free(line);
         try self.appendLine(io, "variants.log", line);
@@ -358,8 +367,8 @@ pub const Store = struct {
         for (self.variants.items) |v| {
             const line = try std.fmt.allocPrint(
                 self.gpa,
-                "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
-                .{ v.id, v.name, v.kind, v.trust, v.parents, v.author, v.compiler_path, v.binary_blake3, v.maintainer_sig },
+                "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
+                .{ v.id, v.name, v.kind, v.trust, v.parents, v.author, v.compiler_path, v.binary_blake3, v.maintainer_sig, v.scope },
             );
             defer self.gpa.free(line);
             try buf.appendSlice(self.gpa, line);
@@ -447,11 +456,20 @@ pub const Store = struct {
             .y_rss = obs.y_rss,
             .is_c_ref = obs.is_c_ref,
             .stdout_blake3 = try self.gpa.dupe(u8, obs.stdout_blake3),
+            .y_text = obs.y_text,
+            .same_code = obs.same_code,
         });
         const line = try std.fmt.allocPrint(
             self.gpa,
-            "OBS|{d}|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}",
-            .{ obs.ts, obs.x, obs.x_ref, obs.p, obs.m, obs.y_fe, obs.y_cg, obs.y_rt, obs.y_rss, @as(u8, if (obs.is_c_ref) 1 else 0), obs.stdout_blake3 },
+            "OBS|{d}|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}",
+            .{
+                obs.ts, obs.x, obs.x_ref, obs.p, obs.m,
+                obs.y_fe, obs.y_cg, obs.y_rt, obs.y_rss,
+                @as(u8, if (obs.is_c_ref) 1 else 0),
+                obs.stdout_blake3,
+                obs.y_text,
+                @as(u8, if (obs.same_code) 1 else 0),
+            },
         );
         defer self.gpa.free(line);
         try self.appendLine(io, "observations.log", line);
@@ -518,7 +536,7 @@ pub const Store = struct {
         try w.print("CMD|{s}|{s}|{s}\n", .{ cmd, arg1, arg2 });
         try w.print("MILESTONE|{s}|{s}|{d:.3}\n", .{ self.milestone.id, self.milestone.title, self.milestone.target_ratio });
         for (self.variants.items) |v| {
-            try w.print("VARIANT|{d}|{s}|{s}|{s}|{s}|{s}\n", .{ v.id, v.name, v.kind, v.trust, v.parents, v.author });
+            try w.print("VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}\n", .{ v.id, v.name, v.kind, v.trust, v.parents, v.author, v.scope });
         }
         for (self.repos.items) |r| {
             try w.print("REPO|{d}|{s}|{s}|{s}|{d:.3}|{d}|{s}\n", .{
@@ -532,8 +550,11 @@ pub const Store = struct {
             try w.print("LEASE|{d}|{d}|{d}\n", .{ l.x, l.p, l.m });
         }
         for (self.observations.items) |o| {
-            try w.print("OBS|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}\n", .{
-                o.x, o.x_ref, o.p, o.m, o.y_fe, o.y_cg, o.y_rt, o.y_rss, @as(u8, if (o.is_c_ref) 1 else 0),
+            try w.print("OBS|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{d:.6}|{d}\n", .{
+                o.x, o.x_ref, o.p, o.m, o.y_fe, o.y_cg, o.y_rt, o.y_rss,
+                @as(u8, if (o.is_c_ref) 1 else 0),
+                o.y_text,
+                @as(u8, if (o.same_code) 1 else 0),
             });
         }
         const ev_start = if (self.events.items.len > 12) self.events.items.len - 12 else 0;

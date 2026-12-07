@@ -99,6 +99,71 @@ Manifold :: [].{
 		$grid
 	}
 
+	## Bounded preference cone for `--opt=speed` runtime optimization PRs:
+	## Compile-time weight (fe + cg) lives in [0.10, 0.25] (3:1 to 9:1 runtime-to-compile
+	## marginal exchange rate), while runtime/memory weights (arm64, x86_64, mem_arc)
+	## span [0.75, 0.90] across hardware/allocator tradeoffs.
+	## Eliminates absurd (96% compile, 1% runtime) corners AND blocks death-by-a-thousand-cuts.
+	build_speed_cone : U64 -> List(F64)
+	build_speed_cone = |d| {
+		var $grid = List.with_capacity(60 * d)
+		# 8 anchor directions spanning (arm64, x86, mem) x (10%..25% compile weight)
+		anchors = [
+			[0.05, 0.05, 0.66, 0.14, 0.10],
+			[0.05, 0.05, 0.14, 0.66, 0.10],
+			[0.05, 0.05, 0.22, 0.22, 0.46],
+			[0.08, 0.17, 0.33, 0.33, 0.09],
+			[0.12, 0.13, 0.30, 0.30, 0.15],
+			[0.05, 0.20, 0.51, 0.14, 0.10],
+			[0.05, 0.20, 0.14, 0.51, 0.10],
+			[0.05, 0.20, 0.18, 0.18, 0.39],
+		]
+		for a in anchors {
+			for j in 0.U64..<d {
+				$grid = $grid.append(Math.get_f64(a, j))
+			}
+		}
+
+		# 52 Halton interior directions strictly inside the --opt=speed cone
+		for s in 1.U64..=52 {
+			u_ct = halton(s + 3, 2)
+			ct_total = 0.10 + 0.15 * u_ct
+			u_fe = halton(s + 3, 3)
+			w_fe = ct_total * (0.20 + 0.60 * u_fe)
+			w_cg = ct_total - w_fe
+
+			rt_budget = 1.0 - ct_total
+			e_arm = (-Math.ln(halton(s + 11, 5).max(0.03).min(0.97))).max(0.08)
+			e_x86 = (-Math.ln(halton(s + 11, 7).max(0.03).min(0.97))).max(0.08)
+			e_mem = (-Math.ln(halton(s + 11, 11).max(0.03).min(0.97))).max(0.05)
+			esum = e_arm + e_x86 + e_mem
+			w_arm = rt_budget * e_arm / esum
+			w_x86 = rt_budget * e_x86 / esum
+			w_mem = rt_budget * e_mem / esum
+
+			row = [w_fe, w_cg, w_arm, w_x86, w_mem]
+			for j in 0.U64..<d {
+				$grid = $grid.append(Math.get_f64(row, j))
+			}
+		}
+		$grid
+	}
+
+	## Preference cone for Stage 0 `COMPILE_ONLY` PRs (identical emitted .text BLAKE3):
+	## Concentrates 96% weight on (frontend_ct, codegen_ct) since runtime & RSS are provably 0.
+	build_compile_cone : U64 -> List(F64)
+	build_compile_cone = |d| {
+		var $grid = List.with_capacity(20 * d)
+		for s in 0.U64..<20 {
+			frac = 0.05 + 0.90 * (s.to_f64() / 19.0)
+			row = [0.96 * frac, 0.96 * (1.0 - frac), 0.015, 0.015, 0.01]
+			for j in 0.U64..<d {
+				$grid = $grid.append(Math.get_f64(row, j))
+			}
+		}
+		$grid
+	}
+
 	## Build H deterministic Halton QMC points in [utopia, ref]^d for fast, zero-jitter 5D hypervolume.
 	build_hv_points : U64, U64, F64, F64 -> List(F64)
 	build_hv_points = |h_count, d, utopia, ref_pt| {
@@ -398,15 +463,42 @@ Manifold :: [].{
 				}
 			}
 
+			# Cone dominance check: if some base variant `b` beats `cand` strictly on
+			# EVERY preference vector lambda in the active cone (min_lambda lambda.(z(c) - z(b)) > 0.012),
+			# then `cand` is strictly cone-dominated (blocks both runtime pessimizations and
+			# death-by-a-thousand-cuts bad compile-time exchange rates).
+			var $strictly_dom = False
+			for b in base_set {
+				var $min_cone_gap = 1.0e30
+				for l in 0.U64..<num_prefs {
+					var $gap = 0.0
+					for j in 0.U64..<d {
+						lam_j = Math.get_f64(pref_grid, l * d + j)
+						diff = Math.get_f64($zs, cand * d + j) - Math.get_f64($zs, b * d + j)
+						$gap = $gap + lam_j * diff
+					}
+					if $gap < $min_cone_gap {
+						$min_cone_gap = $gap
+					}
+				}
+				if $min_cone_gap > 0.012 {
+					$strictly_dom = True
+					break
+				}
+			}
+
 			# ROPE-aware geometric classification:
 			# 1. If every factor is within +/-2.5% of main, it is practically a No-Op.
-			# 2. Genuine frontier expansion requires exceeding the 5D Chebyshev noise floor
+			# 2. Direct Pareto domination by any base variant -> Dominated.
+			# 3. Genuine frontier expansion requires exceeding the 5D Chebyshev noise floor
 			#    (signed dist < -0.012 or hypervolume gain > 0.002).
-			# 3. Strictly dominated interior requires signed dist > +0.010.
-			# 4. Otherwise it sits on the existing frontier (tradeoff slide matched by witness).
+			# 4. Strictly dominated interior requires signed dist > +0.010.
+			# 5. Otherwise it sits on the existing frontier (tradeoff slide matched by witness).
 			if $linf < 0.025 {
 				$noop_cnt = $noop_cnt + 1
-			} else if dhv > 0.002 or $min_signed < -0.012 {
+			} else if $strictly_dom {
+				$dom_cnt = $dom_cnt + 1
+			} else if $min_signed < -0.012 or (dhv > 0.002 and $min_signed < -0.005) {
 				$expands_cnt = $expands_cnt + 1
 			} else if $min_signed > 0.010 {
 				$dom_cnt = $dom_cnt + 1

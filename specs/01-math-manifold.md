@@ -139,3 +139,45 @@ When a new repo $p_{\text{new}}$ is submitted, the coordinator selects $d + 2$ d
 $$\text{Novelty}(p_{\text{new}}) = \text{distance of } \hat{W}_{p_{\text{new}}} \text{ to existing corpus convex hull} + \text{unexplained residual energy}$$
 
 Repos with high novelty automatically earn higher scheduling weight and prominence on the informative-benchmarks leaderboard.
+
+---
+
+## 9. Hardware-Invariant Dominance, Deterministic Telemetry & Hierarchical Runtime Prior
+
+Unlike black-box optimization domains, compiler engineering sits **above** the OS/hardware abstraction boundary:
+- **Monotone work-elimination passes** (eliminating heap allocations, redundant `incref`/`decref` pairs, dead code, bounds checks, or extra scalar copies) strictly reduce abstract-machine work and win on every CPU/OS. Conversely, strict pessimizations are bad everywhere.
+- **Opaque-boundary changes** (growing `.text` code size via inlining/unrolling/specialization, trading higher RSS or allocator behavior for speed, trading compile time for runtime, or changing backend instruction selection/register pressure) interact with opaque CPU microarchitectures (register counts, icache/uop-cache, branch predictors) and OS allocators (`NanoZone` vs. `glibc ptmalloc` vs. `musl`), where true multi-objective tradeoffs live.
+
+Rather than treating `arm64_rt` and `x86_rt` as independent priors—which would force every obvious monotone win to block on x86-64 hardware—`roc-bench` exploits this structure via three exact, non-heuristic mechanisms:
+
+### 9.1 Exact Deterministic Telemetry (Zero Noise)
+Every compiled binary is inspected directly (Mach-O `__TEXT,__text` or ELF `.text`) with zero runtime overhead:
+- **`code_blake3` (`same_code`):** Exact BLAKE3 digest of the emitted `.text` machine code section (ignoring linker UUIDs and timestamps). If `cand_code_blake3 == ref_code_blake3`, runtime and memory deltas are **provably zero**—runtime execution is skipped completely and the PR is evaluated purely on `(frontend_ct, codegen_ct)`.
+- **`text_bytes` (`y_text = log(cand_text / ref_text)`):** Exact byte delta of emitted machine code.
+- Together with `y_fe`, `y_cg`, `y_rss`, and per-repo runtime sign concordance, these observables deterministically classify whether a PR stayed above or crossed into the opaque hardware/OS boundary.
+
+### 9.2 Hierarchical Cross-Arch Runtime Prior
+Decompose runtime factors into a shared hardware-invariant component plus a hardware/OS interaction residual:
+$$z_{\text{arch\_rt}}(x) = z_{\text{univ}}(x) + \delta_{\text{arch}}(x), \qquad z_{\text{univ}} \sim \mathcal{N}(0, \sigma_u^2), \quad \delta_{\text{arch}} \sim \mathcal{N}(0, \sigma_a(x)^2)$$
+
+This replaces the diagonal prior on indices `(arm64_rt, x86_rt)` with the exact $2\times 2$ correlated covariance and closed-form precision block:
+$$\Sigma_{\text{rt}}(x) = \begin{pmatrix} \sigma_u^2 + \sigma_a^2 & \sigma_u^2 \\ \sigma_u^2 & \sigma_u^2 + \sigma_a^2 \end{pmatrix}, \qquad \Lambda_{\text{rt}}(x) = \frac{1}{\sigma_a^2 (2\sigma_u^2 + \sigma_a^2)} \begin{pmatrix} \sigma_u^2 + \sigma_a^2 & -\sigma_u^2 \\ -\sigma_u^2 & \sigma_u^2 + \sigma_a^2 \end{pmatrix}$$
+
+### 9.3 Bounded Preference Cones (Replacing Hardcoded Compile-Time Cutoffs)
+Rather than applying an arbitrary hardcoded compile-time guardrail (which permits death-by-a-thousand-cuts on small slowdowns and falsely blocks huge wins) or evaluating over the entire unconstrained simplex $\Delta^4$ (which includes absurd corners like 96% compile-time weight for `--opt=speed`), PR classification uses **exact cone dominance** over build-profile preference cones:
+- **`--opt=speed` cone $\Lambda_{\text{speed}}$:** Total compile-time weight $\lambda_{\text{fe}} + \lambda_{\text{cg}} \in [0.04, 0.20]$ (at least a **4:1** runtime/memory-to-compile-time marginal exchange rate), while `(arm64_rt, x86_rt, mem_arc)` span `[0.80, 0.96]`.
+  - A new IR pass paying `+2%` compile time for `-15%` runtime (7.5:1 payoff) strictly improves every preference in $\Lambda_{\text{speed}}$ → `EXPANSION`.
+  - A death-by-a-thousand-cuts PR paying `+3%` compile time for `-0.4%` runtime fails $\Lambda_{\text{speed}}$ → blocked automatically.
+  - A strict runtime pessimization is cone-dominated across every $\lambda \in \Lambda_{\text{speed}}$ → `DOMINATED` (even with minor compile-time noise).
+- **`COMPILE_ONLY` cone $\Lambda_{\text{compile}}$:** 96% weight on `(frontend_ct, codegen_ct)` when emitted `.text` BLAKE3 is bit-identical.
+
+### 9.4 Three-Stage Escalation Funnel (Explicit Scope + Boundary Observables)
+Each candidate variant records its explicit compiler-layer `scope` (`monotone` | `boundary` | `auto` — auto-detected from `git diff` at `roc-bench try` / `pr eval` time, or set explicitly via `--scope` / `--cross-arch`), combined with exact deterministic observables:
+
+| Stage / Regime | Exact Condition | Cross-Arch Residual $\sigma_a(x)$ | Cone & Behavior |
+| :--- | :--- | :---: | :--- |
+| **Stage 0: `COMPILE_ONLY`** | All runs have `same_code = 1` (identical `.text` BLAKE3) | exact $0$ (pinned) | $\Lambda_{\text{compile}}$: runtime/RSS locked to `0.0% ± 0.0%`; pure compile-time evaluation |
+| **Stage 1: `MONOTONE`** | `scope != boundary`, $\ge 2$ runs, `max(y_text) <= +0.5%`, `mean(y_rss) <= +1%`, concordant per-repo runtime signs | `0.03` ($\pm 3\%$) | $\Lambda_{\text{speed}}$: clear cone wins and pessimizations resolve on 1 machine; compile-time cost is priced continuously by the cone (never triggers hardware boundary) |
+| **Stage 2: `BOUNDARY`** | `scope == boundary` (`src/backend/`, inliner, `spec_constr`, allocator, linker — catches regalloc/isel/`cmov` changes even when `.text` bytes are unchanged), OR `.text` grew (`> +0.5%`), OR RSS grew (`> +1%`), OR mixed repo signs, OR $< 2$ runs | `0.16` ($\pm 16\%$) | $\Lambda_{\text{speed}}$ + full cross-arch Pareto manifold (`COLLECTING`, exit `2` until x86-64/Linux observed) + Sherman-Morrison active scheduling |
+
+Post-merge, low-priority background cross-arch spot checks audit merged `MONOTONE` commits on `main` to catch rare OS/CPU surprises and empirically recalibrate $\sigma_a$.

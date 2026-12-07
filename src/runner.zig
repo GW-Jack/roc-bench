@@ -22,19 +22,121 @@ pub const ExecMeasurement = struct {
     }
 };
 
+pub const CodeSectionInfo = struct {
+    text_bytes: u64,
+    code_blake3: [64]u8,
+};
+
 pub const PairResult = struct {
     y_fe: f64,
     y_cg: f64,
     y_rt: f64,
     y_rss: f64,
+    y_text: f64 = 0.0,
+    same_code: bool = false,
     stdout_blake3: [64]u8,
     base_runtime_ms: f64,
     cand_runtime_ms: f64,
     base_rss_kb: u64,
     cand_rss_kb: u64,
+    base_text_bytes: u64 = 0,
+    cand_text_bytes: u64 = 0,
     agreed_via_tol: bool = false,
     perturbed_ok: bool = false,
 };
+
+/// Inspect the exact `.text` machine-code section of a compiled Mach-O 64-bit or ELF 64-bit
+/// executable. Returns its exact byte length and BLAKE3 digest (ignoring linker UUIDs,
+/// timestamps, and code-signing metadata).
+pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
+    // 1. Mach-O 64-bit (macOS arm64 / x86_64)
+    if (bytes.len >= @sizeOf(std.macho.mach_header_64)) {
+        const magic = std.mem.readInt(u32, bytes[0..4], .little);
+        if (magic == std.macho.MH_MAGIC_64) {
+            const hdr = std.mem.bytesToValue(std.macho.mach_header_64, bytes[0..@sizeOf(std.macho.mach_header_64)]);
+            var off: usize = @sizeOf(std.macho.mach_header_64);
+            var cmd_idx: u32 = 0;
+            while (cmd_idx < hdr.ncmds and off + 8 <= bytes.len) : (cmd_idx += 1) {
+                const cmd = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                const cmdsize = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+                if (cmdsize < 8 or off + cmdsize > bytes.len) break;
+                if (cmd == @intFromEnum(std.macho.LC.SEGMENT_64) and cmdsize >= @sizeOf(std.macho.segment_command_64)) {
+                    const seg = std.mem.bytesToValue(
+                        std.macho.segment_command_64,
+                        bytes[off..][0..@sizeOf(std.macho.segment_command_64)],
+                    );
+                    if (std.mem.eql(u8, std.mem.sliceTo(&seg.segname, 0), "__TEXT")) {
+                        var sect_off = off + @sizeOf(std.macho.segment_command_64);
+                        var si: u32 = 0;
+                        while (si < seg.nsects and sect_off + @sizeOf(std.macho.section_64) <= off + cmdsize) : (si += 1) {
+                            const sect = std.mem.bytesToValue(
+                                std.macho.section_64,
+                                bytes[sect_off..][0..@sizeOf(std.macho.section_64)],
+                            );
+                            if (std.mem.eql(u8, std.mem.sliceTo(&sect.sectname, 0), "__text")) {
+                                const start: usize = @intCast(sect.offset);
+                                const len: usize = @intCast(sect.size);
+                                if (start + len <= bytes.len) {
+                                    return .{
+                                        .text_bytes = sect.size,
+                                        .code_blake3 = crypto.blake3Hex(bytes[start .. start + len]),
+                                    };
+                                }
+                            }
+                            sect_off += @sizeOf(std.macho.section_64);
+                        }
+                    }
+                }
+                off += cmdsize;
+            }
+            return error.TextSectionNotFound;
+        }
+    }
+
+    // 2. ELF 64-bit (Linux x86_64 / arm64)
+    if (bytes.len >= @sizeOf(std.elf.Elf64_Ehdr) and std.mem.eql(u8, bytes[0..4], "\x7fELF") and bytes[4] == std.elf.ELFCLASS64) {
+        const ehdr = std.mem.bytesToValue(std.elf.Elf64_Ehdr, bytes[0..@sizeOf(std.elf.Elf64_Ehdr)]);
+        const sh_size: usize = ehdr.e_shentsize;
+        if (sh_size < @sizeOf(std.elf.Elf64_Shdr) or ehdr.e_shoff == 0) return error.TextSectionNotFound;
+        const strtab_hdr_off: usize = @intCast(ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * sh_size);
+        if (strtab_hdr_off + @sizeOf(std.elf.Elf64_Shdr) > bytes.len) return error.TextSectionNotFound;
+        const strtab_hdr = std.mem.bytesToValue(std.elf.Elf64_Shdr, bytes[strtab_hdr_off..][0..@sizeOf(std.elf.Elf64_Shdr)]);
+        const strtab_start: usize = @intCast(strtab_hdr.sh_offset);
+        const strtab_end: usize = strtab_start + @as(usize, @intCast(strtab_hdr.sh_size));
+        if (strtab_end > bytes.len) return error.TextSectionNotFound;
+        const strtab = bytes[strtab_start..strtab_end];
+
+        var si: u16 = 0;
+        while (si < ehdr.e_shnum) : (si += 1) {
+            const hoff: usize = @intCast(ehdr.e_shoff + @as(u64, si) * sh_size);
+            if (hoff + @sizeOf(std.elf.Elf64_Shdr) > bytes.len) break;
+            const sh = std.mem.bytesToValue(std.elf.Elf64_Shdr, bytes[hoff..][0..@sizeOf(std.elf.Elf64_Shdr)]);
+            const name_off: usize = @intCast(sh.sh_name);
+            if (name_off < strtab.len) {
+                const name = std.mem.sliceTo(strtab[name_off..], 0);
+                if (std.mem.eql(u8, name, ".text")) {
+                    const start: usize = @intCast(sh.sh_offset);
+                    const len: usize = @intCast(sh.sh_size);
+                    if (start + len <= bytes.len) {
+                        return .{
+                            .text_bytes = sh.sh_size,
+                            .code_blake3 = crypto.blake3Hex(bytes[start .. start + len]),
+                        };
+                    }
+                }
+            }
+        }
+        return error.TextSectionNotFound;
+    }
+
+    return error.UnsupportedBinaryFormat;
+}
+
+pub fn inspectCodeSection(gpa: Allocator, io: Io, bin_path: []const u8) !CodeSectionInfo {
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, bin_path, gpa, .limited(256 * 1024 * 1024));
+    defer gpa.free(bytes);
+    return inspectCodeSectionBytes(bytes);
+}
 
 pub fn detectArchId() u64 {
     return switch (builtin.os.tag) {
@@ -223,6 +325,69 @@ pub fn compareOutputs(a: []const u8, b: []const u8, float_rel_tol: f64) OutputMa
         if (rel < float_rel_tol) return .tol;
     }
     return .diff;
+}
+
+/// Classify changed compiler source paths into explicit hardware-boundary scope:
+///   - "boundary": touches codegen/backend, inlining/specialization, allocator, or linker
+///     (can diverge across CPU microarchitectures/OS allocators even if `.text` size is unchanged)
+///   - "monotone": touches only higher-level IR/frontend/stdlib passes
+///   - "auto": no recognizable compiler source diff
+pub fn classifyChangedCompilerPaths(paths_text: []const u8) []const u8 {
+    var saw_any = false;
+    var lines = std.mem.splitScalar(u8, paths_text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r\n");
+        if (line.len == 0) continue;
+        // Strip git status --porcelain prefix if present (" M src/..." or "?? src/...")
+        const path = if (line.len > 3 and line[2] == ' ') std.mem.trim(u8, line[3..], " ") else line;
+        if (!std.mem.startsWith(u8, path, "src/")) continue;
+        saw_any = true;
+        if (std.mem.startsWith(u8, path, "src/backend/") or
+            std.mem.indexOf(u8, path, "inline") != null or
+            std.mem.indexOf(u8, path, "spec_constr") != null or
+            std.mem.indexOf(u8, path, "specialize") != null or
+            std.mem.indexOf(u8, path, "alloc") != null or
+            std.mem.indexOf(u8, path, "linker") != null)
+        {
+            return "boundary";
+        }
+    }
+    return if (saw_any) "monotone" else "auto";
+}
+
+/// Inspect the git worktree containing `compiler_path` (if any) to record explicit
+/// compiler-layer scope (`"monotone"` | `"boundary"` | `"auto"`).
+pub fn detectCompilerScope(gpa: Allocator, io: Io, compiler_path: []const u8) []const u8 {
+    const dir = std.fs.path.dirname(compiler_path) orelse ".";
+    const top_res = std.process.run(gpa, io, .{
+        .argv = &.{ "git", "--no-optional-locks", "-C", dir, "rev-parse", "--show-toplevel" },
+    }) catch return "auto";
+    defer gpa.free(top_res.stdout);
+    defer gpa.free(top_res.stderr);
+    const repo = std.mem.trim(u8, top_res.stdout, " \r\n");
+    if (repo.len == 0) return "auto";
+
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(gpa);
+
+    if (std.process.run(gpa, io, .{
+        .argv = &.{ "git", "--no-optional-locks", "-C", repo, "diff", "--name-only", "main...HEAD" },
+    })) |diff_res| {
+        defer gpa.free(diff_res.stdout);
+        defer gpa.free(diff_res.stderr);
+        combined.appendSlice(gpa, diff_res.stdout) catch {};
+        combined.append(gpa, '\n') catch {};
+    } else |_| {}
+
+    if (std.process.run(gpa, io, .{
+        .argv = &.{ "git", "--no-optional-locks", "-C", repo, "status", "--porcelain", "--", "src" },
+    })) |st_res| {
+        defer gpa.free(st_res.stdout);
+        defer gpa.free(st_res.stderr);
+        combined.appendSlice(gpa, st_res.stdout) catch {};
+    } else |_| {}
+
+    return classifyChangedCompilerPaths(combined.items);
 }
 
 pub fn checkCompilerBuildMode(gpa: Allocator, io: Io, roc_bin: []const u8, allow_debug: bool) !void {
@@ -498,6 +663,9 @@ fn runRocCommandTimed(
 
 /// Run an interleaved paired A/B benchmark of two Roc compilers (cand vs ref) on a repo.
 /// Dispatches cleanly by `m.mode` ("app" | "test" | "check").
+/// When `skip_runtime_if_same_code` is true (A/B PR comparison) and the emitted `.text`
+/// machine code sections have identical BLAKE3 digests, Stage 0 exact gating skips
+/// redundant runtime execution and reports exact `y_rt = 0, y_rss = 0, same_code = true`.
 pub fn runInterleavedRocPair(
     gpa: Allocator,
     io: Io,
@@ -507,6 +675,7 @@ pub fn runInterleavedRocPair(
     m: manifest_mod.Manifest,
     num_pairs: u64,
     scratch_dir: []const u8,
+    skip_runtime_if_same_code: bool,
 ) !PairResult {
     try prepareExternalSource(gpa, io, repo_dir, m);
 
@@ -548,6 +717,8 @@ pub fn runInterleavedRocPair(
             .y_cg = if (is_test) mean_log * 0.5 else 0.0,
             .y_rt = if (is_test) mean_log else 0.0,
             .y_rss = 0.0,
+            .y_text = 0.0,
+            .same_code = !is_test,
             .stdout_blake3 = expected_hash,
             .base_runtime_ms = sum_ref / pf,
             .cand_runtime_ms = sum_cand / pf,
@@ -564,6 +735,34 @@ pub fn runInterleavedRocPair(
 
     const ct_ref = try buildRocBinary(gpa, io, ref_roc_bin, repo_dir, m.roc_entry, ref_out);
     const ct_cand = try buildRocBinary(gpa, io, cand_roc_bin, repo_dir, m.roc_entry, cand_out);
+
+    const ref_code = try inspectCodeSection(gpa, io, ref_out);
+    const cand_code = try inspectCodeSection(gpa, io, cand_out);
+    const same_code = std.mem.eql(u8, &ref_code.code_blake3, &cand_code.code_blake3);
+    const y_text = @log(
+        @as(f64, @floatFromInt(@max(@as(u64, 1), cand_code.text_bytes))) /
+            @as(f64, @floatFromInt(@max(@as(u64, 1), ref_code.text_bytes))),
+    );
+
+    // Stage 0 Exact Gate: identical emitted `.text` machine code on a candidate PR
+    // proves runtime & RSS deltas are zero — skip runtime execution completely.
+    if (skip_runtime_if_same_code and same_code) {
+        return .{
+            .y_fe = @log(ct_cand.frontend_ms / ct_ref.frontend_ms),
+            .y_cg = @log(ct_cand.codegen_ms / ct_ref.codegen_ms),
+            .y_rt = 0.0,
+            .y_rss = 0.0,
+            .y_text = 0.0,
+            .same_code = true,
+            .stdout_blake3 = cand_code.code_blake3,
+            .base_runtime_ms = 0.0,
+            .cand_runtime_ms = 0.0,
+            .base_rss_kb = 0,
+            .cand_rss_kb = 0,
+            .base_text_bytes = ref_code.text_bytes,
+            .cand_text_bytes = cand_code.text_bytes,
+        };
+    }
 
     // Warmup + determinism & miscompile verification
     var expected_hash: [64]u8 = undefined;
@@ -635,11 +834,15 @@ pub fn runInterleavedRocPair(
         .y_cg = @log(ct_cand.codegen_ms / ct_ref.codegen_ms),
         .y_rt = sum_log_rt / pf,
         .y_rss = sum_log_rss / pf,
+        .y_text = y_text,
+        .same_code = same_code,
         .stdout_blake3 = expected_hash,
         .base_runtime_ms = sum_ref_ms / pf,
         .cand_runtime_ms = sum_cand_ms / pf,
         .base_rss_kb = sum_ref_rss / pairs,
         .cand_rss_kb = sum_cand_rss / pairs,
+        .base_text_bytes = ref_code.text_bytes,
+        .cand_text_bytes = cand_code.text_bytes,
         .perturbed_ok = perturbed_ok,
     };
 }
@@ -786,4 +989,50 @@ test "compareOutputs handles exact and explicit float tolerance" {
     try testing.expectEqual(OutputMatch.diff, compareOutputs("nbody=-169075.1638", "nbody=-169075.1639", 0.0));
     try testing.expectEqual(OutputMatch.tol, compareOutputs("nbody=-169075.1638", "nbody=-169075.1639", 1e-6));
     try testing.expectEqual(OutputMatch.diff, compareOutputs("nbody=-169075.1638", "nbody=-170000.0", 1e-6));
+}
+
+test "inspectCodeSectionBytes parses Mach-O 64-bit __TEXT,__text accurately" {
+    const testing = std.testing;
+    const hdr_sz = @sizeOf(std.macho.mach_header_64);
+    const seg_sz = @sizeOf(std.macho.segment_command_64);
+    const sect_sz = @sizeOf(std.macho.section_64);
+    const code_off: usize = hdr_sz + seg_sz + sect_sz;
+    const payload = [_]u8{ 0xD6, 0x5F, 0x03, 0xC0, 0x1F, 0x20, 0x03, 0xD5 };
+
+    var buf: [code_off + payload.len]u8 = @splat(0);
+    var hdr: std.macho.mach_header_64 = .{ .ncmds = 1, .sizeofcmds = seg_sz + sect_sz };
+    @memcpy(buf[0..hdr_sz], std.mem.asBytes(&hdr));
+
+    var seg: std.macho.segment_command_64 = .{
+        .cmd = .SEGMENT_64,
+        .cmdsize = seg_sz + sect_sz,
+        .segname = @splat(0),
+        .nsects = 1,
+    };
+    @memcpy(seg.segname[0..6], "__TEXT");
+    @memcpy(buf[hdr_sz .. hdr_sz + seg_sz], std.mem.asBytes(&seg));
+
+    var sect: std.macho.section_64 = .{
+        .sectname = @splat(0),
+        .segname = @splat(0),
+        .size = payload.len,
+        .offset = @intCast(code_off),
+    };
+    @memcpy(sect.sectname[0..6], "__text");
+    @memcpy(sect.segname[0..6], "__TEXT");
+    @memcpy(buf[hdr_sz + seg_sz .. code_off], std.mem.asBytes(&sect));
+    @memcpy(buf[code_off..], &payload);
+
+    const info = try inspectCodeSectionBytes(&buf);
+    try testing.expectEqual(@as(u64, payload.len), info.text_bytes);
+    const expected_hash = crypto.blake3Hex(&payload);
+    try testing.expectEqualStrings(&expected_hash, &info.code_blake3);
+}
+
+test "classifyChangedCompilerPaths distinguishes monotone IR passes from hardware-boundary layers" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("monotone", classifyChangedCompilerPaths("src/lir/arc.zig\nsrc/lir/range_prove.zig\n"));
+    try testing.expectEqualStrings("boundary", classifyChangedCompilerPaths("src/lir/arc.zig\nsrc/backend/llvm/Builder.zig\n"));
+    try testing.expectEqualStrings("boundary", classifyChangedCompilerPaths("src/lir/inline_plan.zig\n"));
+    try testing.expectEqualStrings("auto", classifyChangedCompilerPaths("README.md\n"));
 }

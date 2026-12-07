@@ -91,20 +91,71 @@ echo "$OUT_VOL2"
 echo "$OUT_VOL2" | grep -q "x=1"
 echo "PASS: Tier-2 promotion verified (volunteer-node picked up signed/approved variant 1)"
 
-echo "=== 11. Verify all CLI manifold queries on real collected observations ==="
+echo "=== 11. Verify all CLI manifold queries & 3-Stage Regimes (COMPILE_ONLY / MONOTONE / BOUNDARY) ==="
 "$RB" --url "$URL" gaps
 "$RB" --url "$URL" pr list
+# Variant 1 ran with identical compiler binary -> Stage 0 COMPILE_ONLY (same_code=true, runtime provably 0)
 set +e
-PR_OUT="$("$RB" --url "$URL" pr status 1)"
-PR_EXIT=$?
+PR1_OUT="$("$RB" --url "$URL" pr status 1)"
 set -e
-echo "$PR_OUT"
-echo "pr status 1 exit code = $PR_EXIT"
-if [ "$PR_EXIT" -ne 2 ]; then
-    echo "FAIL: expected exit code 2 (COLLECTING) when x86_rt is unobserved, got $PR_EXIT"
+echo "$PR1_OUT"
+echo "$PR1_OUT" | grep -q "REGIME:       COMPILE_ONLY"
+echo "PASS: Stage 0 COMPILE_ONLY detected automatically from identical .text BLAKE3"
+
+# Variant 2: Stage 1 MONOTONE universal win on ARM64 alone (new pass adds +4% codegen compile time,
+# but scope=monotone, code_size <= 0, rss <= 0, concordant -16% runtime -> inside --opt=speed cone, resolves exit 0)
+"$RB" --url "$URL" --allow-debug-compiler try monotone-arc-win --compiler "$ROC_BIN" --author jack --scope monotone >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|2|0|0|0|0.010000|0.040000|-0.160000|-0.060000|0|a1|-0.020000|0" >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|2|0|1|0|0.010000|0.035000|-0.170000|-0.050000|0|a2|-0.015000|0" >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|2|0|2|0|0.010000|0.045000|-0.150000|-0.070000|0|a3|-0.010000|0" >/dev/null
+set +e
+PR2_OUT="$("$RB" --url "$URL" pr status 2)"
+PR2_EXIT=$?
+set -e
+echo "$PR2_OUT"
+echo "$PR2_OUT" | grep -q "REGIME:       MONOTONE"
+echo "$PR2_OUT" | grep -q "VERDICT:      EXPANSION"
+if [ "$PR2_EXIT" -ne 0 ]; then
+    echo "FAIL: expected exit code 0 for clear Stage 1 MONOTONE win on ARM64 alone, got $PR2_EXIT"
     exit 1
 fi
-echo "PASS: Cross-arch uncertainty guard returned exit code 2 (COLLECTING)"
+echo "PASS: Stage 1 MONOTONE win (even with +4% pass compile time) resolved immediately on ARM64 alone (exit 0)"
+
+# Variant 3: Stage 2 BOUNDARY via explicit compiler scope (--scope boundary, e.g. regalloc/cmov
+# with ZERO .text size change!) -> still triggers BOUNDARY and returns exit 2 (COLLECTING)
+"$RB" --url "$URL" --allow-debug-compiler try boundary-regalloc --compiler "$ROC_BIN" --author jack --scope boundary >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|3|0|0|0|0.000000|0.010000|-0.090000|0.000000|0|b1|0.000000|0" >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|3|0|1|0|0.000000|0.010000|-0.100000|0.000000|0|b2|0.000000|0" >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|3|0|2|0|0.000000|0.010000|-0.080000|0.000000|0|b3|0.000000|0" >/dev/null
+set +e
+PR3_OUT="$("$RB" --url "$URL" pr status 3)"
+PR3_EXIT=$?
+set -e
+echo "$PR3_OUT"
+echo "$PR3_OUT" | grep -q "REGIME:       BOUNDARY"
+if [ "$PR3_EXIT" -ne 2 ]; then
+    echo "FAIL: expected exit code 2 (COLLECTING) for Stage 2 BOUNDARY PR when x86_rt is unobserved, got $PR3_EXIT"
+    exit 1
+fi
+echo "PASS: Stage 2 BOUNDARY (scope=boundary even with y_text=0) escalated to cross-arch guard (exit 2)"
+
+# Variant 4: Stage 1 MONOTONE strict pessimization (+15% runtime) -> cone-dominated immediately on ARM64 alone (exit 3)
+"$RB" --url "$URL" --allow-debug-compiler try monotone-pessimization --compiler "$ROC_BIN" --author jack --scope monotone >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|4|0|0|0|0.005000|0.005000|0.150000|0.000000|0|p1|0.000000|0" >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|4|0|1|0|0.005000|0.005000|0.140000|0.000000|0|p2|0.000000|0" >/dev/null
+curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|4|0|2|0|0.005000|0.005000|0.160000|0.000000|0|p3|0.000000|0" >/dev/null
+set +e
+PR4_OUT="$("$RB" --url "$URL" pr status 4)"
+PR4_EXIT=$?
+set -e
+echo "$PR4_OUT"
+echo "$PR4_OUT" | grep -q "VERDICT:      DOMINATED"
+if [ "$PR4_EXIT" -ne 3 ]; then
+    echo "FAIL: expected exit code 3 (DOMINATED) for strict pessimization on ARM64 alone, got $PR4_EXIT"
+    exit 1
+fi
+echo "PASS: Strict pessimization rejected immediately as DOMINATED on ARM64 alone (exit 3)"
+
 "$RB" --url "$URL" ask --for arm64-prod
 "$RB" --url "$URL" profiles --count 2
 "$RB" --url "$URL" repo list

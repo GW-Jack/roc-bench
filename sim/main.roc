@@ -376,5 +376,84 @@ main! = || {
 	Stdout.line!("  1) Dev fast-compile profile:  opt=${variant_name(w, q_dev.optimal_variant)} | main regret=${Math.fmt3(q_dev.main_regret)} | local d(rt)/d(ct)=${Math.fmt3(q_dev.ct_to_rt_exchange)} via ${variant_name(w, q_dev.nearest_tradeoff_variant)}")
 	Stdout.line!("  2) Apple Silicon prod app:    opt=${variant_name(w, q_arm.optimal_variant)} | main regret=${Math.fmt3(q_arm.main_regret)} | local d(rt)/d(ct)=${Math.fmt3(q_arm.ct_to_rt_exchange)} via ${variant_name(w, q_arm.nearest_tradeoff_variant)}")
 	Stdout.line!("  3) Linux x86-64 server:       opt=${variant_name(w, q_x86.optimal_variant)} | main regret=${Math.fmt3(q_x86.main_regret)} | local d(rt)/d(ct)=${Math.fmt3(q_x86.ct_to_rt_exchange)} via ${variant_name(w, q_x86.nearest_tradeoff_variant)}")
+	Stdout.line!("")
+
+	# -------------------------------------------------------------------------
+	# EXPERIMENT 5: 3-Stage Hierarchical Cross-Arch Prior + Bounded Preference Cones (M5 Only)
+	# -------------------------------------------------------------------------
+	Stdout.line!("--- EXPERIMENT 5: Hierarchical Cross-Arch Prior + Bounded Preference Cones (M5 Only) ---")
+	e5_init = Estimator.init_dynamic(6, 3, 2, 3, 4, 5, [0, 1], [[], [], [], [], [], []])
+	# Only machine 0 (ARM64) observes 3 repos per candidate; machine 1 (x86-64) has ZERO observations!
+	e5_obs = [
+		# A/A noise calibration on machine 0
+		{ x: 0, x_ref: 0, p: 0, m: 0, y0: 0.005, y1: -0.004, y2: 0.006, y3: 0.002 },
+		{ x: 0, x_ref: 0, p: 1, m: 0, y0: -0.006, y1: 0.005, y2: -0.005, y3: -0.001 },
+		{ x: 0, x_ref: 0, p: 2, m: 0, y0: 0.003, y1: -0.003, y2: 0.004, y3: 0.002 },
+		# Variant 1: COMPILE_ONLY (same .text BLAKE3 -> runtime/RSS provably 0, -14% frontend)
+		{ x: 1, x_ref: 0, p: 0, m: 0, y0: -0.14, y1: -0.01, y2: 0.0, y3: 0.0 },
+		{ x: 1, x_ref: 0, p: 1, m: 0, y0: -0.15, y1: 0.00, y2: 0.0, y3: 0.0 },
+		{ x: 1, x_ref: 0, p: 2, m: 0, y0: -0.13, y1: -0.01, y2: 0.0, y3: 0.0 },
+		# Variant 2: MONOTONE win (new ARC pass: +3% codegen compile time, -16% ARM64 runtime, -8% RSS)
+		{ x: 2, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.03, y2: -0.16, y3: -0.08 },
+		{ x: 2, x_ref: 0, p: 1, m: 0, y0: 0.01, y1: 0.04, y2: -0.17, y3: -0.07 },
+		{ x: 2, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.03, y2: -0.15, y3: -0.09 },
+		# Variant 3: MONOTONE pessimization (+14% ARM64 runtime everywhere)
+		{ x: 3, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.01, y2: 0.14, y3: 0.05 },
+		{ x: 3, x_ref: 0, p: 1, m: 0, y0: 0.00, y1: 0.02, y2: 0.13, y3: 0.04 },
+		{ x: 3, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.01, y2: 0.15, y3: 0.06 },
+		# Variant 4: BOUNDARY tradeoff (scope=boundary / inlining: -10% ARM64 runtime, x86 unknown)
+		{ x: 4, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.03, y2: -0.10, y3: 0.02 },
+		{ x: 4, x_ref: 0, p: 1, m: 0, y0: 0.00, y1: 0.03, y2: -0.11, y3: 0.03 },
+		{ x: 4, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.02, y2: -0.09, y3: 0.02 },
+		# Variant 5: Bad compile-time exchange rate ("death by 1000 cuts": +4% ct for -0.4% rt)
+		{ x: 5, x_ref: 0, p: 0, m: 0, y0: 0.02, y1: 0.04, y2: -0.004, y3: 0.00 },
+		{ x: 5, x_ref: 0, p: 1, m: 0, y0: 0.02, y1: 0.04, y2: -0.003, y3: 0.00 },
+		{ x: 5, x_ref: 0, p: 2, m: 0, y0: 0.02, y1: 0.04, y2: -0.005, y3: 0.00 },
+	]
+	e5_regimes = [0, 2, 1, 1, 0, 1]
+	e5_est = Estimator.fit_with_regimes(e5_init, e5_obs, e5_regimes)
+	(e5_draws, _) = Manifold.sample_z_draws(e5_est, Rng.from_seed(555), 32)
+	speed_cone = Manifold.build_speed_cone(d)
+	num_speed = speed_cone.len() // d
+	compile_cone = Manifold.build_compile_cone(d)
+	num_compile = compile_cone.len() // d
+	e5_labels = [
+		"main",
+		"V1 COMPILE_ONLY (-14% fe)       ",
+		"V2 MONOTONE_WIN (+3% cg,-16% rt)",
+		"V3 MONOTONE_PESS (+14% rt)      ",
+		"V4 BOUNDARY (backend/inlining)  ",
+		"V5 BAD_EXCHANGE (+4% cg,-0.4%rt)",
+	]
+	for vx in 1.U64..<6 {
+		rg = match e5_regimes.get(vx) {
+			Ok(v) => v
+			Err(_) => 0
+		}
+		(cg, cnp) = if rg == 2 { (compile_cone, num_compile) } else { (speed_cone, num_speed) }
+		rep = Manifold.classify_pr(e5_est, vx, [0], e5_draws, 32, cg, cnp, hv_pts, h_count, utopia)
+		arm_m = Math.get_f64(e5_est.z_mean, vx * d + 2)
+		arm_s = Math.get_f64(e5_est.z_cov, vx * d * d + 2 * d + 2).max(0.0).sqrt()
+		x86_m = Math.get_f64(e5_est.z_mean, vx * d + 3)
+		x86_s = Math.get_f64(e5_est.z_cov, vx * d * d + 3 * d + 3).max(0.0).sqrt()
+		lbl = match e5_labels.get(vx) {
+			Ok(s) => s
+			Err(_) => "v"
+		}
+		top_p = match rep.classification {
+			FrontierExpansion => rep.p_expands
+			ManifoldSlide => rep.p_slides
+			Dominated => rep.p_dominated
+			NoOp => rep.p_noop
+		}
+		status = if x86_s > 0.09 {
+			"COLLECTING(needs x86)"
+		} else if top_p < 0.65 {
+			"COLLECTING(uncertain P=${Math.fmt3(top_p)})"
+		} else {
+			"${class_label(rep.classification)}(P=${Math.fmt3(top_p)})"
+		}
+		Stdout.line!("  ${lbl} | arm64=${Math.fmt_pct(arm_m)} +/-${Math.fmt3(arm_s * 100.0)}% | x86=${Math.fmt_pct(x86_m)} +/-${Math.fmt3(x86_s * 100.0)}% -> ${status}")
+	}
 	Stdout.line!("=======================================================================================")
 }

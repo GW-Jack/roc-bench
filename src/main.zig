@@ -43,8 +43,8 @@ fn printHelp(io: Io) void {
         \\COMMANDS:
         \\  coordinator start [--port 8787] [--host 127.0.0.1]
         \\  gaps                                     Active milestone progress & highest-payoff gaps
-        \\  try [name] [--compiler PATH] [--author U] [--wait]
-        \\  pr list | pr eval <name> [--compiler PATH] | pr approve <id> | pr status <id>
+        \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--wait]
+        \\  pr list | pr eval <name> [--compiler PATH] [--scope monotone|boundary|auto] | pr approve <id> | pr status <id>
         \\  compose <idA> <idB> [--compiler PATH]    Register or project PR composition
         \\  repro <id> --repo <dir> [--pairs 3]      Reproduce interleaved paired A/B locally
         \\  ask [--for PRESET | --repo NAME]         Query M̂ (dev, arm64-prod, x86-server, mem-tight)
@@ -313,6 +313,12 @@ pub fn main(init: std.process.Init) !u8 {
         const name = if (rest.len > 0 and !std.mem.startsWith(u8, rest[0], "-")) rest[0] else "try-local";
         const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
         const author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev");
+        const scope = if (hasFlag(rest, "--cross-arch"))
+            "boundary"
+        else if (findFlagValue(rest, "--scope")) |s|
+            s
+        else
+            runner.detectCompilerScope(gpa, io, compiler);
 
         runner.checkCompilerBuildMode(gpa, io, compiler, opts.allow_debug_compiler) catch |err| {
             if (err == error.DebugCompilerRejected) {
@@ -325,8 +331,8 @@ pub fn main(init: std.process.Init) !u8 {
         const bin_hash = crypto.blake3FileHex(gpa, io, compiler) catch @as([64]u8, @splat('0'));
         const payload = try std.fmt.allocPrint(
             gpa,
-            "VARIANT|{s}|try|tier1|-|{s}|{s}|{s}|-\n",
-            .{ name, author, compiler, &bin_hash },
+            "VARIANT|{s}|try|tier1|-|{s}|{s}|{s}|-|{s}\n",
+            .{ name, author, compiler, &bin_hash, scope },
         );
         defer gpa.free(payload);
 
@@ -343,15 +349,15 @@ pub fn main(init: std.process.Init) !u8 {
         } else {
             var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
             defer store.deinit();
-            const vid = try store.addVariant(io, name, "try", "tier1", "-", author, compiler, &bin_hash, "-");
+            const vid = try store.addVariant(io, name, "try", "tier1", "-", author, compiler, &bin_hash, "-", scope);
             vid_str = try std.fmt.allocPrint(gpa, "{d}", .{vid});
         }
         defer gpa.free(vid_str);
 
         const out = try std.fmt.allocPrint(
             gpa,
-            "SUBMITTED TRY: id={s}  name={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
-            .{ vid_str, name, &bin_hash, vid_str },
+            "SUBMITTED TRY: id={s}  name={s}  scope={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
+            .{ vid_str, name, scope, &bin_hash, vid_str },
         );
         defer gpa.free(out);
         writeStdout(io, out);
@@ -386,6 +392,12 @@ pub fn main(init: std.process.Init) !u8 {
             const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
             const author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev");
             const trust = if (hasFlag(rest, "--approve")) "tier2" else "tier1";
+            const scope = if (hasFlag(rest, "--cross-arch"))
+                "boundary"
+            else if (findFlagValue(rest, "--scope")) |s|
+                s
+            else
+                runner.detectCompilerScope(gpa, io, compiler);
             const bin_hash = crypto.blake3FileHex(gpa, io, compiler) catch @as([64]u8, @splat('0'));
 
             // Sign binary digest if approved
@@ -400,8 +412,8 @@ pub fn main(init: std.process.Init) !u8 {
 
             const payload = try std.fmt.allocPrint(
                 gpa,
-                "VARIANT|{s}|pr|{s}|-|{s}|{s}|{s}|{s}\n",
-                .{ name, trust, author, compiler, &bin_hash, sig_str },
+                "VARIANT|{s}|pr|{s}|-|{s}|{s}|{s}|{s}|{s}\n",
+                .{ name, trust, author, compiler, &bin_hash, sig_str, scope },
             );
             defer gpa.free(payload);
 
@@ -413,7 +425,7 @@ pub fn main(init: std.process.Init) !u8 {
             } else {
                 var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
                 defer store.deinit();
-                const vid = try store.addVariant(io, name, "pr", trust, "-", author, compiler, &bin_hash, sig_str);
+                const vid = try store.addVariant(io, name, "pr", trust, "-", author, compiler, &bin_hash, sig_str, scope);
                 const m = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
                 defer gpa.free(m);
                 writeStdout(io, m);
@@ -456,7 +468,7 @@ pub fn main(init: std.process.Init) !u8 {
             const parents = try std.fmt.allocPrint(gpa, "{s},{s}", .{ a_id, b_id });
             defer gpa.free(parents);
             const bin_hash = crypto.blake3FileHex(gpa, io, comp_bin) catch @as([64]u8, @splat('0'));
-            const payload = try std.fmt.allocPrint(gpa, "VARIANT|{s}|comp|tier2|{s}|roc|{s}|{s}|-\n", .{ cname, parents, comp_bin, &bin_hash });
+            const payload = try std.fmt.allocPrint(gpa, "VARIANT|{s}|comp|tier2|{s}|roc|{s}|{s}|-|boundary\n", .{ cname, parents, comp_bin, &bin_hash });
             defer gpa.free(payload);
             if (opts.url) |url| {
                 var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
@@ -466,7 +478,7 @@ pub fn main(init: std.process.Init) !u8 {
             } else {
                 var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
                 defer store.deinit();
-                const vid = try store.addVariant(io, cname, "comp", "tier2", parents, "roc", comp_bin, &bin_hash, "-");
+                const vid = try store.addVariant(io, cname, "comp", "tier2", parents, "roc", comp_bin, &bin_hash, "-", "boundary");
                 const m = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
                 defer gpa.free(m);
                 writeStdout(io, m);
@@ -492,11 +504,11 @@ pub fn main(init: std.process.Init) !u8 {
         var m = try manifest_mod.loadFromDir(gpa, io, repo_dir);
         defer m.deinit(gpa);
 
-        const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, opts.roc_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro");
+        const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, opts.roc_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro", false);
         const out = try std.fmt.allocPrint(
             gpa,
-            "REPRO:        repo={s}  pairs={d}\nSTDOUT_B3:    {s}\nLOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}\n",
-            .{ m.name, pairs, &res.stdout_blake3, res.y_fe, res.y_cg, res.y_rt, res.y_rss },
+            "REPRO:        repo={s}  pairs={d}\nSTDOUT_B3:    {s}\nCODE_TEXT:    base={d}B  cand={d}B  y_text={d:.4}  same_code={}\nLOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}\n",
+            .{ m.name, pairs, &res.stdout_blake3, res.base_text_bytes, res.cand_text_bytes, res.y_text, res.same_code, res.y_fe, res.y_cg, res.y_rt, res.y_rss },
         );
         defer gpa.free(out);
         writeStdout(io, out);
@@ -538,12 +550,12 @@ pub fn main(init: std.process.Init) !u8 {
             var m = try manifest_mod.loadFromDir(gpa, io, dir);
             defer m.deinit(gpa);
 
-            const aa = try runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify");
+            const aa = try runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify", false);
             const perturb_s: []const u8 = if (aa.perturbed_ok) "OK (input-sensitive)" else "n/a";
             const msg = try std.fmt.allocPrint(
                 gpa,
-                "REPO VERIFY:  {s}  [suite={s} mode={s} archetype={s}]\nBUILD + RUN:  OK ({d} interleaved A/A pairs)\nDETERMINISM:  OK (stdout blake3={s})\nPERTURBED:    {s}\nA/A DRIFT:    |y_fe|={d:.4}  |y_rt|={d:.4}  |y_rss|={d:.4}\n",
-                .{ m.name, m.suite, m.mode, m.archetype, pairs, &aa.stdout_blake3, perturb_s, @abs(aa.y_fe), @abs(aa.y_rt), @abs(aa.y_rss) },
+                "REPO VERIFY:  {s}  [suite={s} mode={s} archetype={s}]\nBUILD + RUN:  OK ({d} interleaved A/A pairs, .text={d}B)\nDETERMINISM:  OK (stdout blake3={s})\nPERTURBED:    {s}\nA/A DRIFT:    |y_fe|={d:.4}  |y_rt|={d:.4}  |y_rss|={d:.4}\n",
+                .{ m.name, m.suite, m.mode, m.archetype, pairs, aa.cand_text_bytes, &aa.stdout_blake3, perturb_s, @abs(aa.y_fe), @abs(aa.y_rt), @abs(aa.y_rss) },
             );
             defer gpa.free(msg);
             writeStdout(io, msg);
@@ -676,7 +688,7 @@ pub fn main(init: std.process.Init) !u8 {
 
                 const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-sv-{s}", .{m.name});
                 defer gpa.free(scratch);
-                const aa = runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, d, m, pairs, scratch) catch |err| {
+                const aa = runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, d, m, pairs, scratch, false) catch |err| {
                     const fline = try std.fmt.allocPrint(gpa, "{s:<21} {s:<13} {s:<6} FAIL({s})\n", .{ m.name, m.suite, m.mode, @errorName(err) });
                     defer gpa.free(fline);
                     writeStdout(io, fline);
@@ -909,17 +921,19 @@ pub fn main(init: std.process.Init) !u8 {
                 const pair_res = if (is_c_ref)
                     runner.runInterleavedVsC(gpa, io, x_bin, repo_path, m, pairs, scratch)
                 else
-                    runner.runInterleavedRocPair(gpa, io, x_bin, ref_bin, repo_path, m, pairs, scratch);
+                    runner.runInterleavedRocPair(gpa, io, x_bin, ref_bin, repo_path, m, pairs, scratch, !is_aa);
 
                 if (pair_res) |pr| {
                     const sub_payload = try std.fmt.allocPrint(
                         gpa,
-                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}\n",
+                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}\n",
                         .{
                             lid, x_s, xref_s, p_s, wid_str,
                             pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss,
                             @as(u8, if (is_c_ref) 1 else 0),
                             &pr.stdout_blake3,
+                            pr.y_text,
+                            @as(u8, if (pr.same_code) 1 else 0),
                         },
                     );
                     defer gpa.free(sub_payload);
@@ -927,8 +941,8 @@ pub fn main(init: std.process.Init) !u8 {
                     defer sub_resp.deinit(gpa);
                     const done_msg = try std.fmt.allocPrint(
                         gpa,
-                        "worker[{s}]: uploaded lease={s} y_fe={d:.4} y_cg={d:.4} y_rt={d:.4} y_rss={d:.4} ({s})\n",
-                        .{ wid_str, lid, pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss, std.mem.trim(u8, sub_resp.body, " \r\n") },
+                        "worker[{s}]: uploaded lease={s} y_fe={d:.4} y_cg={d:.4} y_rt={d:.4} y_rss={d:.4} y_text={d:.4} same_code={} ({s})\n",
+                        .{ wid_str, lid, pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss, pr.y_text, pr.same_code, std.mem.trim(u8, sub_resp.body, " \r\n") },
                     );
                     defer gpa.free(done_msg);
                     writeStdout(io, done_msg);

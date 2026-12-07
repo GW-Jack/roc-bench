@@ -165,9 +165,23 @@ Estimator := {
 		}
 	}
 
-	## Fit (sigma_mk, z_mean, z_cov, z_chol, res_mean, res_var, w_est) from all observations.
+	## Fit (sigma_mk, z_mean, z_cov, z_chol, res_mean, res_var, w_est) from all observations
+	## using the default BOUNDARY regime (wide cross-arch residual sigma_a = 0.16).
 	fit : Estimator, List(Obs) -> Estimator
 	fit = |est, obs_list| {
+		var $regimes = List.with_capacity(est.num_variants)
+		for _ in 0.U64..<est.num_variants {
+			$regimes = $regimes.append(0.U64)
+		}
+		fit_with_regimes(est, obs_list, $regimes)
+	}
+
+	## Fit with explicit per-variant hierarchical cross-arch regimes:
+	##   0 = BOUNDARY     (opaque hardware/OS boundary -> wide sigma_a = 0.16)
+	##   1 = MONOTONE     (strict abstract-machine work reduction -> tight sigma_a = 0.03)
+	##   2 = COMPILE_ONLY (identical emitted .text BLAKE3 -> runtime/RSS pinned to exact 0)
+	fit_with_regimes : Estimator, List(Obs), List(U64) -> Estimator
+	fit_with_regimes = |est, obs_list, variant_regimes| {
 		n = est.num_variants
 		p_cnt = est.num_repos
 		m_cnt = est.num_machines
@@ -254,16 +268,46 @@ Estimator := {
 			var $prec = Math.zeros(n * d * d)
 			var $rhs = Math.zeros(n * d)
 
-			# Prior terms: atomic PRs shrink gently to 0; compositions shrink toward sum of parents
+			# Prior terms:
+			#   - Atomic variants use the exact hierarchical runtime prior on (arm64_rt, x86_rt):
+			#       z_arch(x) = z_univ(x) + delta_arch(x),  sigma_u = 0.22,  sigma_a(x) in {0.03, 0.16}
+			#     or exact zero-runtime pinning when regime == 2 (COMPILE_ONLY, identical .text BLAKE3).
+			#   - Compositions shrink toward sum of parents with interaction std = 0.05.
 			for x in 1.U64..<n {
 				parents = match est.variant_parents.get(x) {
 					Ok(ps) => ps
 					Err(_) => []
 				}
+				regime = match variant_regimes.get(x) {
+					Ok(rv) => rv
+					Err(_) => 0
+				}
 				if parents.len() == 0 {
 					prior_prec = 1.0 / (0.20 * 0.20)
-					for j in 0.U64..<d {
-						$prec = Math.set_f64($prec, x * d * d + j * d + j, prior_prec)
+					p_off = x * d * d
+					$prec = Math.set_f64($prec, p_off + 0 * d + 0, prior_prec)
+					$prec = Math.set_f64($prec, p_off + 1 * d + 1, prior_prec)
+					if regime == 2 {
+						# Stage 0 (COMPILE_ONLY): identical machine code -> runtime & RSS provably 0
+						pin_prec = 1.0e6
+						$prec = Math.set_f64($prec, p_off + 2 * d + 2, pin_prec)
+						$prec = Math.set_f64($prec, p_off + 3 * d + 3, pin_prec)
+						$prec = Math.set_f64($prec, p_off + 4 * d + 4, pin_prec)
+					} else {
+						# Hierarchical 2x2 runtime block inverse:
+						# Sigma_rt = [[su2 + sa2, su2], [su2, su2 + sa2]]
+						# Lambda_rt = (1 / (sa2 * (2*su2 + sa2))) * [[su2 + sa2, -su2], [-su2, su2 + sa2]]
+						su2 = 0.22 * 0.22
+						sa = if regime == 1 { 0.03 } else { 0.16 }
+						sa2 = sa * sa
+						det_rt = sa2 * (2.0 * su2 + sa2)
+						rt_diag = (su2 + sa2) / det_rt
+						rt_off = -su2 / det_rt
+						$prec = Math.set_f64($prec, p_off + 2 * d + 2, rt_diag)
+						$prec = Math.set_f64($prec, p_off + 3 * d + 3, rt_diag)
+						$prec = Math.set_f64($prec, p_off + 2 * d + 3, rt_off)
+						$prec = Math.set_f64($prec, p_off + 3 * d + 2, rt_off)
+						$prec = Math.set_f64($prec, p_off + 4 * d + 4, prior_prec)
 					}
 				} else {
 					# Composition prior mean = sum of parent Z_means

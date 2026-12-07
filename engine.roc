@@ -17,6 +17,7 @@ VariantRec : {
 	trust : Str, # tier1 | tier2
 	parents : List(U64),
 	author : Str,
+	scope : Str, # auto | monotone | boundary
 }
 
 RepoRec : {
@@ -49,6 +50,100 @@ CRefObs : {
 	m : U64,
 	y_rt : F64,
 	y_rss : F64,
+}
+
+ObsMeta : {
+	x : U64,
+	x_ref : U64,
+	y_fe : F64,
+	y_cg : F64,
+	y_rt : F64,
+	y_rss : F64,
+	y_text : F64,
+	same_code : Bool,
+}
+
+RegimeInfo : {
+	code : U64, # 0=BOUNDARY, 1=MONOTONE, 2=COMPILE_ONLY
+	label : Str,
+	detail : Str,
+}
+
+classify_variant_regime : U64, Str, List(ObsMeta) -> RegimeInfo
+classify_variant_regime = |vid, scope, meta_list| {
+	var $n_runs = 0.U64
+	var $all_same = True
+	var $max_text = -1.0e9
+	var $sum_fe = 0.0
+	var $sum_cg = 0.0
+	var $sum_rss = 0.0
+	var $has_pos_rt = False
+	var $has_neg_rt = False
+
+	for om in meta_list {
+		if om.x == vid and om.x_ref != vid {
+			$n_runs = $n_runs + 1
+			if !om.same_code {
+				$all_same = False
+			}
+			if om.y_text > $max_text {
+				$max_text = om.y_text
+			}
+			$sum_fe = $sum_fe + om.y_fe
+			$sum_cg = $sum_cg + om.y_cg
+			$sum_rss = $sum_rss + om.y_rss
+			if om.y_rt > 0.015 {
+				$has_pos_rt = True
+			}
+			if om.y_rt < -0.015 {
+				$has_neg_rt = True
+			}
+		}
+	}
+
+	if $n_runs == 0 {
+		{ code: 0, label: "BOUNDARY", detail: "no paired runs yet (scope=${scope}, default wide sigma_a=16.0%)" }
+	} else if $all_same {
+		{ code: 2, label: "COMPILE_ONLY", detail: "identical .text BLAKE3 -> runtime & RSS provably 0 (Stage 0)" }
+	} else if scope == "boundary" {
+		{
+			code: 0,
+			label: "BOUNDARY",
+			detail: "compiler scope=boundary (backend/inliner/allocator) -> wide cross-arch sigma_a=16.0% (Stage 2 manifold)",
+		}
+	} else {
+		nf = $n_runs.to_f64()
+		mean_rss = $sum_rss / nf
+		text_grew = $max_text > 0.005
+		rss_grew = mean_rss > 0.010
+		mixed_signs = $has_pos_rt and $has_neg_rt
+
+		# Only hand-offs into opaque OS/hardware layers widen cross-arch runtime uncertainty:
+		# compiler-layer scope=boundary, .text growth (icache/reg pressure), RSS growth (OS allocator/VM),
+		# or split per-repo runtime signs. Compile-time cost is priced continuously by the --opt=speed cone.
+		if $n_runs >= 2 and !text_grew and !rss_grew and !mixed_signs {
+			{
+				code: 1,
+				label: "MONOTONE",
+				detail: "scope=${scope}, code_size ${Math.fmt_pct($max_text)}, rss ${Math.fmt_pct(mean_rss)}, concordant repos -> tight sigma_a=3.0% (Stage 1)",
+			}
+		} else {
+			reason = if text_grew {
+				"code_size grew (${Math.fmt_pct($max_text)})"
+			} else if rss_grew {
+				"rss grew (${Math.fmt_pct(mean_rss)})"
+			} else if mixed_signs {
+				"mixed per-repo runtime signs"
+			} else {
+				"awaiting >=2 concordant runs"
+			}
+			{
+				code: 0,
+				label: "BOUNDARY",
+				detail: "${reason} -> wide cross-arch sigma_a=16.0% (Stage 2 manifold)",
+			}
+		}
+	}
 }
 
 EventRec : {
@@ -159,6 +254,7 @@ main! = || {
 	var $workers = []
 	var $leases = []
 	var $obs = []
+	var $obs_meta = []
 	var $c_obs = []
 	var $events = []
 	var $seen_any = False
@@ -199,6 +295,7 @@ main! = || {
 							trust: field_at(parts, 4, "tier2"),
 							parents: parse_u64_csv(field_at(parts, 5, "")),
 							author: field_at(parts, 6, "unknown"),
+							scope: field_at(parts, 7, "auto"),
 						})
 					} else if tag == "REPO" {
 						$repos = $repos.append({
@@ -234,10 +331,22 @@ main! = || {
 						y2 = parse_f64(field_at(parts, 7, "0.0"), 0.0)
 						y3 = parse_f64(field_at(parts, 8, "0.0"), 0.0)
 						is_c = field_at(parts, 9, "0") == "1"
+						y_text = parse_f64(field_at(parts, 10, "0.0"), 0.0)
+						same_code = field_at(parts, 11, "0") == "1"
 						if is_c {
 							$c_obs = $c_obs.append({ x: x, p: p, m: m, y_rt: y2, y_rss: y3 })
 						} else {
 							$obs = $obs.append({ x: x, x_ref: x_ref, p: p, m: m, y0: y0, y1: y1, y2: y2, y3: y3 })
+							$obs_meta = $obs_meta.append({
+								x: x,
+								x_ref: x_ref,
+								y_fe: y0,
+								y_cg: y1,
+								y_rt: y2,
+								y_rss: y3,
+								y_text: y_text,
+								same_code: same_code,
+							})
 						}
 					} else if tag == "EVENT" {
 						$events = $events.append({
@@ -253,7 +362,7 @@ main! = || {
 
 	# Ensure minimal safe dimensions (at least 1 variant main, 1 repo placeholder, 1 worker placeholder)
 	if $variants.len() == 0 {
-		$variants = [{ id: 0, name: "main", kind: "main", trust: "tier2", parents: [], author: "roc" }]
+		$variants = [{ id: 0, name: "main", kind: "main", trust: "tier2", parents: [], author: "roc", scope: "auto" }]
 	}
 	if $repos.len() == 0 {
 		$repos = [{ id: 0, name: "(none)", archetype: "general", vis: "public", cost: 1.0, has_c: False, owner_worker: "" }]
@@ -337,9 +446,24 @@ main! = || {
 		}
 	}
 
-	# 2. Fit the real probabilistic Conic Low-Rank + Sparse Residual Estimator!
+	# 2. Classify each variant's deterministic regime (Stage 0/1/2) & fit the Hierarchical Conic Estimator!
+	var $regime_infos = List.with_capacity(n)
+	var $regime_codes = List.with_capacity(n)
+	for vid in 0.U64..<n {
+		v_scope = match $variants.get(vid) {
+			Ok(v) => v.scope
+			Err(_) => "auto"
+		}
+		ri = if vid == 0 {
+			{ code: 0, label: "ANCHOR", detail: "baseline main" }
+		} else {
+			classify_variant_regime(vid, v_scope, $obs_meta)
+		}
+		$regime_infos = $regime_infos.append(ri)
+		$regime_codes = $regime_codes.append(ri.code)
+	}
 	est_init = Estimator.init_dynamic(n, p_cnt, m_cnt, a_cnt, k_cnt, d, $machine_arch, $variant_parents)
-	est = Estimator.fit(est_init, $obs)
+	est = Estimator.fit_with_regimes(est_init, $obs, $regime_codes)
 
 	# 3. Compute real per-repo and per-arch Idiomatic C baseline offsets from c_obs
 	# Track measured log(Roc(main) / C) per repo (and per arch)
@@ -383,9 +507,16 @@ main! = || {
 	}
 	global_c_rss = if $c_cnt_all > 0.0 { $c_rss_sum_all / $c_cnt_all } else { 0.14 }
 
-	# Build manifold structures
+	# Build manifold structures:
+	# - pref_grid: full 5D simplex for general `ask` / `profiles` queries
+	# - speed_cone: bounded --opt=speed preference cone (compile weight in [4%, 20%], >=4:1 exchange rate)
+	# - compile_cone: Stage 0 COMPILE_ONLY preference cone (96% weight on frontend_ct + codegen_ct)
 	pref_grid = Manifold.build_pref_grid(d)
 	num_prefs = pref_grid.len() // d
+	speed_cone = Manifold.build_speed_cone(d)
+	num_speed_prefs = speed_cone.len() // d
+	compile_cone = Manifold.build_compile_cone(d)
+	num_compile_prefs = compile_cone.len() // d
 	h_count = 1200.U64
 	hv_pts = Manifold.build_hv_points(h_count, d, utopia, ref_pt)
 	seed = 20261204 + $obs.len() * 131 + $c_obs.len() * 17 + $variants.len() * 7
@@ -531,7 +662,12 @@ main! = || {
 		# Precompute candidate classifications & real milestone metrics for all query/snapshot commands
 		var $cand_reps = []
 		for c in $cand_set {
-			rep = Manifold.classify_pr(est, c, $base_set, draws, 32, pref_grid, num_prefs, hv_pts, h_count, utopia)
+			rc = match $regime_codes.get(c) {
+				Ok(code) => code
+				Err(_) => 0
+			}
+			(cg, cnp) = if rc == 2 { (compile_cone, num_compile_prefs) } else { (speed_cone, num_speed_prefs) }
+			rep = Manifold.classify_pr(est, c, $base_set, draws, 32, cg, cnp, hv_pts, h_count, utopia)
 			$cand_reps = $cand_reps.append(rep)
 		}
 
@@ -699,16 +835,20 @@ main! = || {
 		} else if $cmd == "pr-list" {
 			var $lines = [
 				"OPEN CANDIDATE PRS & TRIES (${$cand_reps.len().to_str()} active; milestone: ${$ms_title}):",
-				"  ID | NAME                       | KIND | TRUST | VERDICT   | P(Exp) | dHV    | CANARY",
-				"  ---+----------------------------+------+-------+-----------+--------+--------+------------------------",
+				"  ID | NAME                       | KIND | TRUST | REGIME       | VERDICT   | P(Exp) | dHV    | CANARY",
+				"  ---+----------------------------+------+-------+--------------+-----------+--------+--------+------------------------",
 			]
 			for rep in $cand_reps {
 				vr = match $variants.get(rep.variant) {
 					Ok(v) => v
-					Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "" }
+					Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
+				}
+				ri = match $regime_infos.get(rep.variant) {
+					Ok(r) => r
+					Err(_) => { code: 0, label: "BOUNDARY", detail: "" }
 				}
 				can = if rep.canary_alert { "ALERT ${rname($repos, rep.canary_repo)} ${Math.fmt_pct(rep.canary_delta)}" } else { "none" }
-				$lines = $lines.append("  ${vr.id.to_str()}  | ${vr.name} | ${vr.kind} | ${vr.trust} | ${Format.class_str(rep.classification)} | ${Math.fmt3(rep.p_expands)}  | +${Math.fmt3(rep.mean_delta_hv)} | ${can}")
+				$lines = $lines.append("  ${vr.id.to_str()}  | ${vr.name} | ${vr.kind} | ${vr.trust} | ${ri.label} | ${Format.class_str(rep.classification)} | ${Math.fmt3(rep.p_expands)}  | +${Math.fmt3(rep.mean_delta_hv)} | ${can}")
 			}
 			$lines = $lines.append("")
 			$lines = $lines.append("next:")
@@ -721,9 +861,14 @@ main! = || {
 			} else {
 				vr = match $variants.get(cid) {
 					Ok(v) => v
-					Err(_) => { id: cid, name: "v", kind: "pr", trust: "tier2", parents: [], author: "" }
+					Err(_) => { id: cid, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
 				}
-				rep = Manifold.classify_pr(est, cid, $base_set, draws, 32, pref_grid, num_prefs, hv_pts, h_count, utopia)
+				ri = match $regime_infos.get(cid) {
+					Ok(r) => r
+					Err(_) => { code: 0, label: "BOUNDARY", detail: "" }
+				}
+				(cone_grid, cone_n) = if ri.code == 2 { (compile_cone, num_compile_prefs) } else { (speed_cone, num_speed_prefs) }
+				rep = Manifold.classify_pr(est, cid, $base_set, draws, 32, cone_grid, cone_n, hv_pts, h_count, utopia)
 				cls = Format.class_str(rep.classification)
 				top_p = match rep.classification {
 					FrontierExpansion => rep.p_expands
@@ -747,7 +892,7 @@ main! = || {
 						$max_factor_std = js
 					}
 				}
-				under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05
+				under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < 0.65
 
 				verdict_line = if $cid_runs == 0 {
 					"COLLECTING (0 paired runs yet)"
@@ -760,8 +905,9 @@ main! = || {
 				}
 				routing = if vr.trust == "tier1" { "tier1 (cloud-sandbox + author self-only workers)" } else { "tier2 (full volunteer + cloud fleet)" }
 				var $lines = [
-					"VARIANT:      ${vr.name} (id=${vr.id.to_str()}, kind=${vr.kind}, author=${vr.author})",
+					"VARIANT:      ${vr.name} (id=${vr.id.to_str()}, kind=${vr.kind}, scope=${vr.scope}, author=${vr.author})",
 					"ROUTING:      ${routing}",
+					"REGIME:       ${ri.label} (${ri.detail})",
 					"RUNS:         ${$cid_runs.to_str()} paired observations",
 					"VERDICT:      ${verdict_line}",
 					"PROBS:        exp=${Math.fmt3(rep.p_expands)}  slide=${Math.fmt3(rep.p_slides)}  dom=${Math.fmt3(rep.p_dominated)}  noop=${Math.fmt3(rep.p_noop)}",
@@ -931,7 +1077,7 @@ main! = || {
 			for rep in $cand_reps {
 				vr = match $variants.get(rep.variant) {
 					Ok(v) => v
-					Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "" }
+					Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
 				}
 				z0 = Math.get_f64(est.z_mean, rep.variant * d + 0)
 				z1 = Math.get_f64(est.z_mean, rep.variant * d + 1)

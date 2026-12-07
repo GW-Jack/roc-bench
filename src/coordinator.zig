@@ -150,8 +150,9 @@ fn handleRequest(
             const compiler_path = it.next() orelse cfg.default_roc_bin;
             const blake3 = it.next() orelse "-";
             const sig = it.next() orelse "-";
-            const vid = try store.addVariant(io, name, kind, trust, parents, author, compiler_path, blake3, sig);
-            const ev_msg = try std.fmt.allocPrint(gpa, "Registered {s} ({s}, {s}) by {s}", .{ name, kind, trust, author });
+            const scope = it.next() orelse "auto";
+            const vid = try store.addVariant(io, name, kind, trust, parents, author, compiler_path, blake3, sig, scope);
+            const ev_msg = try std.fmt.allocPrint(gpa, "Registered {s} ({s}, {s}, scope={s}) by {s}", .{ name, kind, trust, scope, author });
             defer gpa.free(ev_msg);
             try store.addEvent(io, "VARIANT", ev_msg);
             const resp = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
@@ -282,6 +283,8 @@ fn handleRequest(
             const y_rss = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
             const is_c = std.mem.eql(u8, it.next() orelse "0", "1");
             const hash = it.next() orelse "-";
+            const y_text = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const same_code = std.mem.eql(u8, it.next() orelse "0", "1");
             const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
             if (lid > 0) store.completeLease(lid);
@@ -297,6 +300,8 @@ fn handleRequest(
                 .y_rss = y_rss,
                 .is_c_ref = is_c,
                 .stdout_blake3 = hash,
+                .y_text = y_text,
+                .same_code = same_code,
             });
             try respondText(req, .ok, "OK|recorded\n", "text/plain; charset=utf-8", 0);
             return;
