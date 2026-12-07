@@ -24,6 +24,9 @@ pub fn postText(gpa: Allocator, io: Io, base_url: []const u8, path: []const u8, 
     var req = try client.request(.POST, uri, .{
         .redirect_behavior = .unhandled,
         .keep_alive = false,
+        .headers = .{
+            .accept_encoding = .{ .override = "identity" },
+        },
         .extra_headers = &.{
             .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
         },
@@ -48,7 +51,9 @@ pub fn postText(gpa: Allocator, io: Io, base_url: []const u8, path: []const u8, 
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     var tbuf: [4096]u8 = undefined;
-    const reader = resp.reader(&tbuf);
+    var dbuf: [std.compress.flate.max_window_len]u8 = undefined;
+    var decomp: http.Decompress = undefined;
+    const reader = resp.readerDecompressing(&tbuf, &decomp, &dbuf);
     _ = reader.streamRemaining(&out.writer) catch {};
 
     return .{
@@ -71,6 +76,9 @@ pub fn getText(gpa: Allocator, io: Io, base_url: []const u8, path: []const u8) !
         .location = .{ .url = full_url },
         .method = .GET,
         .keep_alive = false,
+        .headers = .{
+            .accept_encoding = .{ .override = "identity" },
+        },
         .response_writer = &out.writer,
     });
     return .{
