@@ -9,6 +9,9 @@ pub const CompileTimings = struct {
     frontend_ms: f64,
     codegen_ms: f64,
     total_ms: f64,
+    compile_rss_bytes: u64 = 0,
+    compile_insns: u64 = 0,
+    compile_cycles: u64 = 0,
 };
 
 pub const ExecMeasurement = struct {
@@ -16,6 +19,11 @@ pub const ExecMeasurement = struct {
     peak_rss_bytes: u64,
     stdout_blake3: [64]u8,
     stdout_text: []u8,
+    alloc_count: u64 = 0,
+    alloc_bytes: u64 = 0,
+    instructions: u64 = 0,
+    cycles: u64 = 0,
+    branch_misses: u64 = 0,
 
     pub fn deinit(self: ExecMeasurement, gpa: Allocator) void {
         gpa.free(self.stdout_text);
@@ -24,6 +32,7 @@ pub const ExecMeasurement = struct {
 
 pub const CodeSectionInfo = struct {
     text_bytes: u64,
+    total_bytes: u64 = 0,
     code_blake3: [64]u8,
 };
 
@@ -33,14 +42,37 @@ pub const PairResult = struct {
     y_rt: f64,
     y_rss: f64,
     y_text: f64 = 0.0,
+    y_bin_size: f64 = 0.0,
+    y_compile_rss: f64 = 0.0,
+    y_allocs: f64 = 0.0,
+    y_alloc_bytes: f64 = 0.0,
+    y_insns: f64 = 0.0,
+    y_cycles: f64 = 0.0,
+    y_branch_misses: f64 = 0.0,
     same_code: bool = false,
     stdout_blake3: [64]u8,
+    base_ct_ms: f64 = 0.0,
+    cand_ct_ms: f64 = 0.0,
+    base_compile_rss_kb: u64 = 0,
+    cand_compile_rss_kb: u64 = 0,
     base_runtime_ms: f64,
     cand_runtime_ms: f64,
     base_rss_kb: u64,
     cand_rss_kb: u64,
     base_text_bytes: u64 = 0,
     cand_text_bytes: u64 = 0,
+    base_bin_bytes: u64 = 0,
+    cand_bin_bytes: u64 = 0,
+    base_allocs: u64 = 0,
+    cand_allocs: u64 = 0,
+    base_alloc_bytes: u64 = 0,
+    cand_alloc_bytes: u64 = 0,
+    base_insns: u64 = 0,
+    cand_insns: u64 = 0,
+    base_cycles: u64 = 0,
+    cand_cycles: u64 = 0,
+    base_branch_misses: u64 = 0,
+    cand_branch_misses: u64 = 0,
     agreed_via_tol: bool = false,
     perturbed_ok: bool = false,
 };
@@ -79,6 +111,7 @@ pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
                                 if (start + len <= bytes.len) {
                                     return .{
                                         .text_bytes = sect.size,
+                                        .total_bytes = bytes.len,
                                         .code_blake3 = crypto.blake3Hex(bytes[start .. start + len]),
                                     };
                                 }
@@ -120,6 +153,7 @@ pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
                     if (start + len <= bytes.len) {
                         return .{
                             .text_bytes = sh.sh_size,
+                            .total_bytes = bytes.len,
                             .code_blake3 = crypto.blake3Hex(bytes[start .. start + len]),
                         };
                     }
@@ -182,9 +216,12 @@ pub fn ensurePlatformHosts(gpa: Allocator, io: Io) !void {
         const lib_path = try std.fs.path.join(gpa, &.{ target_dir, "libhost.a" });
         defer gpa.free(lib_path);
 
-        if (Io.Dir.cwd().access(io, lib_path, .{})) |_| {
-            continue; // Already compiled for this host target
-        } else |_| {}
+        const need_rebuild = blk: {
+            const lib_stat = Io.Dir.cwd().statFile(io, lib_path, .{}) catch break :blk true;
+            const src_stat = Io.Dir.cwd().statFile(io, host_c, .{}) catch break :blk false;
+            break :blk src_stat.mtime.nanoseconds > lib_stat.mtime.nanoseconds;
+        };
+        if (!need_rebuild) continue;
 
         try Io.Dir.cwd().createDirPath(io, target_dir);
         const obj_path = try std.fs.path.join(gpa, &.{ target_dir, "host.o" });
@@ -456,26 +493,90 @@ pub fn parseRocTimings(output: []const u8, wall_ms: f64) CompileTimings {
     };
 }
 
-pub fn parseRssBytesFromTimeStderr(stderr: []const u8) u64 {
+pub const TimeAndHwStats = struct {
+    rss_bytes: u64 = 1024 * 1024,
+    instructions: u64 = 0,
+    cycles: u64 = 0,
+    branch_misses: u64 = 0,
+    alloc_count: u64 = 0,
+    alloc_bytes: u64 = 0,
+};
+
+pub fn parseTimeAndHwStderr(stderr: []const u8) TimeAndHwStats {
+    var out: TimeAndHwStats = .{};
     var lines = std.mem.splitScalar(u8, stderr, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r\n");
-        // macOS `/usr/bin/time -l`: "     12345678  maximum resident set size"
+        if (line.len == 0) continue;
+
+        // Our Roc platform hosts emit `ROC_ALLOC_STATS|<count>|<bytes>` when ROC_BENCH_ALLOC_STATS=1
+        if (std.mem.startsWith(u8, line, "ROC_ALLOC_STATS|")) {
+            var it = std.mem.splitScalar(u8, line, '|');
+            _ = it.next();
+            out.alloc_count = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            out.alloc_bytes = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            continue;
+        }
+
+        // macOS `/usr/bin/time -l`:
+        //   "     12345678  maximum resident set size"
+        //   "     10712700  instructions retired"
+        //   "      5733744  cycles elapsed"
         if (std.mem.indexOf(u8, line, "maximum resident set size") != null) {
             var it = std.mem.tokenizeAny(u8, line, " \t");
             if (it.next()) |tok| {
-                if (std.fmt.parseInt(u64, tok, 10)) |v| return v else |_| {}
+                if (std.fmt.parseInt(u64, tok, 10)) |v| out.rss_bytes = v else |_| {}
             }
+            continue;
         }
+        if (std.mem.indexOf(u8, line, "instructions retired") != null) {
+            var it = std.mem.tokenizeAny(u8, line, " \t");
+            if (it.next()) |tok| {
+                if (std.fmt.parseInt(u64, tok, 10)) |v| out.instructions = v else |_| {}
+            }
+            continue;
+        }
+        if (std.mem.indexOf(u8, line, "cycles elapsed") != null) {
+            var it = std.mem.tokenizeAny(u8, line, " \t");
+            if (it.next()) |tok| {
+                if (std.fmt.parseInt(u64, tok, 10)) |v| out.cycles = v else |_| {}
+            }
+            continue;
+        }
+
         // Linux `/usr/bin/time -v`: "Maximum resident set size (kbytes): 12345"
         if (std.mem.indexOf(u8, line, "Maximum resident set size") != null) {
             if (std.mem.lastIndexOfScalar(u8, line, ':')) |ci| {
                 const rest = std.mem.trim(u8, line[ci + 1 ..], " \t");
-                if (std.fmt.parseInt(u64, rest, 10)) |kb| return kb * 1024 else |_| {}
+                if (std.fmt.parseInt(u64, rest, 10)) |kb| out.rss_bytes = kb * 1024 else |_| {}
             }
+            continue;
+        }
+
+        // Linux `perf stat -x '|' -e instructions,cycles,branch-misses`:
+        //   "1234567||instructions|..."
+        if (std.mem.indexOfScalar(u8, line, '|') != null) {
+            var pit = std.mem.splitScalar(u8, line, '|');
+            const val_s = std.mem.trim(u8, pit.next() orelse "", " \t");
+            _ = pit.next(); // unit
+            const ev = std.mem.trim(u8, pit.next() orelse "", " \t");
+            if (std.fmt.parseInt(u64, val_s, 10)) |v| {
+                if (std.mem.startsWith(u8, ev, "instructions")) out.instructions = v
+                else if (std.mem.startsWith(u8, ev, "cycles")) out.cycles = v
+                else if (std.mem.startsWith(u8, ev, "branch-misses")) out.branch_misses = v;
+            } else |_| {}
         }
     }
-    return 1024 * 1024;
+    return out;
+}
+
+pub fn parseRssBytesFromTimeStderr(stderr: []const u8) u64 {
+    return parseTimeAndHwStderr(stderr).rss_bytes;
+}
+
+fn safeLogRatio(cand: u64, base: u64) f64 {
+    if (cand == 0 or base == 0) return 0.0;
+    return @log(@as(f64, @floatFromInt(cand)) / @as(f64, @floatFromInt(base)));
 }
 
 pub fn buildRocBinary(
@@ -492,9 +593,18 @@ pub fn buildRocBinary(
     const out_flag = try std.fmt.allocPrint(gpa, "--output={s}", .{out_bin});
     defer gpa.free(out_flag);
 
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    if (builtin.os.tag == .macos) {
+        try argv.appendSlice(gpa, &.{ "/usr/bin/time", "-l" });
+    } else if (builtin.os.tag == .linux) {
+        try argv.appendSlice(gpa, &.{ "/usr/bin/time", "-v" });
+    }
+    try argv.appendSlice(gpa, &.{ roc_bin, "build", "--no-cache", "--opt=speed", "--timings", out_flag, entry_abs });
+
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
-        .argv = &.{ roc_bin, "build", "--no-cache", "--opt=speed", "--timings", out_flag, entry_abs },
+        .argv = argv.items,
         .stdout_limit = .limited(4 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
         .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(60), .clock = .awake } },
@@ -513,7 +623,12 @@ pub fn buildRocBinary(
 
     const wall_ms: f64 = @as(f64, @floatFromInt(@max(@as(i96, 1), t1.nanoseconds - t0.nanoseconds))) / 1_000_000.0;
     const timing_src = if (std.mem.indexOf(u8, res.stderr, "Type Checking") != null) res.stderr else res.stdout;
-    return parseRocTimings(timing_src, wall_ms);
+    var ct = parseRocTimings(timing_src, wall_ms);
+    const hw = parseTimeAndHwStderr(res.stderr);
+    ct.compile_rss_bytes = hw.rss_bytes;
+    ct.compile_insns = hw.instructions;
+    ct.compile_cycles = hw.cycles;
+    return ct;
 }
 
 pub fn buildCBaseline(gpa: Allocator, io: Io, repo_dir: []const u8, cb: manifest_mod.CBaseline) ![]u8 {
@@ -559,6 +674,10 @@ pub fn runSandboxedOnce(
     } else if (builtin.os.tag == .linux) {
         try argv.append(gpa, "/usr/bin/time");
         try argv.append(gpa, "-v");
+        // Optional Linux hardware counters via `perf stat` when available
+        if (Io.Dir.cwd().access(io, "/usr/bin/perf", .{})) |_| {
+            try argv.appendSlice(gpa, &.{ "/usr/bin/perf", "stat", "-x", "|", "-e", "instructions,cycles,branch-misses", "--" });
+        } else |_| {}
     }
 
     try argv.append(gpa, bin_path);
@@ -566,6 +685,7 @@ pub fn runSandboxedOnce(
 
     var timed_env = try buildTimedEnv(gpa);
     defer timed_env.deinit();
+    try timed_env.put("ROC_BENCH_ALLOC_STATS", "1");
 
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
@@ -594,11 +714,17 @@ pub fn runSandboxedOnce(
     }
 
     const ns: u64 = @intCast(@max(@as(i96, 1), t1.nanoseconds - t0.nanoseconds));
+    const hw = parseTimeAndHwStderr(res.stderr);
     return .{
         .runtime_ns = ns,
-        .peak_rss_bytes = parseRssBytesFromTimeStderr(res.stderr),
+        .peak_rss_bytes = hw.rss_bytes,
         .stdout_blake3 = crypto.blake3Hex(res.stdout),
         .stdout_text = res.stdout,
+        .alloc_count = hw.alloc_count,
+        .alloc_bytes = hw.alloc_bytes,
+        .instructions = hw.instructions,
+        .cycles = hw.cycles,
+        .branch_misses = hw.branch_misses,
     };
 }
 
@@ -744,10 +870,9 @@ pub fn runInterleavedRocPair(
     const ref_code = try inspectCodeSection(gpa, io, ref_out);
     const cand_code = try inspectCodeSection(gpa, io, cand_out);
     const same_code = std.mem.eql(u8, &ref_code.code_blake3, &cand_code.code_blake3);
-    const y_text = @log(
-        @as(f64, @floatFromInt(@max(@as(u64, 1), cand_code.text_bytes))) /
-            @as(f64, @floatFromInt(@max(@as(u64, 1), ref_code.text_bytes))),
-    );
+    const y_text = safeLogRatio(cand_code.text_bytes, ref_code.text_bytes);
+    const y_bin_size = safeLogRatio(cand_code.total_bytes, ref_code.total_bytes);
+    const y_compile_rss = safeLogRatio(ct_cand.compile_rss_bytes, ct_ref.compile_rss_bytes);
 
     // Stage 0 Exact Gate: identical emitted `.text` machine code on a candidate PR
     // proves runtime & RSS deltas are zero — skip runtime execution completely.
@@ -758,14 +883,22 @@ pub fn runInterleavedRocPair(
             .y_rt = 0.0,
             .y_rss = 0.0,
             .y_text = 0.0,
+            .y_bin_size = y_bin_size,
+            .y_compile_rss = y_compile_rss,
             .same_code = true,
             .stdout_blake3 = cand_code.code_blake3,
+            .base_ct_ms = ct_ref.total_ms,
+            .cand_ct_ms = ct_cand.total_ms,
+            .base_compile_rss_kb = ct_ref.compile_rss_bytes / 1024,
+            .cand_compile_rss_kb = ct_cand.compile_rss_bytes / 1024,
             .base_runtime_ms = 0.0,
             .cand_runtime_ms = 0.0,
             .base_rss_kb = 0,
             .cand_rss_kb = 0,
             .base_text_bytes = ref_code.text_bytes,
             .cand_text_bytes = cand_code.text_bytes,
+            .base_bin_bytes = ref_code.total_bytes,
+            .cand_bin_bytes = cand_code.total_bytes,
         };
     }
 
@@ -803,10 +936,25 @@ pub fn runInterleavedRocPair(
 
     var sum_log_rt: f64 = 0.0;
     var sum_log_rss: f64 = 0.0;
+    var sum_log_allocs: f64 = 0.0;
+    var sum_log_alloc_bytes: f64 = 0.0;
+    var sum_log_insns: f64 = 0.0;
+    var sum_log_cycles: f64 = 0.0;
+    var sum_log_bmiss: f64 = 0.0;
     var sum_ref_ms: f64 = 0.0;
     var sum_cand_ms: f64 = 0.0;
     var sum_ref_rss: u64 = 0;
     var sum_cand_rss: u64 = 0;
+    var sum_ref_allocs: u64 = 0;
+    var sum_cand_allocs: u64 = 0;
+    var sum_ref_alloc_bytes: u64 = 0;
+    var sum_cand_alloc_bytes: u64 = 0;
+    var sum_ref_insns: u64 = 0;
+    var sum_cand_insns: u64 = 0;
+    var sum_ref_cycles: u64 = 0;
+    var sum_cand_cycles: u64 = 0;
+    var sum_ref_bmiss: u64 = 0;
+    var sum_cand_bmiss: u64 = 0;
 
     const pairs = @max(@as(u64, 1), num_pairs);
     for (0..pairs) |i| {
@@ -827,10 +975,25 @@ pub fn runInterleavedRocPair(
 
         sum_log_rt += @log(rt_cand / rt_ref);
         sum_log_rss += @log(rss_cand / rss_ref);
+        sum_log_allocs += safeLogRatio(m_cand.alloc_count, m_ref_final.alloc_count);
+        sum_log_alloc_bytes += safeLogRatio(m_cand.alloc_bytes, m_ref_final.alloc_bytes);
+        sum_log_insns += safeLogRatio(m_cand.instructions, m_ref_final.instructions);
+        sum_log_cycles += safeLogRatio(m_cand.cycles, m_ref_final.cycles);
+        sum_log_bmiss += safeLogRatio(m_cand.branch_misses, m_ref_final.branch_misses);
         sum_ref_ms += rt_ref / 1_000_000.0;
         sum_cand_ms += rt_cand / 1_000_000.0;
         sum_ref_rss += m_ref_final.peak_rss_bytes / 1024;
         sum_cand_rss += m_cand.peak_rss_bytes / 1024;
+        sum_ref_allocs += m_ref_final.alloc_count;
+        sum_cand_allocs += m_cand.alloc_count;
+        sum_ref_alloc_bytes += m_ref_final.alloc_bytes;
+        sum_cand_alloc_bytes += m_cand.alloc_bytes;
+        sum_ref_insns += m_ref_final.instructions;
+        sum_cand_insns += m_cand.instructions;
+        sum_ref_cycles += m_ref_final.cycles;
+        sum_cand_cycles += m_cand.cycles;
+        sum_ref_bmiss += m_ref_final.branch_misses;
+        sum_cand_bmiss += m_cand.branch_misses;
     }
 
     const pf: f64 = @floatFromInt(pairs);
@@ -840,14 +1003,37 @@ pub fn runInterleavedRocPair(
         .y_rt = sum_log_rt / pf,
         .y_rss = sum_log_rss / pf,
         .y_text = y_text,
+        .y_bin_size = y_bin_size,
+        .y_compile_rss = y_compile_rss,
+        .y_allocs = sum_log_allocs / pf,
+        .y_alloc_bytes = sum_log_alloc_bytes / pf,
+        .y_insns = sum_log_insns / pf,
+        .y_cycles = sum_log_cycles / pf,
+        .y_branch_misses = sum_log_bmiss / pf,
         .same_code = same_code,
         .stdout_blake3 = expected_hash,
+        .base_ct_ms = ct_ref.total_ms,
+        .cand_ct_ms = ct_cand.total_ms,
+        .base_compile_rss_kb = ct_ref.compile_rss_bytes / 1024,
+        .cand_compile_rss_kb = ct_cand.compile_rss_bytes / 1024,
         .base_runtime_ms = sum_ref_ms / pf,
         .cand_runtime_ms = sum_cand_ms / pf,
         .base_rss_kb = sum_ref_rss / pairs,
         .cand_rss_kb = sum_cand_rss / pairs,
         .base_text_bytes = ref_code.text_bytes,
         .cand_text_bytes = cand_code.text_bytes,
+        .base_bin_bytes = ref_code.total_bytes,
+        .cand_bin_bytes = cand_code.total_bytes,
+        .base_allocs = sum_ref_allocs / pairs,
+        .cand_allocs = sum_cand_allocs / pairs,
+        .base_alloc_bytes = sum_ref_alloc_bytes / pairs,
+        .cand_alloc_bytes = sum_cand_alloc_bytes / pairs,
+        .base_insns = sum_ref_insns / pairs,
+        .cand_insns = sum_cand_insns / pairs,
+        .base_cycles = sum_ref_cycles / pairs,
+        .cand_cycles = sum_cand_cycles / pairs,
+        .base_branch_misses = sum_ref_bmiss / pairs,
+        .cand_branch_misses = sum_cand_bmiss / pairs,
         .perturbed_ok = perturbed_ok,
     };
 }
@@ -869,9 +1055,17 @@ pub fn runInterleavedVsCBaseline(
     const roc_out = try std.fs.path.join(gpa, &.{ scratch_dir, "bench_roc_vsc" });
     defer gpa.free(roc_out);
 
-    _ = try buildRocBinary(gpa, io, roc_bin, repo_dir, m.roc_entry, roc_out);
+    const ct_roc = try buildRocBinary(gpa, io, roc_bin, repo_dir, m.roc_entry, roc_out);
     const c_bin = try buildCBaseline(gpa, io, repo_dir, cb);
     defer gpa.free(c_bin);
+
+    const c_bin_full = if (std.fs.path.isAbsolute(cb.bin_path))
+        try gpa.dupe(u8, cb.bin_path)
+    else
+        try std.fs.path.join(gpa, &.{ repo_dir, cb.bin_path });
+    defer gpa.free(c_bin_full);
+    const roc_code = inspectCodeSection(gpa, io, roc_out) catch CodeSectionInfo{ .text_bytes = 0, .total_bytes = 0, .code_blake3 = @splat('0') };
+    const c_code = inspectCodeSection(gpa, io, c_bin_full) catch CodeSectionInfo{ .text_bytes = 0, .total_bytes = 0, .code_blake3 = @splat('0') };
 
     var expected_hash: [64]u8 = undefined;
     var expected_c_hash: [64]u8 = undefined;
@@ -912,10 +1106,21 @@ pub fn runInterleavedVsCBaseline(
 
     var sum_log_rt: f64 = 0.0;
     var sum_log_rss: f64 = 0.0;
+    var sum_log_insns: f64 = 0.0;
+    var sum_log_cycles: f64 = 0.0;
+    var sum_log_bmiss: f64 = 0.0;
     var sum_c_ms: f64 = 0.0;
     var sum_roc_ms: f64 = 0.0;
     var sum_c_rss: u64 = 0;
     var sum_roc_rss: u64 = 0;
+    var sum_roc_allocs: u64 = 0;
+    var sum_roc_alloc_bytes: u64 = 0;
+    var sum_c_insns: u64 = 0;
+    var sum_roc_insns: u64 = 0;
+    var sum_c_cycles: u64 = 0;
+    var sum_roc_cycles: u64 = 0;
+    var sum_c_bmiss: u64 = 0;
+    var sum_roc_bmiss: u64 = 0;
 
     const pairs = @max(@as(u64, 1), num_pairs);
     for (0..pairs) |i| {
@@ -936,10 +1141,21 @@ pub fn runInterleavedVsCBaseline(
 
         sum_log_rt += @log(rt_r / rt_c);
         sum_log_rss += @log(rss_r / rss_c);
+        sum_log_insns += safeLogRatio(mr.instructions, mc.instructions);
+        sum_log_cycles += safeLogRatio(mr.cycles, mc.cycles);
+        sum_log_bmiss += safeLogRatio(mr.branch_misses, mc.branch_misses);
         sum_c_ms += rt_c / 1_000_000.0;
         sum_roc_ms += rt_r / 1_000_000.0;
         sum_c_rss += mc.peak_rss_bytes / 1024;
         sum_roc_rss += mr.peak_rss_bytes / 1024;
+        sum_roc_allocs += mr.alloc_count;
+        sum_roc_alloc_bytes += mr.alloc_bytes;
+        sum_c_insns += mc.instructions;
+        sum_roc_insns += mr.instructions;
+        sum_c_cycles += mc.cycles;
+        sum_roc_cycles += mr.cycles;
+        sum_c_bmiss += mc.branch_misses;
+        sum_roc_bmiss += mr.branch_misses;
     }
 
     const pf: f64 = @floatFromInt(pairs);
@@ -948,11 +1164,34 @@ pub fn runInterleavedVsCBaseline(
         .y_cg = 0.0,
         .y_rt = sum_log_rt / pf,
         .y_rss = sum_log_rss / pf,
+        .y_text = safeLogRatio(roc_code.text_bytes, c_code.text_bytes),
+        .y_bin_size = safeLogRatio(roc_code.total_bytes, c_code.total_bytes),
+        .y_insns = sum_log_insns / pf,
+        .y_cycles = sum_log_cycles / pf,
+        .y_branch_misses = sum_log_bmiss / pf,
         .stdout_blake3 = expected_hash,
+        .base_ct_ms = ct_roc.total_ms,
+        .cand_ct_ms = ct_roc.total_ms,
+        .base_compile_rss_kb = ct_roc.compile_rss_bytes / 1024,
+        .cand_compile_rss_kb = ct_roc.compile_rss_bytes / 1024,
         .base_runtime_ms = sum_c_ms / pf,
         .cand_runtime_ms = sum_roc_ms / pf,
         .base_rss_kb = sum_c_rss / pairs,
         .cand_rss_kb = sum_roc_rss / pairs,
+        .base_text_bytes = c_code.text_bytes,
+        .cand_text_bytes = roc_code.text_bytes,
+        .base_bin_bytes = c_code.total_bytes,
+        .cand_bin_bytes = roc_code.total_bytes,
+        .base_allocs = sum_roc_allocs / pairs,
+        .cand_allocs = sum_roc_allocs / pairs,
+        .base_alloc_bytes = sum_roc_alloc_bytes / pairs,
+        .cand_alloc_bytes = sum_roc_alloc_bytes / pairs,
+        .base_insns = sum_c_insns / pairs,
+        .cand_insns = sum_roc_insns / pairs,
+        .base_cycles = sum_c_cycles / pairs,
+        .cand_cycles = sum_roc_cycles / pairs,
+        .base_branch_misses = sum_c_bmiss / pairs,
+        .cand_branch_misses = sum_roc_bmiss / pairs,
         .agreed_via_tol = agreed_via_tol,
         .perturbed_ok = perturbed_ok,
     };
@@ -1040,4 +1279,36 @@ test "classifyChangedCompilerPaths distinguishes monotone IR passes from hardwar
     try testing.expectEqualStrings("boundary", classifyChangedCompilerPaths("src/lir/arc.zig\nsrc/backend/llvm/Builder.zig\n"));
     try testing.expectEqualStrings("boundary", classifyChangedCompilerPaths("src/lir/inline_plan.zig\n"));
     try testing.expectEqualStrings("auto", classifyChangedCompilerPaths("README.md\n"));
+}
+
+test "parseTimeAndHwStderr parses macOS time -l, Linux perf stat, and ROC_ALLOC_STATS" {
+    const testing = std.testing;
+    const mac_stderr =
+        \\ROC_ALLOC_STATS|4201|819200
+        \\        0.12 real         0.11 user         0.01 sys
+        \\             4194304  maximum resident set size
+        \\           512345678  instructions retired
+        \\           256111222  cycles elapsed
+    ;
+    const ms = parseTimeAndHwStderr(mac_stderr);
+    try testing.expectEqual(@as(u64, 4201), ms.alloc_count);
+    try testing.expectEqual(@as(u64, 819200), ms.alloc_bytes);
+    try testing.expectEqual(@as(u64, 4194304), ms.rss_bytes);
+    try testing.expectEqual(@as(u64, 512345678), ms.instructions);
+    try testing.expectEqual(@as(u64, 256111222), ms.cycles);
+
+    const linux_stderr =
+        \\ROC_ALLOC_STATS|100|4096
+        \\987654321||instructions:u|1200000|100.00
+        \\444333222||cycles:u|1200000|100.00
+        \\12345||branch-misses:u|1200000|100.00
+        \\    Maximum resident set size (kbytes): 8192
+    ;
+    const ls = parseTimeAndHwStderr(linux_stderr);
+    try testing.expectEqual(@as(u64, 100), ls.alloc_count);
+    try testing.expectEqual(@as(u64, 4096), ls.alloc_bytes);
+    try testing.expectEqual(@as(u64, 8192 * 1024), ls.rss_bytes);
+    try testing.expectEqual(@as(u64, 987654321), ls.instructions);
+    try testing.expectEqual(@as(u64, 444333222), ls.cycles);
+    try testing.expectEqual(@as(u64, 12345), ls.branch_misses);
 }

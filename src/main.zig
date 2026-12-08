@@ -1078,13 +1078,69 @@ pub fn main(init: std.process.Init) !u8 {
         defer m.deinit(gpa);
 
         const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, ref_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro", false);
-        const out = try std.fmt.allocPrint(
-            gpa,
-            "REPRO:        variant={s}  repo={s}  pairs={d}\nBASE_ROC:     {s}\nCAND_ROC:     {s}\nSTDOUT_B3:    {s}\nCODE_TEXT:    base={d}B  cand={d}B  y_text={d:.4}  same_code={}\nLOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}\n",
-            .{ vlabel, m.name, pairs, ref_bin, cand_bin, &res.stdout_blake3, res.base_text_bytes, res.cand_text_bytes, res.y_text, res.same_code, res.y_fe, res.y_cg, res.y_rt, res.y_rss },
+        const ct_ratio = if (res.base_ct_ms > 0.0) res.cand_ct_ms / res.base_ct_ms else @exp(0.5 * (res.y_fe + res.y_cg));
+        const crss_ratio = @exp(res.y_compile_rss);
+        const rt_ratio = @exp(res.y_rt);
+        const rss_ratio = @exp(res.y_rss);
+        const txt_ratio = @exp(res.y_text);
+        const bin_ratio = @exp(res.y_bin_size);
+        const alc_ratio = @exp(res.y_allocs);
+        const aby_ratio = @exp(res.y_alloc_bytes);
+        const ins_ratio = @exp(res.y_insns);
+        const cyc_ratio = @exp(res.y_cycles);
+        const base_ipc = if (res.base_cycles > 0) @as(f64, @floatFromInt(res.base_insns)) / @as(f64, @floatFromInt(res.base_cycles)) else 0.0;
+        const cand_ipc = if (res.cand_cycles > 0) @as(f64, @floatFromInt(res.cand_insns)) / @as(f64, @floatFromInt(res.cand_cycles)) else 0.0;
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        const ow = &out_buf.writer;
+        try ow.print(
+            \\REPRO:        variant={s}  repo={s}  pairs={d}
+            \\BASE_ROC:     {s}
+            \\CAND_ROC:     {s}
+            \\STDOUT_B3:    {s}
+            \\COMPILE:      {d:.1}ms -> {d:.1}ms ({d:.2}x, fe={d:.2}x cg={d:.2}x) | peak_rss: {d:.1}MB -> {d:.1}MB ({d:.2}x)
+            \\RUNTIME:      {d:.2}ms -> {d:.2}ms ({d:.2}x) | peak_rss: {d:.2}MB -> {d:.2}MB ({d:.2}x)
+            \\
+        ,
+            .{
+                vlabel, m.name, pairs, ref_bin, cand_bin, &res.stdout_blake3,
+                res.base_ct_ms, res.cand_ct_ms, ct_ratio, @exp(res.y_fe), @exp(res.y_cg),
+                @as(f64, @floatFromInt(res.base_compile_rss_kb)) / 1024.0,
+                @as(f64, @floatFromInt(res.cand_compile_rss_kb)) / 1024.0,
+                crss_ratio,
+                res.base_runtime_ms, res.cand_runtime_ms, rt_ratio,
+                @as(f64, @floatFromInt(res.base_rss_kb)) / 1024.0,
+                @as(f64, @floatFromInt(res.cand_rss_kb)) / 1024.0,
+                rss_ratio,
+            },
         );
-        defer gpa.free(out);
-        writeStdout(io, out);
+        try ow.print(
+            \\BINARY SIZE:  .text {d}B -> {d}B ({d:.2}x, same_code={}) | total {d:.1}KB -> {d:.1}KB ({d:.2}x)
+            \\HEAP ALLOCS:  count {d} -> {d} ({d:.2}x) | bytes {d:.2}MB -> {d:.2}MB ({d:.2}x)
+            \\HW COUNTERS:  insns {d:.2}M -> {d:.2}M ({d:.2}x) | cycles {d:.2}M -> {d:.2}M ({d:.2}x, IPC {d:.2} -> {d:.2})
+            \\LOG_DELTAS:   fe={d:.4}  cg={d:.4}  rt={d:.4}  rss={d:.4}  text={d:.4}  bin={d:.4}  ct_rss={d:.4}  allocs={d:.4}  insns={d:.4}
+            \\
+        ,
+            .{
+                res.base_text_bytes, res.cand_text_bytes, txt_ratio, res.same_code,
+                @as(f64, @floatFromInt(res.base_bin_bytes)) / 1024.0,
+                @as(f64, @floatFromInt(res.cand_bin_bytes)) / 1024.0,
+                bin_ratio,
+                res.base_allocs, res.cand_allocs, alc_ratio,
+                @as(f64, @floatFromInt(res.base_alloc_bytes)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(res.cand_alloc_bytes)) / (1024.0 * 1024.0),
+                aby_ratio,
+                @as(f64, @floatFromInt(res.base_insns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(res.cand_insns)) / 1_000_000.0,
+                ins_ratio,
+                @as(f64, @floatFromInt(res.base_cycles)) / 1_000_000.0,
+                @as(f64, @floatFromInt(res.cand_cycles)) / 1_000_000.0,
+                cyc_ratio,
+                base_ipc, cand_ipc,
+                res.y_fe, res.y_cg, res.y_rt, res.y_rss, res.y_text, res.y_bin_size, res.y_compile_rss, res.y_allocs, res.y_insns,
+            },
+        );
+        writeStdout(io, out_buf.writer.buffered());
         return 0;
     }
 
@@ -1127,8 +1183,17 @@ pub fn main(init: std.process.Init) !u8 {
             const perturb_s: []const u8 = if (aa.perturbed_ok) "OK (input-sensitive)" else "n/a";
             const msg = try std.fmt.allocPrint(
                 gpa,
-                "REPO VERIFY:  {s}  [suite={s} mode={s} archetype={s}]\nBUILD + RUN:  OK ({d} interleaved A/A pairs, .text={d}B)\nDETERMINISM:  OK (stdout blake3={s})\nPERTURBED:    {s}\nA/A DRIFT:    |y_fe|={d:.4}  |y_rt|={d:.4}  |y_rss|={d:.4}\n",
-                .{ m.name, m.suite, m.mode, m.archetype, pairs, aa.cand_text_bytes, &aa.stdout_blake3, perturb_s, @abs(aa.y_fe), @abs(aa.y_rt), @abs(aa.y_rss) },
+                "REPO VERIFY:  {s}  [suite={s} mode={s} archetype={s}]\nBUILD + RUN:  OK ({d} A/A pairs, ct={d:.1}ms, compile_rss={d:.1}MB, .text={d}B, bin={d:.1}KB)\nMETRICS:      rt={d:.2}ms  rss={d:.2}MB  allocs={d} ({d:.2}MB)  insns={d:.2}M  cycles={d:.2}M\nDETERMINISM:  OK (stdout blake3={s})\nPERTURBED:    {s}\nA/A DRIFT:    |y_fe|={d:.4}  |y_rt|={d:.4}  |y_rss|={d:.4}  |y_insns|={d:.4}\n",
+                .{
+                    m.name, m.suite, m.mode, m.archetype, pairs,
+                    aa.cand_ct_ms, @as(f64, @floatFromInt(aa.cand_compile_rss_kb)) / 1024.0,
+                    aa.cand_text_bytes, @as(f64, @floatFromInt(aa.cand_bin_bytes)) / 1024.0,
+                    aa.cand_runtime_ms, @as(f64, @floatFromInt(aa.cand_rss_kb)) / 1024.0,
+                    aa.cand_allocs, @as(f64, @floatFromInt(aa.cand_alloc_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(aa.cand_insns)) / 1_000_000.0,
+                    @as(f64, @floatFromInt(aa.cand_cycles)) / 1_000_000.0,
+                    &aa.stdout_blake3, perturb_s, @abs(aa.y_fe), @abs(aa.y_rt), @abs(aa.y_rss), @abs(aa.y_insns),
+                },
             );
             defer gpa.free(msg);
             writeStdout(io, msg);
@@ -1138,8 +1203,8 @@ pub fn main(init: std.process.Init) !u8 {
                 const agree_s: []const u8 = if (vsc.agreed_via_tol) "tol" else "exact";
                 const cmsg = try std.fmt.allocPrint(
                     gpa,
-                    "C IDIOMATIC:  OK (agree={s}, perturbed={}, log(Roc/C): rt={d:.4}, rss={d:.4})\n",
-                    .{ agree_s, vsc.perturbed_ok, vsc.y_rt, vsc.y_rss },
+                    "C IDIOMATIC:  OK (agree={s}, perturbed={}, Roc/C: rt={d:.2}x rss={d:.2}x insns={d:.2}x bin={d:.2}x | log: rt={d:.4} rss={d:.4})\n",
+                    .{ agree_s, vsc.perturbed_ok, @exp(vsc.y_rt), @exp(vsc.y_rss), @exp(vsc.y_insns), @exp(vsc.y_bin_size), vsc.y_rt, vsc.y_rss },
                 );
                 defer gpa.free(cmsg);
                 writeStdout(io, cmsg);
@@ -1149,8 +1214,8 @@ pub fn main(init: std.process.Init) !u8 {
                 const agree_s: []const u8 = if (vst.agreed_via_tol) "tol" else "exact";
                 const ctmsg = try std.fmt.allocPrint(
                     gpa,
-                    "C TUNED:      OK (agree={s}, perturbed={}, log(Roc/C-tuned): rt={d:.4}, rss={d:.4})\n",
-                    .{ agree_s, vst.perturbed_ok, vst.y_rt, vst.y_rss },
+                    "C TUNED:      OK (agree={s}, perturbed={}, Roc/C-tuned: rt={d:.2}x rss={d:.2}x insns={d:.2}x bin={d:.2}x | log: rt={d:.4} rss={d:.4})\n",
+                    .{ agree_s, vst.perturbed_ok, @exp(vst.y_rt), @exp(vst.y_rss), @exp(vst.y_insns), @exp(vst.y_bin_size), vst.y_rt, vst.y_rss },
                 );
                 defer gpa.free(ctmsg);
                 writeStdout(io, ctmsg);
@@ -1504,7 +1569,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (pair_res) |pr| {
                     const sub_payload = try std.fmt.allocPrint(
                         gpa,
-                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}\n",
+                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}|-|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.3}|{d}|{d:.3}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}\n",
                         .{
                             lid, x_s, xref_s, p_s, wid_str,
                             pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss,
@@ -1512,6 +1577,11 @@ pub fn main(init: std.process.Init) !u8 {
                             &pr.stdout_blake3,
                             pr.y_text,
                             @as(u8, if (pr.same_code) 1 else 0),
+                            pr.y_bin_size, pr.y_compile_rss, pr.y_allocs, pr.y_alloc_bytes,
+                            pr.y_insns, pr.y_cycles, pr.y_branch_misses,
+                            pr.base_ct_ms, pr.base_compile_rss_kb, pr.base_runtime_ms, pr.base_rss_kb,
+                            pr.base_text_bytes, pr.base_bin_bytes, pr.base_allocs, pr.base_alloc_bytes,
+                            pr.base_insns, pr.base_cycles, pr.base_branch_misses,
                         },
                     );
                     defer gpa.free(sub_payload);
@@ -1519,8 +1589,8 @@ pub fn main(init: std.process.Init) !u8 {
                     defer sub_resp.deinit(gpa);
                     const done_msg = try std.fmt.allocPrint(
                         gpa,
-                        "worker[{s}]: uploaded lease={s} y_fe={d:.4} y_cg={d:.4} y_rt={d:.4} y_rss={d:.4} y_text={d:.4} same_code={} ({s})\n",
-                        .{ wid_str, lid, pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss, pr.y_text, pr.same_code, std.mem.trim(u8, sub_resp.body, " \r\n") },
+                        "worker[{s}]: uploaded lease={s} rt={d:.2}x insns={d:.2}x rss={d:.2}x allocs={d:.2}x bin={d:.2}x ct_rss={d:.2}x same_code={} ({s})\n",
+                        .{ wid_str, lid, @exp(pr.y_rt), @exp(pr.y_insns), @exp(pr.y_rss), @exp(pr.y_allocs), @exp(pr.y_bin_size), @exp(pr.y_compile_rss), pr.same_code, std.mem.trim(u8, sub_resp.body, " \r\n") },
                     );
                     defer gpa.free(done_msg);
                     writeStdout(io, done_msg);

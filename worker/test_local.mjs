@@ -30,7 +30,7 @@ function createSqlStorage() {
       }
       const stmt = db.prepare(query);
       const upper = query.trim().toUpperCase();
-      if (upper.startsWith("SELECT")) {
+      if (upper.startsWith("SELECT") || upper.startsWith("PRAGMA")) {
         const rows = stmt.all(...bindings);
         return {
           [Symbol.iterator]: function* () { yield* rows; },

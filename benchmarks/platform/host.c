@@ -15,8 +15,13 @@ typedef struct {
 
 extern RocStr roc_run(RocStr input);
 
+static uint64_t g_alloc_count = 0;
+static uint64_t g_alloc_bytes = 0;
+
 __attribute__((visibility("hidden")))
 void *roc_alloc(size_t length, size_t alignment) {
+    g_alloc_count += 1;
+    g_alloc_bytes += (uint64_t)length;
     if (length == 0) length = 1;
     if (alignment <= 16) {
         void *p = malloc(length);
@@ -36,6 +41,8 @@ void roc_dealloc(void *ptr, size_t alignment) {
 
 __attribute__((visibility("hidden")))
 void *roc_realloc(void *ptr, size_t new_length, size_t alignment) {
+    g_alloc_count += 1;
+    g_alloc_bytes += (uint64_t)new_length;
     if (new_length == 0) new_length = 1;
     if (alignment <= 16) {
         void *p = realloc(ptr, new_length);
@@ -97,5 +104,10 @@ int main(int argc, char **argv) {
         fwrite(out.bytes, 1, out.length, stdout);
     }
     fputc('\n', stdout);
+    if (getenv("ROC_BENCH_ALLOC_STATS") != NULL) {
+        fprintf(stderr, "ROC_ALLOC_STATS|%llu|%llu\n",
+                (unsigned long long)g_alloc_count,
+                (unsigned long long)g_alloc_bytes);
+    }
     return 0;
 }

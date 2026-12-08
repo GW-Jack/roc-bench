@@ -51,6 +51,24 @@ pub const Observation = struct {
     stdout_blake3: []const u8,
     y_text: f64 = 0.0,
     same_code: bool = false,
+    y_bin_size: f64 = 0.0,
+    y_compile_rss: f64 = 0.0,
+    y_allocs: f64 = 0.0,
+    y_alloc_bytes: f64 = 0.0,
+    y_insns: f64 = 0.0,
+    y_cycles: f64 = 0.0,
+    y_branch_misses: f64 = 0.0,
+    base_ct_ms: f64 = 0.0,
+    base_compile_rss_kb: u64 = 0,
+    base_rt_ms: f64 = 0.0,
+    base_rss_kb: u64 = 0,
+    base_text_bytes: u64 = 0,
+    base_bin_bytes: u64 = 0,
+    base_allocs: u64 = 0,
+    base_alloc_bytes: u64 = 0,
+    base_insns: u64 = 0,
+    base_cycles: u64 = 0,
+    base_branch_misses: u64 = 0,
 };
 
 pub const Event = struct {
@@ -281,6 +299,24 @@ pub const Store = struct {
                     .stdout_blake3 = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .y_text = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
                     .same_code = std.mem.eql(u8, p.next() orelse "0", "1"),
+                    .y_bin_size = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .y_compile_rss = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .y_allocs = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .y_alloc_bytes = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .y_insns = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .y_cycles = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .y_branch_misses = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .base_ct_ms = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .base_compile_rss_kb = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_rt_ms = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .base_rss_kb = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_text_bytes = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_bin_bytes = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_allocs = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_alloc_bytes = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_insns = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_cycles = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .base_branch_misses = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
                 });
             }
         }
@@ -444,24 +480,12 @@ pub const Store = struct {
     }
 
     pub fn addObservation(self: *Store, io: Io, obs: Observation) !void {
-        try self.observations.append(self.gpa, .{
-            .ts = obs.ts,
-            .x = obs.x,
-            .x_ref = obs.x_ref,
-            .p = obs.p,
-            .m = obs.m,
-            .y_fe = obs.y_fe,
-            .y_cg = obs.y_cg,
-            .y_rt = obs.y_rt,
-            .y_rss = obs.y_rss,
-            .is_c_ref = obs.is_c_ref,
-            .stdout_blake3 = try self.gpa.dupe(u8, obs.stdout_blake3),
-            .y_text = obs.y_text,
-            .same_code = obs.same_code,
-        });
+        var copy = obs;
+        copy.stdout_blake3 = try self.gpa.dupe(u8, obs.stdout_blake3);
+        try self.observations.append(self.gpa, copy);
         const line = try std.fmt.allocPrint(
             self.gpa,
-            "OBS|{d}|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}",
+            "OBS|{d}|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.3}|{d}|{d:.3}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}",
             .{
                 obs.ts, obs.x, obs.x_ref, obs.p, obs.m,
                 obs.y_fe, obs.y_cg, obs.y_rt, obs.y_rss,
@@ -469,6 +493,11 @@ pub const Store = struct {
                 obs.stdout_blake3,
                 obs.y_text,
                 @as(u8, if (obs.same_code) 1 else 0),
+                obs.y_bin_size, obs.y_compile_rss, obs.y_allocs, obs.y_alloc_bytes,
+                obs.y_insns, obs.y_cycles, obs.y_branch_misses,
+                obs.base_ct_ms, obs.base_compile_rss_kb, obs.base_rt_ms, obs.base_rss_kb,
+                obs.base_text_bytes, obs.base_bin_bytes, obs.base_allocs, obs.base_alloc_bytes,
+                obs.base_insns, obs.base_cycles, obs.base_branch_misses,
             },
         );
         defer self.gpa.free(line);
@@ -550,11 +579,17 @@ pub const Store = struct {
             try w.print("LEASE|{d}|{d}|{d}\n", .{ l.x, l.p, l.m });
         }
         for (self.observations.items) |o| {
-            try w.print("OBS|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{d:.6}|{d}\n", .{
+            try w.print("OBS|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{d:.6}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}\n", .{
                 o.x, o.x_ref, o.p, o.m, o.y_fe, o.y_cg, o.y_rt, o.y_rss,
                 @as(u8, if (o.is_c_ref) 1 else 0),
                 o.y_text,
                 @as(u8, if (o.same_code) 1 else 0),
+                o.y_bin_size,
+                o.y_compile_rss,
+                o.y_allocs,
+                o.y_alloc_bytes,
+                o.y_insns,
+                o.y_cycles,
             });
         }
         const ev_start = if (self.events.items.len > 12) self.events.items.len - 12 else 0;

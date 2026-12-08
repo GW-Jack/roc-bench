@@ -60,6 +60,12 @@ EngineCore :: [].{
 		y_rss : F64,
 		y_text : F64,
 		same_code : Bool,
+		y_bin_size : F64,
+		y_compile_rss : F64,
+		y_allocs : F64,
+		y_alloc_bytes : F64,
+		y_insns : F64,
+		y_cycles : F64,
 	}
 
 	pad_right : Str, U64 -> Str
@@ -325,6 +331,12 @@ EngineCore :: [].{
 							is_c = field_at(parts, 9, "0") == "1"
 							y_text = parse_f64(field_at(parts, 10, "0.0"), 0.0)
 							same_code = field_at(parts, 11, "0") == "1"
+							y_bin = parse_f64(field_at(parts, 12, "0.0"), 0.0)
+							y_crss = parse_f64(field_at(parts, 13, "0.0"), 0.0)
+							y_allocs = parse_f64(field_at(parts, 14, "0.0"), 0.0)
+							y_abytes = parse_f64(field_at(parts, 15, "0.0"), 0.0)
+							y_insns = parse_f64(field_at(parts, 16, "0.0"), 0.0)
+							y_cycles = parse_f64(field_at(parts, 17, "0.0"), 0.0)
 							if is_c {
 								$c_obs = $c_obs.append({ x: x, p: p, m: m, y_rt: y2, y_rss: y3 })
 							} else {
@@ -339,6 +351,12 @@ EngineCore :: [].{
 									y_rss: y3,
 									y_text: y_text,
 									same_code: same_code,
+									y_bin_size: y_bin,
+									y_compile_rss: y_crss,
+									y_allocs: y_allocs,
+									y_alloc_bytes: y_abytes,
+									y_insns: y_insns,
+									y_cycles: y_cycles,
 								})
 							}
 						} else if tag == "EVENT" {
@@ -952,6 +970,10 @@ EngineCore :: [].{
 						var $s_rt = 0.0
 						var $s_rss = 0.0
 						var $s_txt = 0.0
+						var $s_bin = 0.0
+						var $s_crss = 0.0
+						var $s_alc = 0.0
+						var $s_ins = 0.0
 						var $s_cg = 0.0
 						for om in $obs_meta {
 							if om.x == cid and om.x_ref != cid and om.p == r.id {
@@ -959,6 +981,10 @@ EngineCore :: [].{
 								$s_rt = $s_rt + om.y_rt
 								$s_rss = $s_rss + om.y_rss
 								$s_txt = $s_txt + om.y_text
+								$s_bin = $s_bin + om.y_bin_size
+								$s_crss = $s_crss + om.y_compile_rss
+								$s_alc = $s_alc + om.y_allocs
+								$s_ins = $s_ins + om.y_insns
 								$s_cg = $s_cg + om.y_cg
 							}
 						}
@@ -966,12 +992,14 @@ EngineCore :: [].{
 							if !$has_repo_obs {
 								$lines = $lines.append("")
 								$lines = $lines.append("PER-REPO MEASURED DELTAS (mean vs main):")
-								$lines = $lines.append("  REPO                   | RUNS | RT       | RSS      | .TEXT    | CODEGEN")
-								$lines = $lines.append("  -----------------------+------+----------+----------+----------+---------")
+								$lines = $lines.append("  REPO                   | RUNS | RT (RATIO)       | INSNS    | RSS      | ALLOCS   | .TEXT    | BIN      | CT_RSS   | CODEGEN")
+								$lines = $lines.append("  -----------------------+------+------------------+----------+----------+----------+----------+----------+----------+---------")
 								$has_repo_obs = True
 							}
 							rf = $rcnt.to_f64()
-							$lines = $lines.append("  ${pad_right(r.name, 22)} | ${pad_right($rcnt.to_str(), 4)} | ${pad_right(Math.fmt_pct($s_rt / rf), 8)} | ${pad_right(Math.fmt_pct($s_rss / rf), 8)} | ${pad_right(Math.fmt_pct($s_txt / rf), 8)} | ${Math.fmt_pct($s_cg / rf)}")
+							rt_mean = $s_rt / rf
+							rt_col = "${Math.fmt_pct(rt_mean)} (${Format.fmt2(Math.exp(rt_mean))}x)"
+							$lines = $lines.append("  ${pad_right(r.name, 22)} | ${pad_right($rcnt.to_str(), 4)} | ${pad_right(rt_col, 16)} | ${pad_right(Math.fmt_pct($s_ins / rf), 8)} | ${pad_right(Math.fmt_pct($s_rss / rf), 8)} | ${pad_right(Math.fmt_pct($s_alc / rf), 8)} | ${pad_right(Math.fmt_pct($s_txt / rf), 8)} | ${pad_right(Math.fmt_pct($s_bin / rf), 8)} | ${pad_right(Math.fmt_pct($s_crss / rf), 8)} | ${Math.fmt_pct($s_cg / rf)}")
 						}
 					}
 					$lines = $lines.append("")

@@ -285,6 +285,25 @@ fn handleRequest(
             const hash = it.next() orelse "-";
             const y_text = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
             const same_code = std.mem.eql(u8, it.next() orelse "0", "1");
+            _ = it.next(); // optional worker_sig
+            const y_bin_size = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const y_compile_rss = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const y_allocs = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const y_alloc_bytes = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const y_insns = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const y_cycles = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const y_branch_misses = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const base_ct_ms = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const base_compile_rss_kb = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_rt_ms = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const base_rss_kb = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_text_bytes = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_bin_bytes = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_allocs = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_alloc_bytes = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_insns = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_cycles = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const base_branch_misses = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
             const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
             if (lid > 0) store.completeLease(lid);
@@ -302,6 +321,24 @@ fn handleRequest(
                 .stdout_blake3 = hash,
                 .y_text = y_text,
                 .same_code = same_code,
+                .y_bin_size = y_bin_size,
+                .y_compile_rss = y_compile_rss,
+                .y_allocs = y_allocs,
+                .y_alloc_bytes = y_alloc_bytes,
+                .y_insns = y_insns,
+                .y_cycles = y_cycles,
+                .y_branch_misses = y_branch_misses,
+                .base_ct_ms = base_ct_ms,
+                .base_compile_rss_kb = base_compile_rss_kb,
+                .base_rt_ms = base_rt_ms,
+                .base_rss_kb = base_rss_kb,
+                .base_text_bytes = base_text_bytes,
+                .base_bin_bytes = base_bin_bytes,
+                .base_allocs = base_allocs,
+                .base_alloc_bytes = base_alloc_bytes,
+                .base_insns = base_insns,
+                .base_cycles = base_cycles,
+                .base_branch_misses = base_branch_misses,
             });
             try respondText(req, .ok, "OK|recorded\n", "text/plain; charset=utf-8", 0);
             return;

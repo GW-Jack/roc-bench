@@ -89,6 +89,24 @@ interface ObsRow {
   y_text: number;
   same_code: number;
   worker_sig: string;
+  y_bin_size: number;
+  y_compile_rss: number;
+  y_allocs: number;
+  y_alloc_bytes: number;
+  y_insns: number;
+  y_cycles: number;
+  y_branch_misses: number;
+  base_ct_ms: number;
+  base_compile_rss_kb: number;
+  base_rt_ms: number;
+  base_rss_kb: number;
+  base_text_bytes: number;
+  base_bin_bytes: number;
+  base_allocs: number;
+  base_alloc_bytes: number;
+  base_insns: number;
+  base_cycles: number;
+  base_branch_misses: number;
 }
 
 interface LeaseRow {
@@ -215,7 +233,25 @@ export class CoordinatorDOBase {
         stdout_blake3 TEXT NOT NULL,
         y_text REAL NOT NULL,
         same_code INTEGER NOT NULL,
-        worker_sig TEXT NOT NULL DEFAULT '-'
+        worker_sig TEXT NOT NULL DEFAULT '-',
+        y_bin_size REAL NOT NULL DEFAULT 0.0,
+        y_compile_rss REAL NOT NULL DEFAULT 0.0,
+        y_allocs REAL NOT NULL DEFAULT 0.0,
+        y_alloc_bytes REAL NOT NULL DEFAULT 0.0,
+        y_insns REAL NOT NULL DEFAULT 0.0,
+        y_cycles REAL NOT NULL DEFAULT 0.0,
+        y_branch_misses REAL NOT NULL DEFAULT 0.0,
+        base_ct_ms REAL NOT NULL DEFAULT 0.0,
+        base_compile_rss_kb INTEGER NOT NULL DEFAULT 0,
+        base_rt_ms REAL NOT NULL DEFAULT 0.0,
+        base_rss_kb INTEGER NOT NULL DEFAULT 0,
+        base_text_bytes INTEGER NOT NULL DEFAULT 0,
+        base_bin_bytes INTEGER NOT NULL DEFAULT 0,
+        base_allocs INTEGER NOT NULL DEFAULT 0,
+        base_alloc_bytes INTEGER NOT NULL DEFAULT 0,
+        base_insns INTEGER NOT NULL DEFAULT 0,
+        base_cycles INTEGER NOT NULL DEFAULT 0,
+        base_branch_misses INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS leases (
         lease_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -262,6 +298,36 @@ export class CoordinatorDOBase {
         PRIMARY KEY (git_sha, target, repo, pass_name)
       );
     `);
+
+    // Safe online column migrations for existing Durable Object SQLite tables
+    const extraObsCols: Array<[string, string]> = [
+      ["y_bin_size", "REAL NOT NULL DEFAULT 0.0"],
+      ["y_compile_rss", "REAL NOT NULL DEFAULT 0.0"],
+      ["y_allocs", "REAL NOT NULL DEFAULT 0.0"],
+      ["y_alloc_bytes", "REAL NOT NULL DEFAULT 0.0"],
+      ["y_insns", "REAL NOT NULL DEFAULT 0.0"],
+      ["y_cycles", "REAL NOT NULL DEFAULT 0.0"],
+      ["y_branch_misses", "REAL NOT NULL DEFAULT 0.0"],
+      ["base_ct_ms", "REAL NOT NULL DEFAULT 0.0"],
+      ["base_compile_rss_kb", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_rt_ms", "REAL NOT NULL DEFAULT 0.0"],
+      ["base_rss_kb", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_text_bytes", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_bin_bytes", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_allocs", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_alloc_bytes", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_insns", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_cycles", "INTEGER NOT NULL DEFAULT 0"],
+      ["base_branch_misses", "INTEGER NOT NULL DEFAULT 0"],
+    ];
+    const existingCols = new Set(
+      [...this.sql.exec<{ name: string }>("PRAGMA table_info(observations)")].map((c) => c.name),
+    );
+    for (const [col, decl] of extraObsCols) {
+      if (!existingCols.has(col)) {
+        this.sql.exec(`ALTER TABLE observations ADD COLUMN ${col} ${decl}`);
+      }
+    }
 
     const msCount = this.sql.exec("SELECT COUNT(*) AS c FROM milestone").one();
     if (Number(msCount.c) === 0) {
@@ -363,7 +429,7 @@ export class CoordinatorDOBase {
     }
     for (const o of this.sql.exec<ObsRow>("SELECT * FROM observations ORDER BY obs_id ASC")) {
       out.push(
-        `OBS|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${Number(o.y_text).toFixed(6)}|${o.same_code}`,
+        `OBS|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${Number(o.y_bin_size ?? 0).toFixed(6)}|${Number(o.y_compile_rss ?? 0).toFixed(6)}|${Number(o.y_allocs ?? 0).toFixed(6)}|${Number(o.y_alloc_bytes ?? 0).toFixed(6)}|${Number(o.y_insns ?? 0).toFixed(6)}|${Number(o.y_cycles ?? 0).toFixed(6)}`,
       );
     }
     const recentEvents = [...this.sql.exec<EventRow>("SELECT ts, kind, msg FROM events ORDER BY id DESC LIMIT 12")].reverse();
@@ -407,7 +473,7 @@ export class CoordinatorDOBase {
     }
     for (const o of this.sql.exec<ObsRow>("SELECT * FROM observations ORDER BY obs_id ASC")) {
       lines.push(
-        `OBS|${o.ts}|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${o.stdout_blake3}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${o.worker_sig}`,
+        `OBS|${o.ts}|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${o.stdout_blake3}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${o.worker_sig}|${Number(o.y_bin_size ?? 0).toFixed(6)}|${Number(o.y_compile_rss ?? 0).toFixed(6)}|${Number(o.y_allocs ?? 0).toFixed(6)}|${Number(o.y_alloc_bytes ?? 0).toFixed(6)}|${Number(o.y_insns ?? 0).toFixed(6)}|${Number(o.y_cycles ?? 0).toFixed(6)}|${Number(o.y_branch_misses ?? 0).toFixed(6)}|${Number(o.base_ct_ms ?? 0).toFixed(3)}|${o.base_compile_rss_kb ?? 0}|${Number(o.base_rt_ms ?? 0).toFixed(3)}|${o.base_rss_kb ?? 0}|${o.base_text_bytes ?? 0}|${o.base_bin_bytes ?? 0}|${o.base_allocs ?? 0}|${o.base_alloc_bytes ?? 0}|${o.base_insns ?? 0}|${o.base_cycles ?? 0}|${o.base_branch_misses ?? 0}`,
       );
     }
     for (const e of this.sql.exec<EventRow>("SELECT ts, kind, msg FROM events ORDER BY id ASC")) {
@@ -807,14 +873,39 @@ export class CoordinatorDOBase {
           const yText = parseFloatOr(parts[12], 0.0);
           const sameCode = parts[13] === "1" ? 1 : 0;
           const workerSig = parts[14] || req.headers.get("x-worker-sig") || "-";
+          const yBinSize = parseFloatOr(parts[15], 0.0);
+          const yCompileRss = parseFloatOr(parts[16], 0.0);
+          const yAllocs = parseFloatOr(parts[17], 0.0);
+          const yAllocBytes = parseFloatOr(parts[18], 0.0);
+          const yInsns = parseFloatOr(parts[19], 0.0);
+          const yCycles = parseFloatOr(parts[20], 0.0);
+          const yBranchMisses = parseFloatOr(parts[21], 0.0);
+          const baseCtMs = parseFloatOr(parts[22], 0.0);
+          const baseCompileRssKb = parseIntOr(parts[23], 0);
+          const baseRtMs = parseFloatOr(parts[24], 0.0);
+          const baseRssKb = parseIntOr(parts[25], 0);
+          const baseTextBytes = parseIntOr(parts[26], 0);
+          const baseBinBytes = parseIntOr(parts[27], 0);
+          const baseAllocs = parseIntOr(parts[28], 0);
+          const baseAllocBytes = parseIntOr(parts[29], 0);
+          const baseInsns = parseIntOr(parts[30], 0);
+          const baseCycles = parseIntOr(parts[31], 0);
+          const baseBranchMisses = parseIntOr(parts[32], 0);
 
           if (lid > 0) {
             this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
           }
           this.sql.exec(
-            `INSERT INTO observations (ts, x, x_ref, p, m, y_fe, y_cg, y_rt, y_rss, is_c_ref, stdout_blake3, y_text, same_code, worker_sig)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO observations (
+               ts, x, x_ref, p, m, y_fe, y_cg, y_rt, y_rss, is_c_ref, stdout_blake3, y_text, same_code, worker_sig,
+               y_bin_size, y_compile_rss, y_allocs, y_alloc_bytes, y_insns, y_cycles, y_branch_misses,
+               base_ct_ms, base_compile_rss_kb, base_rt_ms, base_rss_kb, base_text_bytes, base_bin_bytes,
+               base_allocs, base_alloc_bytes, base_insns, base_cycles, base_branch_misses
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             nowSec(), x, xRef, p, m, yFe, yCg, yRt, yRss, isC, hash, yText, sameCode, workerSig,
+            yBinSize, yCompileRss, yAllocs, yAllocBytes, yInsns, yCycles, yBranchMisses,
+            baseCtMs, baseCompileRssKb, baseRtMs, baseRssKb, baseTextBytes, baseBinBytes,
+            baseAllocs, baseAllocBytes, baseInsns, baseCycles, baseBranchMisses,
           );
           this.bumpVersion();
           this.scheduleR2Backup();

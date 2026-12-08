@@ -111,5 +111,10 @@ int main(int argc, char **argv) {
         fwrite(out.bytes, 1, out.length, stdout);
     }
     fputc('\n', stdout);
+    if (getenv("ROC_BENCH_ALLOC_STATS") != NULL) {
+        fprintf(stderr, "ROC_ALLOC_STATS|%llu|%llu\n",
+                (unsigned long long)g_alloc_count,
+                (unsigned long long)g_alloc_bytes);
+    }
     return 0;
 }
