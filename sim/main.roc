@@ -50,6 +50,10 @@ mk_obs = |x, x_ref, p, m, ys| {
 		y1: Math.get_f64(ys, 1),
 		y2: Math.get_f64(ys, 2),
 		y3: Math.get_f64(ys, 3),
+		s0: 0.0,
+		s1: 0.0,
+		s2: 0.0,
+		s3: 0.0,
 	}
 }
 
@@ -386,29 +390,29 @@ main! = || {
 	# Only machine 0 (ARM64) observes 3 repos per candidate; machine 1 (x86-64) has ZERO observations!
 	e5_obs = [
 		# A/A noise calibration on machine 0
-		{ x: 0, x_ref: 0, p: 0, m: 0, y0: 0.005, y1: -0.004, y2: 0.006, y3: 0.002 },
-		{ x: 0, x_ref: 0, p: 1, m: 0, y0: -0.006, y1: 0.005, y2: -0.005, y3: -0.001 },
-		{ x: 0, x_ref: 0, p: 2, m: 0, y0: 0.003, y1: -0.003, y2: 0.004, y3: 0.002 },
+		{ x: 0, x_ref: 0, p: 0, m: 0, y0: 0.005, y1: -0.004, y2: 0.006, y3: 0.002, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 0, x_ref: 0, p: 1, m: 0, y0: -0.006, y1: 0.005, y2: -0.005, y3: -0.001, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 0, x_ref: 0, p: 2, m: 0, y0: 0.003, y1: -0.003, y2: 0.004, y3: 0.002, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
 		# Variant 1: COMPILE_ONLY (same .text BLAKE3 -> runtime/RSS provably 0, -14% frontend)
-		{ x: 1, x_ref: 0, p: 0, m: 0, y0: -0.14, y1: -0.01, y2: 0.0, y3: 0.0 },
-		{ x: 1, x_ref: 0, p: 1, m: 0, y0: -0.15, y1: 0.00, y2: 0.0, y3: 0.0 },
-		{ x: 1, x_ref: 0, p: 2, m: 0, y0: -0.13, y1: -0.01, y2: 0.0, y3: 0.0 },
+		{ x: 1, x_ref: 0, p: 0, m: 0, y0: -0.14, y1: -0.01, y2: 0.0, y3: 0.0, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 1, x_ref: 0, p: 1, m: 0, y0: -0.15, y1: 0.00, y2: 0.0, y3: 0.0, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 1, x_ref: 0, p: 2, m: 0, y0: -0.13, y1: -0.01, y2: 0.0, y3: 0.0, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
 		# Variant 2: MONOTONE win (new ARC pass: +3% codegen compile time, -16% ARM64 runtime, -8% RSS)
-		{ x: 2, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.03, y2: -0.16, y3: -0.08 },
-		{ x: 2, x_ref: 0, p: 1, m: 0, y0: 0.01, y1: 0.04, y2: -0.17, y3: -0.07 },
-		{ x: 2, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.03, y2: -0.15, y3: -0.09 },
+		{ x: 2, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.03, y2: -0.16, y3: -0.08, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 2, x_ref: 0, p: 1, m: 0, y0: 0.01, y1: 0.04, y2: -0.17, y3: -0.07, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 2, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.03, y2: -0.15, y3: -0.09, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
 		# Variant 3: MONOTONE pessimization (+14% ARM64 runtime everywhere)
-		{ x: 3, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.01, y2: 0.14, y3: 0.05 },
-		{ x: 3, x_ref: 0, p: 1, m: 0, y0: 0.00, y1: 0.02, y2: 0.13, y3: 0.04 },
-		{ x: 3, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.01, y2: 0.15, y3: 0.06 },
+		{ x: 3, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.01, y2: 0.14, y3: 0.05, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 3, x_ref: 0, p: 1, m: 0, y0: 0.00, y1: 0.02, y2: 0.13, y3: 0.04, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 3, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.01, y2: 0.15, y3: 0.06, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
 		# Variant 4: BOUNDARY tradeoff (scope=boundary / inlining: -10% ARM64 runtime, x86 unknown)
-		{ x: 4, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.03, y2: -0.10, y3: 0.02 },
-		{ x: 4, x_ref: 0, p: 1, m: 0, y0: 0.00, y1: 0.03, y2: -0.11, y3: 0.03 },
-		{ x: 4, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.02, y2: -0.09, y3: 0.02 },
+		{ x: 4, x_ref: 0, p: 0, m: 0, y0: 0.01, y1: 0.03, y2: -0.10, y3: 0.02, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 4, x_ref: 0, p: 1, m: 0, y0: 0.00, y1: 0.03, y2: -0.11, y3: 0.03, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 4, x_ref: 0, p: 2, m: 0, y0: 0.01, y1: 0.02, y2: -0.09, y3: 0.02, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
 		# Variant 5: Bad compile-time exchange rate ("death by 1000 cuts": +4% ct for -0.4% rt)
-		{ x: 5, x_ref: 0, p: 0, m: 0, y0: 0.02, y1: 0.04, y2: -0.004, y3: 0.00 },
-		{ x: 5, x_ref: 0, p: 1, m: 0, y0: 0.02, y1: 0.04, y2: -0.003, y3: 0.00 },
-		{ x: 5, x_ref: 0, p: 2, m: 0, y0: 0.02, y1: 0.04, y2: -0.005, y3: 0.00 },
+		{ x: 5, x_ref: 0, p: 0, m: 0, y0: 0.02, y1: 0.04, y2: -0.004, y3: 0.00, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 5, x_ref: 0, p: 1, m: 0, y0: 0.02, y1: 0.04, y2: -0.003, y3: 0.00, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
+		{ x: 5, x_ref: 0, p: 2, m: 0, y0: 0.02, y1: 0.04, y2: -0.005, y3: 0.00, s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 },
 	]
 	e5_regimes = [0, 2, 1, 1, 0, 1]
 	e5_est = Estimator.fit_with_regimes(e5_init, e5_obs, e5_regimes)
@@ -448,7 +452,7 @@ main! = || {
 		}
 		status = if x86_s > 0.09 {
 			"COLLECTING(needs x86)"
-		} else if top_p < 0.65 {
+		} else if top_p < Manifold.confident_p {
 			"COLLECTING(uncertain P=${Math.fmt3(top_p)})"
 		} else {
 			"${class_label(rep.classification)}(P=${Math.fmt3(top_p)})"

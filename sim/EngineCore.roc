@@ -66,6 +66,8 @@ EngineCore :: [].{
 		y_alloc_bytes : F64,
 		y_insns : F64,
 		y_cycles : F64,
+		se_cg : F64,
+		se_rt : F64,
 	}
 
 	pad_right : Str, U64 -> Str
@@ -337,10 +339,15 @@ EngineCore :: [].{
 							y_abytes = parse_f64(field_at(parts, 15, "0.0"), 0.0)
 							y_insns = parse_f64(field_at(parts, 16, "0.0"), 0.0)
 							y_cycles = parse_f64(field_at(parts, 17, "0.0"), 0.0)
+							# A coordinator that does not record the spread of a job's pairs sends none.
+							s0 = parse_f64(field_at(parts, 18, "0.0"), 0.0).max(0.0)
+							s1 = parse_f64(field_at(parts, 19, "0.0"), 0.0).max(0.0)
+							s2 = parse_f64(field_at(parts, 20, "0.0"), 0.0).max(0.0)
+							s3 = parse_f64(field_at(parts, 21, "0.0"), 0.0).max(0.0)
 							if is_c {
 								$c_obs = $c_obs.append({ x: x, p: p, m: m, y_rt: y2, y_rss: y3 })
 							} else {
-								$obs = $obs.append({ x: x, x_ref: x_ref, p: p, m: m, y0: y0, y1: y1, y2: y2, y3: y3 })
+								$obs = $obs.append({ x: x, x_ref: x_ref, p: p, m: m, y0: y0, y1: y1, y2: y2, y3: y3, s0: s0, s1: s1, s2: s2, s3: s3 })
 								$obs_meta = $obs_meta.append({
 									x: x,
 									x_ref: x_ref,
@@ -357,6 +364,8 @@ EngineCore :: [].{
 									y_alloc_bytes: y_abytes,
 									y_insns: y_insns,
 									y_cycles: y_cycles,
+									se_cg: s1,
+									se_rt: s2,
 								})
 							}
 						} else if tag == "EVENT" {
@@ -933,16 +942,32 @@ EngineCore :: [].{
 							$max_factor_std = js
 						}
 					}
-					under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < 0.65
+					# Every class but NO-OP says the candidate differs from main, which the evidence must show.
+					# COMPILE_ONLY pins the two runtime factors and memory to zero, leaving two free.
+					free_factors = if ri.code == 2 { 2.U64 } else { d }
+					vs_main = Manifold.distance_from_main(est, cid)
+					vs_main_need = Manifold.differs_above(free_factors)
+					unproven_change = rep.classification != NoOp and vs_main <= vs_main_need
+					under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
+					collecting_why = if $max_factor_std > 0.09 {
+						"a factor is still unobserved, std +/-${Format.fmt1_pct_unsigned($max_factor_std)}"
+					} else if unproven_change {
+						"not distinguishable from main"
+					} else if top_p < Manifold.confident_p {
+						"P=${Math.fmt3(top_p)} is below ${Format.fmt2(Manifold.confident_p)}"
+					} else {
+						"signed distance std +/-${Math.fmt3(rep.std_signed_dist)}"
+					}
 
 					verdict_line = if $cid_runs == 0 {
 						"COLLECTING (0 paired runs yet)"
-					} else if rep.canary_alert {
-						"${cls} (P=${Math.fmt3(top_p)})  +  CANARY ALERT"
-					} else if under_sampled {
-						"COLLECTING (tentative ${cls}; max factor std +/-${Format.fmt1_pct_unsigned($max_factor_std)} — needs cross-arch coverage)"
 					} else {
-						"${cls} (P=${Math.fmt3(top_p)})"
+						class_part = if under_sampled {
+							"COLLECTING (tentative ${cls}; ${collecting_why})"
+						} else {
+							"${cls} (P=${Math.fmt3(top_p)})"
+						}
+						if rep.canary_alert { "${class_part}  +  CANARY ALERT" } else { class_part }
 					}
 					routing = if vr.trust == "tier1" { "tier1 (cloud-sandbox + author self-only workers)" } else { "tier2 (full volunteer + cloud fleet)" }
 					var $lines = [
@@ -952,6 +977,7 @@ EngineCore :: [].{
 						"RUNS:         ${$cid_runs.to_str()} paired observations",
 						"VERDICT:      ${verdict_line}",
 						"PROBS:        exp=${Math.fmt3(rep.p_expands)}  slide=${Math.fmt3(rep.p_slides)}  dom=${Math.fmt3(rep.p_dominated)}  noop=${Math.fmt3(rep.p_noop)}",
+						"VS_MAIN:      chi2=${Format.fmt2(vs_main)} over ${free_factors.to_str()} free factors (differs from main at 95% above ${Format.fmt2(vs_main_need)})",
 						"DELTA_HV:     +${Math.fmt3(rep.mean_delta_hv)}",
 						"SIGNED_DIST:  ${Math.fmt3(rep.mean_signed_dist)} +/- ${Math.fmt3(rep.std_signed_dist)}",
 						"WITNESS:      ${vname($variants, rep.witness_variant)}",
@@ -975,9 +1001,22 @@ EngineCore :: [].{
 						var $s_alc = 0.0
 						var $s_ins = 0.0
 						var $s_cg = 0.0
+						# Squared standard errors, and whether every run in the cell reported one.
+						var $v_rt = 0.0
+						var $v_cg = 0.0
+						var $rt_known = True
+						var $cg_known = True
 						for om in $obs_meta {
 							if om.x == cid and om.x_ref != cid and om.p == r.id {
 								$rcnt = $rcnt + 1
+								$v_rt = $v_rt + om.se_rt * om.se_rt
+								$v_cg = $v_cg + om.se_cg * om.se_cg
+								if om.se_rt <= 0.0 {
+									$rt_known = False
+								}
+								if om.se_cg <= 0.0 {
+									$cg_known = False
+								}
 								$s_rt = $s_rt + om.y_rt
 								$s_rss = $s_rss + om.y_rss
 								$s_txt = $s_txt + om.y_text
@@ -992,14 +1031,17 @@ EngineCore :: [].{
 							if !$has_repo_obs {
 								$lines = $lines.append("")
 								$lines = $lines.append("PER-REPO MEASURED DELTAS (mean vs main):")
-								$lines = $lines.append("  REPO                   | RUNS | RT (RATIO)       | INSNS    | RSS      | ALLOCS   | .TEXT    | BIN      | CT_RSS   | CODEGEN")
-								$lines = $lines.append("  -----------------------+------+------------------+----------+----------+----------+----------+----------+----------+---------")
+								$lines = $lines.append("  REPO                   | RUNS | RT (RATIO)              | INSNS    | RSS      | ALLOCS   | .TEXT    | BIN      | CT_RSS   | CODEGEN")
+								$lines = $lines.append("  -----------------------+------+-------------------------+----------+----------+----------+----------+----------+----------+----------------")
 								$has_repo_obs = True
 							}
 							rf = $rcnt.to_f64()
 							rt_mean = $s_rt / rf
-							rt_col = "${Math.fmt_pct(rt_mean)} (${Format.fmt2(Math.exp(rt_mean))}x)"
-							$lines = $lines.append("  ${pad_right(r.name, 22)} | ${pad_right($rcnt.to_str(), 4)} | ${pad_right(rt_col, 16)} | ${pad_right(Math.fmt_pct($s_ins / rf), 8)} | ${pad_right(Math.fmt_pct($s_rss / rf), 8)} | ${pad_right(Math.fmt_pct($s_alc / rf), 8)} | ${pad_right(Math.fmt_pct($s_txt / rf), 8)} | ${pad_right(Math.fmt_pct($s_bin / rf), 8)} | ${pad_right(Math.fmt_pct($s_crss / rf), 8)} | ${Math.fmt_pct($s_cg / rf)}")
+							# The 95% interval of the mean of the cell's runs, where every run reported its spread.
+							rt_err = if $rt_known { " ±${Format.fmt1_pct_unsigned(1.96 * $v_rt.sqrt() / rf)}" } else { "" }
+							cg_err = if $cg_known { " ±${Format.fmt1_pct_unsigned(1.96 * $v_cg.sqrt() / rf)}" } else { "" }
+							rt_col = "${Math.fmt_pct(rt_mean)}${rt_err} (${Format.fmt2(Math.exp(rt_mean))}x)"
+							$lines = $lines.append("  ${pad_right(r.name, 22)} | ${pad_right($rcnt.to_str(), 4)} | ${pad_right(rt_col, 23)} | ${pad_right(Math.fmt_pct($s_ins / rf), 8)} | ${pad_right(Math.fmt_pct($s_rss / rf), 8)} | ${pad_right(Math.fmt_pct($s_alc / rf), 8)} | ${pad_right(Math.fmt_pct($s_txt / rf), 8)} | ${pad_right(Math.fmt_pct($s_bin / rf), 8)} | ${pad_right(Math.fmt_pct($s_crss / rf), 8)} | ${Math.fmt_pct($s_cg / rf)}${cg_err}")
 						}
 					}
 					$lines = $lines.append("")
@@ -1021,7 +1063,7 @@ EngineCore :: [].{
 
 					exit_code = if rep.canary_alert {
 						3.U64
-					} else if under_sampled or top_p < 0.70 {
+					} else if under_sampled {
 						2.U64
 					} else if rep.classification == Dominated {
 						3.U64

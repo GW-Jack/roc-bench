@@ -46,6 +46,7 @@ where $f(x) \in \mathbb{R}^D$ is true log-performance relative to `main` ($f(x_0
   $$\varepsilon_{p,m,k}^{(b)} \sim \text{Student-}t_\nu\!\left(0, \sigma_{p,m,k}^2\right), \qquad \nu = 4$$
   Student-$t_4$ IRLS weights $\omega = (\nu + 1) / (\nu \sigma^2 + e^2)$ automatically down-weight thermal throttle spikes and OS interrupts without brittle heuristic outlier rejection.
 - **Continuous A/A noise calibration:** Each machine runs periodic invisible A/A null pairs ($x = x_{\text{ref}}$). Machine noise scales $\hat{\sigma}_{m,k}^2$ are estimated via exact Student-$t_4$ EM updates on A/A runs.
+- **Per-observation noise:** $\hat{\sigma}_{m,k}$ is one number for everything a machine runs, learned from a few A/A jobs, yet a 30 ms build and a 5 s build on one machine differ several-fold in relative noise. Each job therefore reports the standard error $s_k$ of its mean log-ratio over its own $B$ pairs, widened by the Student-$t$ quantile for $B-1$ degrees of freedom ($s_k = t_{0.975,\,B-1}\,\text{se}_k / 1.96$, a factor of 2.2 for three pairs), and an observation enters the fit with variance $\max(\hat{\sigma}_{m,k}^2,\, s_k^2)$. $\hat{\sigma}_{m,k}$ stays the floor: a job's pairs run back to back, so a disturbance that outlasts them moves its mean without widening its spread. A job that reports no $s_k$ (one pair, or an older worker) is weighted by $\hat{\sigma}_{m,k}$ alone.
 - **Generalized pairing:** While `main` ($x_0$) anchors the graph, the scheduler may pair two nearby frontier variants $(x, x_{\text{ref}})$ directly to tighten local boundary differences.
 
 ---
@@ -112,6 +113,8 @@ Per-draw classification (mitigating the high-dimensional minimum winner's curse)
 Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_{x, p, k} > \tau_{\text{canary}}$ (default `+0.12`) with $z\text{-score} > 3.5$.
 
 A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`.
+
+Every class but `NO-OP` also requires that the candidate **differs from main**: $\hat{z}_x^\top \hat{\Sigma}_x^{-1} \hat{z}_x$ must exceed the 95% quantile of $\chi^2$ with as many degrees of freedom as $x$ has free factors (two under `COMPILE_ONLY`, otherwise $d$). The class probabilities cannot stand in for this test. A draw votes `EXPANSION` when the candidate is ahead in any one direction, and a wide posterior centred on main is ahead in some direction in nearly every draw, so a noisy A/A comparison votes `EXPANSION` with probability near one.
 
 ### 4.3 Profile Synthesis & Manifold Queries
 - **Minimax/Expected-Regret Profile Cover:** Choose $B$ default compiler profiles $\{x_1, \dots, x_B\} \subset \widehat{\mathcal{M}}$ minimizing $\frac{1}{L} \sum_{\lambda \in \Lambda} \min_{b=1..B} (s_\lambda(z(x_b)) - s_\lambda^*)$ via greedy + 1-swap search.

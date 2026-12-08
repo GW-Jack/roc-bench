@@ -54,6 +54,35 @@ pub const LogRatios = struct {
         const variance = @max(0.0, (self.sum_sq - self.sum * self.sum / nf) / (nf - 1.0));
         return @sqrt(variance / nf);
     }
+
+    /// Half the width of the 95% interval of the mean: the standard error
+    /// times the Student-t quantile for n-1 degrees of freedom. A job runs a
+    /// handful of pairs, and the spread of three says little about the spread
+    /// they were drawn from; the quantile is what that ignorance costs (4.3
+    /// standard errors for three pairs, where many pairs need 1.96).
+    pub fn interval95(self: LogRatios) f64 {
+        if (self.n < 2) return 0.0;
+        const df = self.n - 1;
+        const t = if (df <= t_975.len) t_975[df - 1] else normal_975;
+        return t * self.stdErr();
+    }
+
+    /// The standard deviation of the normal distribution whose 95% interval
+    /// is `interval95`. An estimator that takes each observation's noise as
+    /// known and normal is given this, so that it trusts a mean of three
+    /// pairs as little as it should.
+    pub fn widenedStdErr(self: LogRatios) f64 {
+        return self.interval95() / normal_975;
+    }
+};
+
+pub const normal_975: f64 = 1.959964;
+
+/// The 97.5% quantile of Student's t for 1 to 30 degrees of freedom.
+const t_975 = [_]f64{
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    2.201,  2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+    2.080,  2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
 };
 
 pub const CompileTimings = struct {
@@ -110,12 +139,15 @@ pub const PairResult = struct {
     /// than time does; they are zero where the host does not count them.
     y_ct_wall: f64 = 0.0,
     y_ct_insns: f64 = 0.0,
-    /// Standard errors of `y_fe`, `y_cg`, `y_ct_wall` and `y_rt` over the
-    /// pairs; zero when there was one pair.
+    /// Standard errors of `y_fe`, `y_cg`, `y_ct_wall`, `y_rt` and `y_rss`
+    /// over the pairs, widened for how few pairs there were
+    /// (`LogRatios.widenedStdErr`); zero when there was one pair or nothing
+    /// was run.
     se_fe: f64 = 0.0,
     se_cg: f64 = 0.0,
     se_ct_wall: f64 = 0.0,
     se_rt: f64 = 0.0,
+    se_rss: f64 = 0.0,
     base_ct_wall_ms: f64 = 0.0,
     cand_ct_wall_ms: f64 = 0.0,
     base_ct_ms: f64 = 0.0,
@@ -1050,8 +1082,9 @@ pub fn runInterleavedRocPair(
             .y_fe = if (is_test) mean_log * 0.5 else mean_log,
             .y_cg = if (is_test) mean_log * 0.5 else 0.0,
             .y_rt = if (is_test) mean_log else 0.0,
-            .se_rt = if (is_test) whole.stdErr() else 0.0,
-            .se_fe = if (is_test) 0.0 else whole.stdErr(),
+            .se_rt = if (is_test) whole.widenedStdErr() else 0.0,
+            .se_fe = if (is_test) whole.widenedStdErr() * 0.5 else whole.widenedStdErr(),
+            .se_cg = if (is_test) whole.widenedStdErr() * 0.5 else 0.0,
             .y_rss = 0.0,
             .y_text = 0.0,
             .same_code = !is_test,
@@ -1088,9 +1121,9 @@ pub fn runInterleavedRocPair(
             .y_cg = ct.cg.mean(),
             .y_ct_wall = ct.wall.mean(),
             .y_ct_insns = ct.insns.mean(),
-            .se_fe = ct.fe.stdErr(),
-            .se_cg = ct.cg.stdErr(),
-            .se_ct_wall = ct.wall.stdErr(),
+            .se_fe = ct.fe.widenedStdErr(),
+            .se_cg = ct.cg.widenedStdErr(),
+            .se_ct_wall = ct.wall.widenedStdErr(),
             .base_ct_wall_ms = ct_ref.wall_ms,
             .cand_ct_wall_ms = ct_cand.wall_ms,
             .y_rt = 0.0,
@@ -1149,6 +1182,7 @@ pub fn runInterleavedRocPair(
 
     var sum_log_rt: f64 = 0.0;
     var rt: LogRatios = .{};
+    var rss: LogRatios = .{};
     var sum_log_rss: f64 = 0.0;
     var sum_log_allocs: f64 = 0.0;
     var sum_log_alloc_bytes: f64 = 0.0;
@@ -1190,6 +1224,7 @@ pub fn runInterleavedRocPair(
         sum_log_rt += @log(rt_cand / rt_ref);
         rt.add(@log(rt_cand / rt_ref));
         sum_log_rss += @log(rss_cand / rss_ref);
+        rss.add(@log(rss_cand / rss_ref));
         sum_log_allocs += safeLogRatio(m_cand.alloc_count, m_ref_final.alloc_count);
         sum_log_alloc_bytes += safeLogRatio(m_cand.alloc_bytes, m_ref_final.alloc_bytes);
         sum_log_insns += safeLogRatio(m_cand.instructions, m_ref_final.instructions);
@@ -1217,10 +1252,11 @@ pub fn runInterleavedRocPair(
         .y_cg = ct.cg.mean(),
         .y_ct_wall = ct.wall.mean(),
         .y_ct_insns = ct.insns.mean(),
-        .se_fe = ct.fe.stdErr(),
-        .se_cg = ct.cg.stdErr(),
-        .se_ct_wall = ct.wall.stdErr(),
-        .se_rt = rt.stdErr(),
+        .se_fe = ct.fe.widenedStdErr(),
+        .se_cg = ct.cg.widenedStdErr(),
+        .se_ct_wall = ct.wall.widenedStdErr(),
+        .se_rt = rt.widenedStdErr(),
+        .se_rss = rss.widenedStdErr(),
         .base_ct_wall_ms = ct_ref.wall_ms,
         .cand_ct_wall_ms = ct_cand.wall_ms,
         .y_rt = sum_log_rt / pf,
@@ -1506,11 +1542,19 @@ test "LogRatios gives the mean and its standard error" {
     try testing.expectEqual(@as(f64, 0.0), r.stdErr());
     r.add(0.1);
     try testing.expectEqual(@as(f64, 0.0), r.stdErr());
+    try testing.expectEqual(@as(f64, 0.0), r.interval95());
     r.add(0.3);
     r.add(0.2);
     try testing.expectApproxEqAbs(@as(f64, 0.2), r.mean(), 1e-12);
-    // Sample standard deviation 0.1 over three pairs.
-    try testing.expectApproxEqAbs(@as(f64, 0.1 / @sqrt(3.0)), r.stdErr(), 1e-12);
+    // Sample standard deviation 0.1 over three pairs, so two degrees of freedom.
+    const se = 0.1 / @sqrt(3.0);
+    try testing.expectApproxEqAbs(se, r.stdErr(), 1e-12);
+    try testing.expectApproxEqAbs(4.303 * se, r.interval95(), 1e-12);
+    try testing.expectApproxEqAbs(4.303 * se / normal_975, r.widenedStdErr(), 1e-12);
+    // Many pairs need no widening.
+    var many: LogRatios = .{};
+    for (0..100) |i| many.add(if (i % 2 == 0) 0.1 else -0.1);
+    try testing.expectApproxEqAbs(many.stdErr(), many.widenedStdErr(), 1e-12);
 }
 
 test "isOptLevel accepts the levels that build an executable" {

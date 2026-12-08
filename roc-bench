@@ -25,8 +25,19 @@ if [ "${1:-}" = "sim-demo" ]; then
     exit 0
 fi
 
-# Build pure-Roc manifold engine if needed
-if [ ! -x "$ENGINE_BIN" ] || [ "$ROOT/engine.roc" -nt "$ENGINE_BIN" ]; then
+# Build pure-Roc manifold engine if needed: the engine is engine.roc plus every module under sim/
+needs_engine=0
+if [ ! -x "$ENGINE_BIN" ]; then
+    needs_engine=1
+else
+    for f in "$ROOT/engine.roc" "$ROOT"/sim/*.roc; do
+        if [ "$f" -nt "$ENGINE_BIN" ]; then
+            needs_engine=1
+            break
+        fi
+    done
+fi
+if [ "$needs_engine" -eq 1 ]; then
     echo "Building pure-Roc Pareto manifold engine..." >&2
     "$ROC_BIN" build --no-cache --opt=speed --output="$ENGINE_BIN" "$ROOT/engine.roc" >&2
 fi

@@ -61,6 +61,12 @@ pub const Observation = struct {
     y_insns: f64 = 0.0,
     y_cycles: f64 = 0.0,
     y_branch_misses: f64 = 0.0,
+    /// The standard error of each `y` over the job's pairs. Zero means the
+    /// job did not say: it ran one pair, or predates these fields.
+    se_fe: f64 = 0.0,
+    se_cg: f64 = 0.0,
+    se_rt: f64 = 0.0,
+    se_rss: f64 = 0.0,
     base_ct_ms: f64 = 0.0,
     base_compile_rss_kb: u64 = 0,
     base_rt_ms: f64 = 0.0,
@@ -326,6 +332,10 @@ pub const Store = struct {
                     .base_insns = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
                     .base_cycles = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
                     .base_branch_misses = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
+                    .se_fe = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .se_cg = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .se_rt = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .se_rss = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
                 });
             }
         }
@@ -512,7 +522,10 @@ pub const Store = struct {
             },
         );
         defer self.gpa.free(line);
-        try self.appendLine(io, "observations.log", line);
+        // A format call takes at most 32 arguments, so the standard errors are a second one.
+        const full = try std.fmt.allocPrint(self.gpa, "{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}", .{ line, obs.se_fe, obs.se_cg, obs.se_rt, obs.se_rss });
+        defer self.gpa.free(full);
+        try self.appendLine(io, "observations.log", full);
     }
 
     pub fn addEvent(self: *Store, io: Io, kind: []const u8, msg: []const u8) !void {
@@ -590,7 +603,7 @@ pub const Store = struct {
             try w.print("LEASE|{d}|{d}|{d}\n", .{ l.x, l.p, l.m });
         }
         for (self.observations.items) |o| {
-            try w.print("OBS|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{d:.6}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}\n", .{
+            try w.print("OBS|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{d:.6}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}\n", .{
                 o.x, o.x_ref, o.p, o.m, o.y_fe, o.y_cg, o.y_rt, o.y_rss,
                 @as(u8, if (o.is_c_ref) 1 else 0),
                 o.y_text,
@@ -601,6 +614,10 @@ pub const Store = struct {
                 o.y_alloc_bytes,
                 o.y_insns,
                 o.y_cycles,
+                o.se_fe,
+                o.se_cg,
+                o.se_rt,
+                o.se_rss,
             });
         }
         const ev_start = if (self.events.items.len > 12) self.events.items.len - 12 else 0;

@@ -195,6 +195,9 @@ if "$RB" --data-dir "$DATA_DIR/round" --allow-debug-compiler --opt dev round oth
     echo "FAIL: a round against a different base should not reuse the store"
     exit 1
 fi
+# Every stored observation carries the four standard errors after its other fields, whoever recorded it.
+awk -F'|' 'NF != 36 { bad = 1 } END { exit bad }' "$DATA_DIR/round/observations.log"
+awk -F'|' 'NF != 36 { bad = 1 } END { exit bad }' "$DATA_DIR/observations.log"
 echo "PASS: round measured candidate vs base locally and pinned its store to the base"
 
 echo ""

@@ -49,8 +49,10 @@ zig build test
 # Two opt levels of one compiler against each other
 ./roc-bench --opt native round native-vs-speed --compiler /path/to/roc --base-opt speed
 ```
-A round prints, per benchmark, compile time and (where the generated code differs) run time, each with the
-standard error over its pairs, then the engine's verdict. Its measurements go into a store kept per base
+A round prints, per benchmark, compile time and (where the generated code differs) run time, each with its
+95% interval over the pairs, then the engine's verdict. The verdict is `COLLECTING` until 90% of the posterior
+agrees on one class and, for any class but `NO-OP`, the candidate differs from the base beyond its 95% region.
+A few noisy benchmarks do not get there; more pairs (`--pairs`) or more benchmarks do. Its measurements go into a store kept per base
 compiler (`data/rounds/<base hash>-<opt>`), which the other commands read with `--data-dir`.
 
 ### 4. Register Workers & Benchmarks, Submit Local `try` Commits

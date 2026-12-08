@@ -27,11 +27,11 @@ Shows the highest-leverage compiler optimization opportunities right now accordi
 - Steepest local tradeoff walls (where a true frontier-expanding algorithmic change yields the largest $\Delta\text{HV}$),
 - Highest epistemic uncertainty regions (hardware/workload info multipliers).
 
-#### `roc-bench [--opt <level>] round [NAME] [--compiler PATH] [--base PATH] [--base-opt <level>] [--suite S,..] [--repo R,..] [--filter Q] [--pairs 3] [--no-aa] [--no-c] [--keep-scratch]`
+#### `roc-bench [--opt <level>] round [NAME] [--compiler PATH] [--base PATH] [--base-opt <level>] [--suite S,..] [--repo R,..] [--filter Q] [--pairs 5] [--no-aa] [--no-c] [--keep-scratch]`
 Runs one optimization round on this machine, start to finish, with no coordinator and no worker:
 - **Subjects:** the candidate is `--compiler` built at `--opt`; the base is `--base` built at `--base-opt`. `--base` defaults to the candidate's binary and `--base-opt` to `--opt`, so two opt levels of one compiler can be compared, and a compiler against itself is a control.
 - **Coverage:** every selected benchmark is measured exactly once per round (default suite `beat-c`). The fleet scheduler is not consulted.
-- **Per benchmark:** `--pairs` interleaved build pairs, then `--pairs` interleaved run pairs unless the two executables' code is identical. Each delta is printed with the standard error over its pairs, and compile cost also as instructions retired, which repeat almost exactly where time does not.
+- **Per benchmark:** `--pairs` interleaved build pairs, then `--pairs` interleaved run pairs unless the two executables' code is identical. Each delta is printed with its 95% interval over the pairs (Student-$t$, so three pairs earn a wide one), and compile cost also as instructions retired, which repeat almost exactly where time does not. The same spread goes to the engine with each observation.
 - **Store:** measurements are recorded as a worker's would be, in a store that belongs to one base (`<data-dir>/rounds/<base blake3>-<opt>` unless `--data-dir` is given). The base's A/A calibration and C anchors are measured once per benchmark and reused by later rounds against that base. `pr status`, `repo list`, `repro` and `gaps` read the store through `--data-dir`.
 - **Exit code:** the engine's verdict code, 1 if a benchmark could not be measured, 3 if the candidate's program printed something else than the base's.
 

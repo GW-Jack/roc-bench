@@ -12,6 +12,51 @@ Manifold :: [].{
 		NoOp,
 	]
 
+	## How much of the posterior must agree on a candidate's class before the class is
+	## reported as the verdict; below it the verdict is COLLECTING. A verdict gates a
+	## compiler change, so it is not given on evidence that noise alone produces
+	## one time in three.
+	confident_p : F64
+	confident_p = 0.90
+
+	## How far a candidate's posterior mean is from main, measured in its own posterior
+	## covariance: z' Sigma^-1 z. When the candidate is main, this is chi-square distributed.
+	##
+	## The class probabilities cannot answer whether a candidate differs from main at all.
+	## A class is a vote over posterior draws, and a draw counts as an expansion when the
+	## candidate is ahead in any one direction. A wide posterior centred on main is ahead
+	## in some direction in nearly every draw, so noise alone votes EXPANSION.
+	distance_from_main : Estimator, U64 -> F64
+	distance_from_main = |est, cand| {
+		d = est.latent_dim
+		var $chol = List.with_capacity(d * d)
+		for idx in 0.U64..<(d * d) {
+			$chol = $chol.append(Math.get_f64(est.z_chol, cand * d * d + idx))
+		}
+		var $z = List.with_capacity(d)
+		for j in 0.U64..<d {
+			$z = $z.append(Math.get_f64(est.z_mean, cand * d + j))
+		}
+		Math.dot(Math.cholesky_solve($chol, $z, d), 0, $z, 0, d)
+	}
+
+	## The distance above which a candidate differs from main: the 95% quantile of
+	## chi-square with as many degrees of freedom as the candidate has free factors.
+	differs_above : U64 -> F64
+	differs_above = |free_factors| {
+		if free_factors <= 1 {
+			3.841
+		} else if free_factors == 2 {
+			5.991
+		} else if free_factors == 3 {
+			7.815
+		} else if free_factors == 4 {
+			9.488
+		} else {
+			11.070
+		}
+	}
+
 	PrReport : {
 		variant : U64,
 		classification : PrClass,

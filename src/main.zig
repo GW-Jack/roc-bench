@@ -52,7 +52,7 @@ fn printHelp(io: Io) void {
         \\COMMANDS:
         \\  coordinator start [--port 8787] [--host 127.0.0.1]
         \\  gaps                                     Active milestone progress & highest-payoff gaps
-        \\  round [name] [--compiler PATH] [--base PATH] [--base-opt LEVEL] [--suite S | --repo R] [--filter Q] [--pairs 3]
+        \\  round [name] [--compiler PATH] [--base PATH] [--base-opt LEVEL] [--suite S | --repo R] [--filter Q] [--pairs 5]
         \\        [--no-aa] [--no-c] [--keep-scratch]  Measure a compiler against a base on this machine, start to finish
         \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--local-only] [--wait]
         \\                                           Register a compiler for the fleet's workers to measure
@@ -919,7 +919,10 @@ pub fn main(init: std.process.Init) !u8 {
             .store_dir = store_dir,
             .engine_bin = opts.engine_bin,
             .bench_dirs = bench_dirs.items,
-            .pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "3", 10) catch 3,
+            // Five pairs, where a fleet job runs three: a round is one deliberate evaluation, and
+            // the interval a mean of n pairs earns narrows fast over the first few (t quantile
+            // 4.3 at three pairs, 2.8 at five).
+            .pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "5", 10) catch 5,
             .with_aa = !hasFlag(rest, "--no-aa"),
             .with_c = !hasFlag(rest, "--no-c"),
             .keep_scratch = hasFlag(rest, "--keep-scratch"),
@@ -1800,9 +1803,9 @@ pub fn main(init: std.process.Init) !u8 {
                     runner.runInterleavedRocPair(gpa, io, x_compiler, .{ .bin = ref_bin, .opt = ref_opt }, repo_path, m, pairs, scratch, !is_aa);
 
                 if (pair_res) |pr| {
-                    const sub_payload = try std.fmt.allocPrint(
+                    const result_head = try std.fmt.allocPrint(
                         gpa,
-                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}|-|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.3}|{d}|{d:.3}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}\n",
+                        "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}|-|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.3}|{d}|{d:.3}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}",
                         .{
                             lid, x_s, xref_s, p_s, wid_str,
                             pr.y_fe, pr.y_cg, pr.y_rt, pr.y_rss,
@@ -1817,6 +1820,9 @@ pub fn main(init: std.process.Init) !u8 {
                             pr.base_insns, pr.base_cycles, pr.base_branch_misses,
                         },
                     );
+                    defer gpa.free(result_head);
+                    // A format call takes at most 32 arguments, so the standard errors are a second one.
+                    const sub_payload = try std.fmt.allocPrint(gpa, "{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}\n", .{ result_head, pr.se_fe, pr.se_cg, pr.se_rt, pr.se_rss });
                     defer gpa.free(sub_payload);
                     var sub_resp = try client.postText(gpa, io, url, "/api/jobs/submit", sub_payload);
                     defer sub_resp.deinit(gpa);

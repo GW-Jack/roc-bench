@@ -240,6 +240,20 @@ await Promise.all(pending);
   assert.ok(snap.text.includes("Beat Tuned C Across the Board"));
 }
 
+// 9b. A worker's standard errors over its pairs are stored, exported, and handed to the engine
+{
+  const tail = "|0.011000|0.022000|0.033000|0.044000";
+  const zeros = Array(18).fill("0").join("|");
+  const sub = await call("POST", "/api/jobs/submit", `RESULT|0|2|0|0|1|0.00|0.01|-0.09|0.00|0|hash-se|0.00|0|sig-se|${zeros}${tail}`);
+  assert.equal(sub.text.trim(), "OK|recorded");
+  const forEngine = coord["serializeForEngine"]("gaps", "", "").split("\n").filter((l) => l.startsWith("OBS|"));
+  assert.ok(forEngine[forEngine.length - 1].endsWith(tail), `engine OBS line lacks the standard errors: ${forEngine[forEngine.length - 1]}`);
+  assert.ok(forEngine[0].endsWith("|0.000000|0.000000|0.000000|0.000000"), "a result without standard errors must read as zeros");
+  const logs = await call("GET", "/api/export/logs");
+  const exported = logs.text.split("\n").find((l) => l.includes("|sig-se|"));
+  assert.ok(exported && exported.endsWith(tail), `exported OBS line lacks the standard errors: ${exported}`);
+}
+
 // 10. Byte-for-byte parity check against native `.cache/roc-bench-engine`
 const nativeBin = path.join(rootDir, ".cache", "roc-bench-engine");
 if (fs.existsSync(nativeBin)) {

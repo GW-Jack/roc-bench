@@ -319,6 +319,11 @@ fn handleRequest(
             const base_insns = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
             const base_cycles = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
             const base_branch_misses = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            // A worker from before these fields sends none, which reads as "not said".
+            const se_fe = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const se_cg = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const se_rt = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
+            const se_rss = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
             const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
             if (lid > 0) store.completeLease(lid);
@@ -354,6 +359,10 @@ fn handleRequest(
                 .base_insns = base_insns,
                 .base_cycles = base_cycles,
                 .base_branch_misses = base_branch_misses,
+                .se_fe = se_fe,
+                .se_cg = se_cg,
+                .se_rt = se_rt,
+                .se_rss = se_rss,
             });
             try respondText(req, .ok, "OK|recorded\n", "text/plain; charset=utf-8", 0);
             return;

@@ -107,6 +107,11 @@ interface ObsRow {
   base_insns: number;
   base_cycles: number;
   base_branch_misses: number;
+  // Standard error of each y over the job's pairs; 0 when the worker did not say.
+  se_fe: number;
+  se_cg: number;
+  se_rt: number;
+  se_rss: number;
 }
 
 interface LeaseRow {
@@ -319,6 +324,10 @@ export class CoordinatorDOBase {
       ["base_insns", "INTEGER NOT NULL DEFAULT 0"],
       ["base_cycles", "INTEGER NOT NULL DEFAULT 0"],
       ["base_branch_misses", "INTEGER NOT NULL DEFAULT 0"],
+      ["se_fe", "REAL NOT NULL DEFAULT 0.0"],
+      ["se_cg", "REAL NOT NULL DEFAULT 0.0"],
+      ["se_rt", "REAL NOT NULL DEFAULT 0.0"],
+      ["se_rss", "REAL NOT NULL DEFAULT 0.0"],
     ];
     const existingCols = new Set(
       [...this.sql.exec<{ name: string }>("PRAGMA table_info(observations)")].map((c) => c.name),
@@ -429,7 +438,7 @@ export class CoordinatorDOBase {
     }
     for (const o of this.sql.exec<ObsRow>("SELECT * FROM observations ORDER BY obs_id ASC")) {
       out.push(
-        `OBS|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${Number(o.y_bin_size ?? 0).toFixed(6)}|${Number(o.y_compile_rss ?? 0).toFixed(6)}|${Number(o.y_allocs ?? 0).toFixed(6)}|${Number(o.y_alloc_bytes ?? 0).toFixed(6)}|${Number(o.y_insns ?? 0).toFixed(6)}|${Number(o.y_cycles ?? 0).toFixed(6)}`,
+        `OBS|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${Number(o.y_bin_size ?? 0).toFixed(6)}|${Number(o.y_compile_rss ?? 0).toFixed(6)}|${Number(o.y_allocs ?? 0).toFixed(6)}|${Number(o.y_alloc_bytes ?? 0).toFixed(6)}|${Number(o.y_insns ?? 0).toFixed(6)}|${Number(o.y_cycles ?? 0).toFixed(6)}|${Number(o.se_fe ?? 0).toFixed(6)}|${Number(o.se_cg ?? 0).toFixed(6)}|${Number(o.se_rt ?? 0).toFixed(6)}|${Number(o.se_rss ?? 0).toFixed(6)}`,
       );
     }
     const recentEvents = [...this.sql.exec<EventRow>("SELECT ts, kind, msg FROM events ORDER BY id DESC LIMIT 12")].reverse();
@@ -473,7 +482,7 @@ export class CoordinatorDOBase {
     }
     for (const o of this.sql.exec<ObsRow>("SELECT * FROM observations ORDER BY obs_id ASC")) {
       lines.push(
-        `OBS|${o.ts}|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${o.stdout_blake3}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${o.worker_sig}|${Number(o.y_bin_size ?? 0).toFixed(6)}|${Number(o.y_compile_rss ?? 0).toFixed(6)}|${Number(o.y_allocs ?? 0).toFixed(6)}|${Number(o.y_alloc_bytes ?? 0).toFixed(6)}|${Number(o.y_insns ?? 0).toFixed(6)}|${Number(o.y_cycles ?? 0).toFixed(6)}|${Number(o.y_branch_misses ?? 0).toFixed(6)}|${Number(o.base_ct_ms ?? 0).toFixed(3)}|${o.base_compile_rss_kb ?? 0}|${Number(o.base_rt_ms ?? 0).toFixed(3)}|${o.base_rss_kb ?? 0}|${o.base_text_bytes ?? 0}|${o.base_bin_bytes ?? 0}|${o.base_allocs ?? 0}|${o.base_alloc_bytes ?? 0}|${o.base_insns ?? 0}|${o.base_cycles ?? 0}|${o.base_branch_misses ?? 0}`,
+        `OBS|${o.ts}|${o.x}|${o.x_ref}|${o.p}|${o.m}|${Number(o.y_fe).toFixed(6)}|${Number(o.y_cg).toFixed(6)}|${Number(o.y_rt).toFixed(6)}|${Number(o.y_rss).toFixed(6)}|${o.is_c_ref}|${o.stdout_blake3}|${Number(o.y_text).toFixed(6)}|${o.same_code}|${o.worker_sig}|${Number(o.y_bin_size ?? 0).toFixed(6)}|${Number(o.y_compile_rss ?? 0).toFixed(6)}|${Number(o.y_allocs ?? 0).toFixed(6)}|${Number(o.y_alloc_bytes ?? 0).toFixed(6)}|${Number(o.y_insns ?? 0).toFixed(6)}|${Number(o.y_cycles ?? 0).toFixed(6)}|${Number(o.y_branch_misses ?? 0).toFixed(6)}|${Number(o.base_ct_ms ?? 0).toFixed(3)}|${o.base_compile_rss_kb ?? 0}|${Number(o.base_rt_ms ?? 0).toFixed(3)}|${o.base_rss_kb ?? 0}|${o.base_text_bytes ?? 0}|${o.base_bin_bytes ?? 0}|${o.base_allocs ?? 0}|${o.base_alloc_bytes ?? 0}|${o.base_insns ?? 0}|${o.base_cycles ?? 0}|${o.base_branch_misses ?? 0}|${Number(o.se_fe ?? 0).toFixed(6)}|${Number(o.se_cg ?? 0).toFixed(6)}|${Number(o.se_rt ?? 0).toFixed(6)}|${Number(o.se_rss ?? 0).toFixed(6)}`,
       );
     }
     for (const e of this.sql.exec<EventRow>("SELECT ts, kind, msg FROM events ORDER BY id ASC")) {
@@ -891,6 +900,11 @@ export class CoordinatorDOBase {
           const baseInsns = parseIntOr(parts[30], 0);
           const baseCycles = parseIntOr(parts[31], 0);
           const baseBranchMisses = parseIntOr(parts[32], 0);
+          // Absent from a worker that predates them, which reads as "not said".
+          const seFe = Math.max(0, parseFloatOr(parts[33], 0.0));
+          const seCg = Math.max(0, parseFloatOr(parts[34], 0.0));
+          const seRt = Math.max(0, parseFloatOr(parts[35], 0.0));
+          const seRss = Math.max(0, parseFloatOr(parts[36], 0.0));
 
           if (lid > 0) {
             this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
@@ -900,12 +914,14 @@ export class CoordinatorDOBase {
                ts, x, x_ref, p, m, y_fe, y_cg, y_rt, y_rss, is_c_ref, stdout_blake3, y_text, same_code, worker_sig,
                y_bin_size, y_compile_rss, y_allocs, y_alloc_bytes, y_insns, y_cycles, y_branch_misses,
                base_ct_ms, base_compile_rss_kb, base_rt_ms, base_rss_kb, base_text_bytes, base_bin_bytes,
-               base_allocs, base_alloc_bytes, base_insns, base_cycles, base_branch_misses
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               base_allocs, base_alloc_bytes, base_insns, base_cycles, base_branch_misses,
+               se_fe, se_cg, se_rt, se_rss
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             nowSec(), x, xRef, p, m, yFe, yCg, yRt, yRss, isC, hash, yText, sameCode, workerSig,
             yBinSize, yCompileRss, yAllocs, yAllocBytes, yInsns, yCycles, yBranchMisses,
             baseCtMs, baseCompileRssKb, baseRtMs, baseRssKb, baseTextBytes, baseBinBytes,
             baseAllocs, baseAllocBytes, baseInsns, baseCycles, baseBranchMisses,
+            seFe, seCg, seRt, seRss,
           );
           this.bumpVersion();
           this.scheduleR2Backup();

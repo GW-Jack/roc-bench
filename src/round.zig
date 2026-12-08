@@ -127,6 +127,10 @@ fn record(store: *store_mod.Store, io: Io, pr: runner.PairResult, x: u64, x_ref:
         .base_insns = pr.base_insns,
         .base_cycles = pr.base_cycles,
         .base_branch_misses = pr.base_branch_misses,
+        .se_fe = pr.se_fe,
+        .se_cg = pr.se_cg,
+        .se_rt = pr.se_rt,
+        .se_rss = pr.se_rss,
     });
 }
 
@@ -139,14 +143,15 @@ fn pct(buf: []u8, y: f64) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{d:.1}%", .{ sign, shown }) catch "?";
 }
 
-/// A log ratio with the standard error of its mean, e.g. `-3.1% ±1.4%`. A
-/// standard error of zero means one pair was measured, which says nothing
-/// about spread, so none is shown.
+/// A log ratio with the half-width of its 95% interval, e.g. `-3.1% ±2.7%`,
+/// from the widened standard error of its mean. A standard error of zero
+/// means one pair was measured, which says nothing about spread, so no
+/// interval is shown.
 fn pctErr(buf: []u8, y: f64, se: f64) []const u8 {
     var inner: [16]u8 = undefined;
     const value = pct(&inner, y);
     if (se <= 0.0) return std.fmt.bufPrint(buf, "{s}", .{value}) catch "?";
-    return std.fmt.bufPrint(buf, "{s} ±{d:.1}%", .{ value, se * 100.0 }) catch "?";
+    return std.fmt.bufPrint(buf, "{s} ±{d:.1}%", .{ value, runner.normal_975 * se * 100.0 }) catch "?";
 }
 
 const Totals = struct {
@@ -155,7 +160,7 @@ const Totals = struct {
     miscompiled: u64 = 0,
     same_code: u64 = 0,
     /// Sums over the benchmarks that are built to an executable: log ratios,
-    /// and the squared standard errors that go with them.
+    /// and the squared (widened) standard errors that go with them.
     built: u64 = 0,
     sum_fe: f64 = 0.0,
     sum_cg: f64 = 0.0,
@@ -347,7 +352,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
     if (totals.miscompiled > 0) try outFmt(gpa, io, ", {d} MISCOMPILED", .{totals.miscompiled});
     out(io, "\n");
     if (totals.built > 0) {
-        // The standard error of a mean of independent means.
+        // A mean of independent means: its standard error is the root of the summed squares over their number.
         const n: f64 = @floatFromInt(totals.built);
         try outFmt(gpa, io, "COMPILE:  geomean {s} wall over {d} built (frontend {s}, codegen {s}, instructions {s})\n", .{
             pctErr(&b1, totals.sum_wall / n, @sqrt(totals.var_wall) / n), totals.built,
@@ -365,7 +370,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
         } else {
             try outFmt(gpa, io, "RUNTIME:  not measured: all {d} built benchmark(s) have identical code\n", .{totals.same_code});
         }
-        out(io, "          ± is the standard error over the pairs. Instruction counts repeat almost exactly; a time that moves while they do not is noise.\n");
+        out(io, "          ± is the 95% interval over the pairs. Instruction counts repeat almost exactly; a time that moves while they do not is noise.\n");
     }
     out(io, "\n");
 
@@ -376,7 +381,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
     // The engine ends with its own `next:` footer, which names commands
     // without this round's store.
     const verdict_end = std.mem.indexOf(u8, er.output, "\nnext:") orelse er.output.len;
-    out(io, "ENGINE VERDICT (from every measurement in this store; it does not see the ± above):\n");
+    out(io, "ENGINE VERDICT (from every measurement in this store, each weighted by its ± above):\n");
     out(io, er.output[0..verdict_end]);
     try outFmt(gpa, io,
         \\
@@ -398,6 +403,6 @@ test "pct shows a signed percentage and no negative zero" {
     try testing.expectEqualStrings("+10.0%", pct(&buf, @log(1.1)));
     try testing.expectEqualStrings("-50.0%", pct(&buf, @log(0.5)));
     try testing.expectEqualStrings("0.0%", pct(&buf, -0.0001));
-    try testing.expectEqualStrings("+10.0% ±2.5%", pctErr(&buf, @log(1.1), 0.025));
+    try testing.expectEqualStrings("+10.0% ±4.9%", pctErr(&buf, @log(1.1), 0.025));
     try testing.expectEqualStrings("+10.0%", pctErr(&buf, @log(1.1), 0.0));
 }

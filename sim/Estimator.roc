@@ -45,6 +45,40 @@ Estimator := {
 		y1 : F64,
 		y2 : F64,
 		y3 : F64,
+		## The standard error of each y over the pairs the job ran, as the worker
+		## measured it and widened for how few pairs there were. Zero means the job
+		## did not say.
+		s0 : F64,
+		s1 : F64,
+		s2 : F64,
+		s3 : F64,
+	}
+
+	obs_se : Obs, U64 -> F64
+	obs_se = |obs, k| {
+		if k == 0 {
+			obs.s0
+		} else if k == 1 {
+			obs.s1
+		} else if k == 2 {
+			obs.s2
+		} else {
+			obs.s3
+		}
+	}
+
+	## The noise variance of one observation of metric k, given the calibrated noise
+	## std `sigma` of its machine for that metric.
+	##
+	## `sigma` is one number for every benchmark a machine runs, learned from a few A/A
+	## jobs. A job's own pairs say how noisy that job was: a 30 ms build and a 5 s build
+	## on one machine differ several-fold. The job's standard error is used when it is
+	## the larger of the two. `sigma` stays the floor: a job's pairs run back to back,
+	## so a disturbance that outlasts them moves its mean without widening its spread.
+	obs_var : Obs, U64, F64 -> F64
+	obs_var = |obs, k, sigma| {
+		se = obs_se(obs, k)
+		(sigma * sigma).max(se * se).max(1.0e-6)
 	}
 
 	obs_y : Obs, U64 -> F64
@@ -355,7 +389,7 @@ Estimator := {
 						c = World.coord(obs.p, obs.m, k, m_cnt, k_cnt)
 						w_off = c * d
 						s = Math.get_f64($sigma_mk, obs.m * k_cnt + k)
-						s2 = (s * s).max(1.0e-6)
+						s2 = obs_var(obs, k, s)
 						y = obs_y(obs, k)
 						r_diff = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
 							- Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
@@ -456,7 +490,7 @@ Estimator := {
 						c = World.coord(obs.p, obs.m, k, m_cnt, k_cnt)
 						w_off = c * d
 						s = Math.get_f64($sigma_mk, obs.m * k_cnt + k)
-						s2 = (s * s).max(1.0e-6)
+						s2 = obs_var(obs, k, s)
 						y = obs_y(obs, k)
 						sys_diff = Math.dot($w_est, w_off, $z_mean, obs.x * d, d)
 							- Math.dot($w_est, w_off, $z_mean, obs.x_ref * d, d)
@@ -512,7 +546,7 @@ Estimator := {
 							c = World.coord(obs.p, obs.m, k, m_cnt, k_cnt)
 							w_off = c * d
 							s = Math.get_f64($sigma_mk, obs.m * k_cnt + k)
-							s2 = (s * s).max(1.0e-6)
+							s2 = obs_var(obs, k, s)
 							y = obs_y(obs, k)
 							r_diff = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
 								- Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
