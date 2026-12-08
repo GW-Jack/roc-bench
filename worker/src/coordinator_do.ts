@@ -24,6 +24,23 @@ interface ArtifactRow {
   created_at: number;
 }
 
+interface PassAuditRow {
+  git_sha: string;
+  target: string;
+  repo: string;
+  pass_name: string;
+  status: string;
+  visited: number;
+  changed: number;
+  wall_ns: number;
+  delta_rt: number;
+  delta_rss: number;
+  delta_text: number;
+  delta_ct: number;
+  enables: string;
+  ts: number;
+}
+
 interface VariantRow {
   id: number;
   name: string;
@@ -227,6 +244,23 @@ export class CoordinatorDOBase {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (variant_id, target)
       );
+      CREATE TABLE IF NOT EXISTS pass_audits (
+        git_sha TEXT NOT NULL,
+        target TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        pass_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        visited INTEGER NOT NULL,
+        changed INTEGER NOT NULL,
+        wall_ns INTEGER NOT NULL,
+        delta_rt REAL NOT NULL,
+        delta_rss REAL NOT NULL,
+        delta_text REAL NOT NULL,
+        delta_ct REAL NOT NULL,
+        enables TEXT NOT NULL DEFAULT '-',
+        ts INTEGER NOT NULL,
+        PRIMARY KEY (git_sha, target, repo, pass_name)
+      );
     `);
 
     const msCount = this.sql.exec("SELECT COUNT(*) AS c FROM milestone").one();
@@ -382,14 +416,28 @@ export class CoordinatorDOBase {
     return `${lines.join("\n")}\n`;
   }
 
+  private exportPassAudits(): string {
+    const lines: string[] = [];
+    for (const r of this.sql.exec<PassAuditRow>(
+      "SELECT * FROM pass_audits ORDER BY ts DESC, repo ASC, pass_name ASC",
+    )) {
+      lines.push(
+        `PASS_AUDIT|${r.git_sha}|${r.target}|${r.repo}|${r.pass_name}|${r.status}|${r.visited}|${r.changed}|${r.wall_ns}|${Number(r.delta_rt).toFixed(6)}|${Number(r.delta_rss).toFixed(6)}|${Number(r.delta_text).toFixed(6)}|${Number(r.delta_ct).toFixed(6)}|${r.enables}|${r.ts}`,
+      );
+    }
+    return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+  }
+
   private scheduleR2Backup(): void {
     const bucket = this.env.ARCHIVE;
     if (!bucket) return;
     const logs = this.exportPortableLogs();
     const snapshot = this.getCachedSnapshot();
+    const passLogs = this.exportPassAudits();
     const task = Promise.all([
       bucket.put("backups/evidence.log", logs, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
       bucket.put("backups/snapshot.txt", snapshot, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
+      bucket.put("backups/pass_audits.log", passLogs, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
     ]).catch((err) => {
       console.error("R2 backup failed:", err);
     });
@@ -478,6 +526,37 @@ export class CoordinatorDOBase {
           "text/plain; charset=utf-8",
           0,
         );
+      }
+      if (method === "GET" && path === "/api/pass-audit/list") {
+        const reqSha = (url.searchParams.get("git_sha") ?? "").trim();
+        const reqTarget = (url.searchParams.get("target") ?? "").trim();
+        const reqRepo = (url.searchParams.get("repo") ?? "").trim();
+        const reqPass = (url.searchParams.get("pass") ?? "").trim();
+
+        let gitSha = reqSha;
+        if (gitSha.length === 0) {
+          const latest = [...this.sql.exec<{ git_sha: string }>("SELECT git_sha FROM pass_audits ORDER BY ts DESC LIMIT 1")];
+          gitSha = latest.length > 0 ? latest[0].git_sha : "";
+        }
+        if (gitSha.length === 0) {
+          return textResp("", 200, "text/plain; charset=utf-8", 0);
+        }
+
+        const allRows =
+          gitSha === "all"
+            ? [...this.sql.exec<PassAuditRow>("SELECT * FROM pass_audits ORDER BY repo ASC, pass_name ASC")]
+            : [...this.sql.exec<PassAuditRow>("SELECT * FROM pass_audits WHERE git_sha = ? ORDER BY repo ASC, pass_name ASC", gitSha)];
+
+        const out: string[] = [];
+        for (const r of allRows) {
+          if (reqTarget.length > 0 && r.target !== reqTarget) continue;
+          if (reqRepo.length > 0 && r.repo !== reqRepo) continue;
+          if (reqPass.length > 0 && r.pass_name !== reqPass) continue;
+          out.push(
+            `PASS_AUDIT|${r.git_sha}|${r.target}|${r.repo}|${r.pass_name}|${r.status}|${r.visited}|${r.changed}|${r.wall_ns}|${Number(r.delta_rt).toFixed(6)}|${Number(r.delta_rss).toFixed(6)}|${Number(r.delta_text).toFixed(6)}|${Number(r.delta_ct).toFixed(6)}|${r.enables}|${r.ts}`,
+          );
+        }
+        return textResp(out.length > 0 ? `${out.join("\n")}\n` : "", 200, "text/plain; charset=utf-8", 0);
       }
       if (method === "GET" && path === "/api/artifacts/list") {
         const ref = (url.searchParams.get("ref") ?? "").trim();
@@ -754,6 +833,55 @@ export class CoordinatorDOBase {
           this.addEvent("MISCOMPILE", `MISCOMPILE on variant #${x}, repo #${p}, worker #${m}: ${detail}`);
           this.bumpVersion();
           return textResp("OK|alerted\n", 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/pass-audit/submit") {
+          if (!this.isAuthorizedUploader(req)) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          const lines = body.split("\n");
+          let count = 0;
+          const ts = nowSec();
+          for (const raw of lines) {
+            const trimmed = raw.trim();
+            if (!trimmed.startsWith("PASS_AUDIT|")) continue;
+            const fp = trimmed.split("|");
+            const gitSha = fp[1] || "-";
+            const target = fp[2] || "arm64-macos";
+            const repo = fp[3] || "-";
+            const passName = fp[4] || "-";
+            const status = fp[5] || "NO_FIRE";
+            const visited = parseIntOr(fp[6], 0);
+            const changed = parseIntOr(fp[7], 0);
+            const wallNs = parseIntOr(fp[8], 0);
+            const deltaRt = parseFloatOr(fp[9], 0.0);
+            const deltaRss = parseFloatOr(fp[10], 0.0);
+            const deltaText = parseFloatOr(fp[11], 0.0);
+            const deltaCt = parseFloatOr(fp[12], 0.0);
+            const enables = fp[13] || "-";
+            this.sql.exec(
+              `INSERT INTO pass_audits (git_sha, target, repo, pass_name, status, visited, changed, wall_ns, delta_rt, delta_rss, delta_text, delta_ct, enables, ts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(git_sha, target, repo, pass_name) DO UPDATE SET
+                 status = excluded.status,
+                 visited = excluded.visited,
+                 changed = excluded.changed,
+                 wall_ns = excluded.wall_ns,
+                 delta_rt = excluded.delta_rt,
+                 delta_rss = excluded.delta_rss,
+                 delta_text = excluded.delta_text,
+                 delta_ct = excluded.delta_ct,
+                 enables = excluded.enables,
+                 ts = excluded.ts`,
+              gitSha, target, repo, passName, status, visited, changed, wallNs, deltaRt, deltaRss, deltaText, deltaCt, enables, ts,
+            );
+            count += 1;
+          }
+          if (count > 0) {
+            this.addEvent("PASS_AUDIT", `Recorded ${count} compiler pass-ablation entries`);
+            this.scheduleR2Backup();
+          }
+          return textResp(`OK|${count}\n`, 200, "text/plain; charset=utf-8", 0);
         }
 
         if (path === "/api/milestone/set") {

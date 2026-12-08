@@ -9,6 +9,7 @@ const engine_bridge = @import("engine_bridge.zig");
 const coordinator = @import("coordinator.zig");
 const client = @import("client.zig");
 const artifacts = @import("artifacts.zig");
+const pass_audit = @import("pass_audit.zig");
 
 const GlobalOpts = struct {
     url: ?[]const u8 = null,
@@ -51,6 +52,8 @@ fn printHelp(io: Io) void {
         \\  bin path <main|id|name|sha> [--target T] Fetch cached ReleaseFast binary into ~/.cache/roc-bench/bin & print path
         \\  bin publish <main|id> --compiler PATH    Upload compressed ReleaseFast binary to R2 & attach to variant
         \\  bin ls [ref] | bin gc [--keep-gb 5]      List published prebuilt binaries / prune local cache
+        \\  pass-audit --compiler PATH [--suite S | --repo R] [--pass P] [--pairs 2]  Leave-one-out compiler pass ROI audit
+        \\  passes [--repo NAME] [--pass NAME]       Show compiler pass ROI matrix or per-repo pass attribution
         \\  auth set [--admin TOK] [--upload TOK]    Save coordinator auth tokens in ~/.config/roc-bench/credentials
         \\  ask [--for PRESET | --repo NAME]         Query M̂ (dev, arm64-prod, x86-server, mem-tight)
         \\  profiles [--count 3]                     Synthesize minimum-regret default profiles
@@ -315,6 +318,203 @@ pub fn main(init: std.process.Init) !u8 {
             writeStdout(io, er.output);
             return er.exit_code;
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // PASSES — Query Compiler Pass ROI Matrix or Per-Repo Attribution
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "passes")) {
+        const repo_f = findFlagValue(rest, "--repo");
+        const pass_f = findFlagValue(rest, "--pass");
+        const sha_f = findFlagValue(rest, "--git-sha");
+
+        var raw_text: []u8 = undefined;
+        if (opts.url) |url| {
+            var q: Io.Writer.Allocating = .init(gpa);
+            defer q.deinit();
+            try q.writer.writeAll("/api/pass-audit/list?");
+            var first = true;
+            if (sha_f) |s| {
+                try q.writer.print("git_sha={s}", .{s});
+                first = false;
+            }
+            if (repo_f) |r| {
+                if (!first) try q.writer.writeByte('&');
+                try q.writer.print("repo={s}", .{r});
+                first = false;
+            }
+            if (pass_f) |p| {
+                if (!first) try q.writer.writeByte('&');
+                try q.writer.print("pass={s}", .{p});
+            }
+            var resp = try client.getText(gpa, io, url, q.writer.buffered());
+            defer resp.deinit(gpa);
+            if (resp.status != .ok) {
+                writeStderr(io, resp.body);
+                return 1;
+            }
+            raw_text = try gpa.dupe(u8, resp.body);
+        } else {
+            const local_path = try std.fs.path.join(gpa, &.{ opts.data_dir, "pass_audits.log" });
+            defer gpa.free(local_path);
+            raw_text = Io.Dir.cwd().readFileAlloc(io, local_path, gpa, .limited(64 * 1024 * 1024)) catch try gpa.dupe(u8, "");
+        }
+        defer gpa.free(raw_text);
+
+        var recs = try pass_audit.parseWireRecords(gpa, raw_text);
+        defer {
+            for (recs.items) |*r| r.deinit(gpa);
+            recs.deinit(gpa);
+        }
+
+        const report = if (repo_f) |rn|
+            try pass_audit.renderRepoBreakdown(gpa, recs.items, rn)
+        else
+            try pass_audit.renderSummaryReport(gpa, recs.items);
+        defer gpa.free(report);
+        writeStdout(io, report);
+        return 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // PASS-AUDIT — Fast 3-Tier Leave-One-Out Compiler Pass Attribution
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "pass-audit")) {
+        const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
+        const root = findFlagValue(rest, "--root") orelse "benchmarks";
+        const suite_filter = findFlagValue(rest, "--suite");
+        const repo_arg = findFlagValue(rest, "--repo");
+        const pass_filter = findFlagValue(rest, "--pass");
+        const substr_filter = findFlagValue(rest, "--filter");
+        const pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "2", 10) catch 2;
+
+        runner.checkCompilerBuildMode(gpa, io, compiler, opts.allow_debug_compiler) catch |err| {
+            if (err == error.DebugCompilerRejected) {
+                writeStderr(io, "error: refusing to run pass-audit with a Debug roc compiler.\nBuild with: zig build roc -Doptimize=ReleaseFast -Ddev-diagnostics\n");
+                return 1;
+            }
+            return err;
+        };
+
+        const git_sha = if (findFlagValue(rest, "--git-sha")) |s| try gpa.dupe(u8, s) else try artifacts.detectGitSha(gpa, io, compiler);
+        defer gpa.free(git_sha);
+        const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
+
+        var target_dirs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (target_dirs.items) |d| gpa.free(d);
+            target_dirs.deinit(gpa);
+        }
+
+        if (repo_arg) |ra| {
+            const probe = try std.fs.path.join(gpa, &.{ ra, "roc-bench.roc" });
+            defer gpa.free(probe);
+            const is_direct = blk: {
+                const f = Io.Dir.cwd().openFile(io, probe, .{}) catch break :blk false;
+                f.close(io);
+                break :blk true;
+            };
+            if (is_direct) {
+                try target_dirs.append(gpa, try gpa.dupe(u8, ra));
+            } else {
+                const all_dirs = try discoverBenchDirs(gpa, io, root);
+                defer {
+                    for (all_dirs) |d| gpa.free(d);
+                    gpa.free(all_dirs);
+                }
+                for (all_dirs) |d| {
+                    var bm = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                    const matched = std.mem.eql(u8, bm.name, ra);
+                    bm.deinit(gpa);
+                    if (matched) {
+                        try target_dirs.append(gpa, try gpa.dupe(u8, d));
+                        break;
+                    }
+                }
+            }
+        } else {
+            const all_dirs = try discoverBenchDirs(gpa, io, root);
+            defer {
+                for (all_dirs) |d| gpa.free(d);
+                gpa.free(all_dirs);
+            }
+            const eff_suite = suite_filter orelse "beat-c";
+            for (all_dirs) |d| {
+                var bm = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                const keep = std.mem.eql(u8, bm.mode, "app") and manifestMatchesFilter(bm, eff_suite, substr_filter);
+                bm.deinit(gpa);
+                if (keep) try target_dirs.append(gpa, try gpa.dupe(u8, d));
+            }
+        }
+
+        if (target_dirs.items.len == 0) {
+            writeStderr(io, "error: no matching app benchmarks found for pass-audit\n");
+            return 1;
+        }
+
+        var all_records: std.ArrayList(pass_audit.AuditRecord) = .empty;
+        defer {
+            for (all_records.items) |*r| r.deinit(gpa);
+            all_records.deinit(gpa);
+        }
+
+        var wire_batch: Io.Writer.Allocating = .init(gpa);
+        defer wire_batch.deinit();
+
+        for (target_dirs.items, 0..) |dir, idx| {
+            var m = try manifest_mod.loadFromDir(gpa, io, dir);
+            defer m.deinit(gpa);
+
+            const hdr = try std.fmt.allocPrint(gpa, "[{d}/{d}] auditing passes on {s} ({s})...\n", .{ idx + 1, target_dirs.items.len, m.name, dir });
+            defer gpa.free(hdr);
+            writeStderr(io, hdr);
+
+            const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-pass-audit-{s}", .{m.name});
+            defer gpa.free(scratch);
+
+            var recs = pass_audit.auditBenchmark(gpa, io, compiler, dir, m, pass_filter, pairs, scratch, git_sha, target) catch |err| {
+                if (err == error.PassStatsNotSupported) {
+                    writeStderr(io, "error: compiler did not emit PASS| lines for ROC_PASS_STATS=1.\nBuild a diagnostic ReleaseFast compiler with:\n  zig build roc -Doptimize=ReleaseFast -Ddev-diagnostics\n");
+                    return 1;
+                }
+                return err;
+            };
+            defer recs.deinit(gpa);
+
+            for (recs.items) |rec| {
+                const wline = try rec.formatWireLine(gpa);
+                defer gpa.free(wline);
+                try wire_batch.writer.writeAll(wline);
+                try all_records.append(gpa, rec);
+            }
+        }
+
+        // Persist locally in <data-dir>/pass_audits.log
+        try Io.Dir.cwd().createDirPath(io, opts.data_dir);
+        const local_path = try std.fs.path.join(gpa, &.{ opts.data_dir, "pass_audits.log" });
+        defer gpa.free(local_path);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = local_path, .data = wire_batch.writer.buffered() });
+
+        // Upload to coordinator if URL configured (unless --local-only)
+        if (opts.url) |url| {
+            if (!hasFlag(rest, "--local-only")) {
+                const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), false);
+                defer if (tok) |t| gpa.free(t);
+                var resp = try client.postTextAuth(gpa, io, url, "/api/pass-audit/submit", wire_batch.writer.buffered(), tok);
+                defer resp.deinit(gpa);
+                const note = try std.fmt.allocPrint(gpa, "UPLOADED PASS AUDIT: {s}\n", .{std.mem.trim(u8, resp.body, " \r\n")});
+                defer gpa.free(note);
+                writeStderr(io, note);
+            }
+        }
+
+        const report = if (target_dirs.items.len == 1)
+            try pass_audit.renderRepoBreakdown(gpa, all_records.items, all_records.items[0].repo)
+        else
+            try pass_audit.renderSummaryReport(gpa, all_records.items);
+        defer gpa.free(report);
+        writeStdout(io, report);
+        return 0;
     }
 
     // -------------------------------------------------------------------------
@@ -1355,4 +1555,5 @@ test {
     _ = manifest_mod;
     _ = runner;
     _ = artifacts;
+    _ = pass_audit;
 }

@@ -210,6 +210,23 @@ await Promise.all(pending);
   assert.ok(ls.text.includes("abcdef0123456789abcdef0123456789"));
 }
 
+// 8c. Verify pass-audit submit + query + R2 backup
+{
+  const unauth = await call("POST", "/api/pass-audit/submit", "PASS_AUDIT|4962c6b3|arm64-macos|binary_trees|box_reuse|MEASURED|42|3|1840000|-1.350000|-0.250000|-0.040000|0.020000|arc_consume_dead_boxes(-2)");
+  assert.equal(unauth.status, 401);
+  const sub = await call(
+    "POST",
+    "/api/pass-audit/submit",
+    "PASS_AUDIT|4962c6b3|arm64-macos|binary_trees|box_reuse|MEASURED|42|3|1840000|-1.350000|-0.250000|-0.040000|0.020000|arc_consume_dead_boxes(-2)\n",
+    { authorization: "Bearer test-secret" },
+  );
+  assert.equal(sub.status, 200);
+  assert.equal(sub.text.trim(), "OK|1");
+  const list = await call("GET", "/api/pass-audit/list?repo=binary_trees");
+  assert.equal(list.status, 200);
+  assert.ok(list.text.includes("PASS_AUDIT|4962c6b3|arm64-macos|binary_trees|box_reuse|MEASURED|42|3|1840000|-1.350000"));
+}
+
 // 9. Verify swappable milestone updates cached snapshot
 {
   const ms = await call(
