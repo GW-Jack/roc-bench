@@ -9,7 +9,19 @@ export interface CoordinatorEnv {
   ASSETS?: Fetcher;
   ARCHIVE?: R2Bucket;
   ADMIN_TOKEN?: string;
+  UPLOAD_TOKEN?: string;
   DEFAULT_ROC_BIN?: string;
+}
+
+interface ArtifactRow {
+  variant_id: number;
+  target: string;
+  blake3: string;
+  git_sha: string;
+  encoding: string;
+  compressed_bytes: number;
+  maintainer_sig: string;
+  created_at: number;
 }
 
 interface VariantRow {
@@ -89,6 +101,13 @@ function parseFloatOr(s: string | undefined, fallback: number): number {
   if (!s) return fallback;
   const v = Number.parseFloat(s.trim());
   return Number.isFinite(v) ? v : fallback;
+}
+
+function targetForArch(arch: number): string {
+  if (arch === 0) return "arm64-macos";
+  if (arch === 1) return "x86_64-linux";
+  if (arch === 2) return "arm64-linux";
+  return "arm64-macos";
 }
 
 function textResp(
@@ -197,6 +216,17 @@ export class CoordinatorDOBase {
         kind TEXT NOT NULL,
         msg TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS variant_artifacts (
+        variant_id INTEGER NOT NULL,
+        target TEXT NOT NULL,
+        blake3 TEXT NOT NULL,
+        git_sha TEXT NOT NULL DEFAULT '-',
+        encoding TEXT NOT NULL DEFAULT 'zstd',
+        compressed_bytes INTEGER NOT NULL DEFAULT 0,
+        maintainer_sig TEXT NOT NULL DEFAULT '-',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (variant_id, target)
+      );
     `);
 
     const msCount = this.sql.exec("SELECT COUNT(*) AS c FROM milestone").one();
@@ -230,6 +260,43 @@ export class CoordinatorDOBase {
     if (!token || token.length === 0) return true;
     const auth = req.headers.get("authorization") ?? "";
     return auth === `Bearer ${token}`;
+  }
+
+  private isAuthorizedUploader(req: Request): boolean {
+    if (this.isAuthorizedAdmin(req)) return true;
+    const uploadToken = this.env.UPLOAD_TOKEN;
+    const adminToken = this.env.ADMIN_TOKEN;
+    if ((!uploadToken || uploadToken.length === 0) && (!adminToken || adminToken.length === 0)) {
+      return true;
+    }
+    const auth = req.headers.get("authorization") ?? "";
+    return Boolean(uploadToken && auth === `Bearer ${uploadToken}`);
+  }
+
+  private promoteArtifactsInR2(variantId: number): void {
+    const bucket = this.env.ARCHIVE;
+    if (!bucket) return;
+    const rows = [...this.sql.exec<ArtifactRow>("SELECT * FROM variant_artifacts WHERE variant_id = ?", variantId)];
+    if (rows.length === 0) return;
+    const task = Promise.all(
+      rows.map(async (row) => {
+        const keepKey = `artifacts/keep/${row.target}/${row.blake3}`;
+        const existing = await bucket.head(keepKey);
+        if (existing) return;
+        const tryKey = `artifacts/try/${row.target}/${row.blake3}`;
+        const src = await bucket.get(tryKey);
+        if (!src) return;
+        await bucket.put(keepKey, src.body, {
+          httpMetadata: src.httpMetadata,
+          customMetadata: src.customMetadata,
+        });
+      }),
+    ).catch((err) => {
+      console.error("R2 artifact promotion failed:", err);
+    });
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(task);
+    }
   }
 
   private addEvent(kind: string, msg: string): void {
@@ -352,6 +419,112 @@ export class CoordinatorDOBase {
       if (method === "GET" && path === "/api/export/logs") {
         return textResp(this.exportPortableLogs(), 200, "text/plain; charset=utf-8", 0);
       }
+      if (method === "GET" && path === "/api/artifacts/resolve") {
+        const ref = (url.searchParams.get("ref") ?? "main").trim();
+        const target = (url.searchParams.get("target") ?? "arm64-macos").trim();
+        let variantId = -1;
+        let variantName = "";
+
+        if (ref === "main" || ref === "0") {
+          variantId = 0;
+          variantName = "main";
+        } else if (/^\d+$/.test(ref)) {
+          const parsed = Number.parseInt(ref, 10);
+          const vr = [...this.sql.exec<VariantRow>("SELECT id, name FROM variants WHERE id = ?", parsed)];
+          if (vr.length > 0) {
+            variantId = vr[0].id;
+            variantName = vr[0].name;
+          }
+        } else {
+          const byName = [...this.sql.exec<VariantRow>("SELECT id, name FROM variants WHERE name = ? ORDER BY id DESC LIMIT 1", ref)];
+          if (byName.length > 0) {
+            variantId = byName[0].id;
+            variantName = byName[0].name;
+          } else {
+            const bySha = [
+              ...this.sql.exec<{ variant_id: number; name: string }>(
+                `SELECT a.variant_id, v.name FROM variant_artifacts a
+                 JOIN variants v ON v.id = a.variant_id
+                 WHERE a.target = ? AND a.git_sha LIKE ?
+                 ORDER BY a.created_at DESC LIMIT 1`,
+                target,
+                `${ref}%`,
+              ),
+            ];
+            if (bySha.length > 0) {
+              variantId = bySha[0].variant_id;
+              variantName = bySha[0].name;
+            }
+          }
+        }
+
+        if (variantId < 0) {
+          return textResp(`ERR|variant_not_found|${ref}\n`, 404, "text/plain; charset=utf-8", 1);
+        }
+        const art = [
+          ...this.sql.exec<ArtifactRow>(
+            "SELECT * FROM variant_artifacts WHERE variant_id = ? AND target = ?",
+            variantId,
+            target,
+          ),
+        ];
+        if (art.length === 0) {
+          return textResp(`ERR|artifact_not_found|${ref}|${target}\n`, 404, "text/plain; charset=utf-8", 1);
+        }
+        const a = art[0];
+        return textResp(
+          `ARTIFACT|${variantId}|${variantName}|${a.target}|${a.blake3}|${a.git_sha}|${a.encoding}|${a.compressed_bytes}|${a.maintainer_sig}|/api/artifacts/${a.target}/${a.blake3}\n`,
+          200,
+          "text/plain; charset=utf-8",
+          0,
+        );
+      }
+      if (method === "GET" && path === "/api/artifacts/list") {
+        const ref = (url.searchParams.get("ref") ?? "").trim();
+        let rows: Array<ArtifactRow & { name: string }>;
+        if (ref.length === 0) {
+          rows = [
+            ...this.sql.exec<ArtifactRow & { name: string }>(
+              `SELECT a.*, v.name FROM variant_artifacts a
+               JOIN variants v ON v.id = a.variant_id
+               ORDER BY a.variant_id ASC, a.target ASC`,
+            ),
+          ];
+        } else if (ref === "main" || ref === "0") {
+          rows = [
+            ...this.sql.exec<ArtifactRow & { name: string }>(
+              `SELECT a.*, v.name FROM variant_artifacts a
+               JOIN variants v ON v.id = a.variant_id
+               WHERE a.variant_id = 0 ORDER BY a.target ASC`,
+            ),
+          ];
+        } else if (/^\d+$/.test(ref)) {
+          rows = [
+            ...this.sql.exec<ArtifactRow & { name: string }>(
+              `SELECT a.*, v.name FROM variant_artifacts a
+               JOIN variants v ON v.id = a.variant_id
+               WHERE a.variant_id = ? ORDER BY a.target ASC`,
+              Number.parseInt(ref, 10),
+            ),
+          ];
+        } else {
+          rows = [
+            ...this.sql.exec<ArtifactRow & { name: string }>(
+              `SELECT a.*, v.name FROM variant_artifacts a
+               JOIN variants v ON v.id = a.variant_id
+               WHERE v.name = ? OR a.git_sha LIKE ?
+               ORDER BY a.variant_id ASC, a.target ASC`,
+              ref,
+              `${ref}%`,
+            ),
+          ];
+        }
+        const out = rows.map(
+          (a) =>
+            `ARTIFACT|${a.variant_id}|${a.name}|${a.target}|${a.blake3}|${a.git_sha}|${a.encoding}|${a.compressed_bytes}|${a.maintainer_sig}|${a.created_at}`,
+        );
+        return textResp(out.length > 0 ? `${out.join("\n")}\n` : "", 200, "text/plain; charset=utf-8", 0);
+      }
 
       // 2. Bespoke Wire POST APIs (zero JSON)
       if (method === "POST") {
@@ -400,9 +573,53 @@ export class CoordinatorDOBase {
             return textResp("ERR|variant_not_found\n", 404, "text/plain; charset=utf-8", 1);
           }
           this.sql.exec("UPDATE variants SET trust = 'tier2', maintainer_sig = ? WHERE id = ?", sig, vid);
+          this.sql.exec("UPDATE variant_artifacts SET maintainer_sig = ? WHERE variant_id = ?", sig, vid);
+          this.promoteArtifactsInR2(vid);
           this.addEvent("APPROVE", `Maintainer approved variant #${vid} for Tier-2 volunteer fleet`);
           this.bumpVersion();
           return textResp("OK|approved\n", 200, "text/plain; charset=utf-8", 0);
+        }
+
+        if (path === "/api/artifacts/register") {
+          const vid = parseIntOr(parts[1], -1);
+          const target = parts[2] || "arm64-macos";
+          const blake3 = parts[3] || "-";
+          const gitSha = parts[4] || "-";
+          const encoding = parts[5] || "zstd";
+          const compressedBytes = parseIntOr(parts[6], 0);
+          const sig = parts[7] || "-";
+
+          const vRows = [...this.sql.exec<VariantRow>("SELECT * FROM variants WHERE id = ?", vid)];
+          if (vRows.length === 0) {
+            return textResp("ERR|variant_not_found\n", 404, "text/plain; charset=utf-8", 1);
+          }
+          const isProtected = vid === 0 || vRows[0].trust === "tier2";
+          if (isProtected ? !this.isAuthorizedAdmin(req) : !this.isAuthorizedUploader(req)) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+
+          this.sql.exec(
+            `INSERT INTO variant_artifacts (variant_id, target, blake3, git_sha, encoding, compressed_bytes, maintainer_sig, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(variant_id, target) DO UPDATE SET
+               blake3 = excluded.blake3,
+               git_sha = excluded.git_sha,
+               encoding = excluded.encoding,
+               compressed_bytes = excluded.compressed_bytes,
+               maintainer_sig = excluded.maintainer_sig,
+               created_at = excluded.created_at`,
+            vid, target, blake3, gitSha, encoding, compressedBytes, sig, nowSec(),
+          );
+          if (vRows[0].binary_blake3 === "-" || vid === 0) {
+            this.sql.exec("UPDATE variants SET binary_blake3 = ? WHERE id = ?", blake3, vid);
+          }
+          const mb = (compressedBytes / (1024 * 1024)).toFixed(1);
+          this.addEvent(
+            "ARTIFACT",
+            `Published ${vRows[0].name} (${target}, ${blake3.slice(0, 12)}, ${mb} MB ${encoding})`,
+          );
+          this.bumpVersion();
+          return textResp(`OK|${vid}|${target}|${blake3}\n`, 200, "text/plain; charset=utf-8", 0);
         }
 
         if (path === "/api/repos/register") {
@@ -452,11 +669,12 @@ export class CoordinatorDOBase {
         if (path === "/api/jobs/poll") {
           const widStr = parts[1] || "0";
           const wid = parseIntOr(widStr, 0);
-          const wkRows = [...this.sql.exec("SELECT id FROM workers WHERE id = ?", wid)];
+          const wkRows = [...this.sql.exec<WorkerRow>("SELECT * FROM workers WHERE id = ?", wid)];
           const repoCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM repos").one().c);
           if (wkRows.length === 0 || repoCnt === 0) {
             return textResp("IDLE|no_repos_or_unknown_worker\n", 200, "text/plain; charset=utf-8", 0);
           }
+          const wkTarget = targetForArch(wkRows[0].arch);
 
           const er = this.runEngine("next-job", widStr);
           const respLine = er.output.trim();
@@ -484,7 +702,14 @@ export class CoordinatorDOBase {
           const vref = this.sql.exec<VariantRow>("SELECT * FROM variants WHERE id = ?", xRef).one();
           const rp = this.sql.exec<RepoRow>("SELECT * FROM repos WHERE id = ?", p).one();
 
-          const jobResp = `JOB|${lid}|${x}|${xRef}|${p}|${isAa}|${isCRef}|${reason}|${vx.compiler_path}|${vref.compiler_path}|${rp.source_path}|${rp.name}|${vx.maintainer_sig}|${vx.binary_blake3}\n`;
+          const ax = [...this.sql.exec<ArtifactRow>("SELECT * FROM variant_artifacts WHERE variant_id = ? AND target = ?", x, wkTarget)];
+          const aref = [...this.sql.exec<ArtifactRow>("SELECT * FROM variant_artifacts WHERE variant_id = ? AND target = ?", xRef, wkTarget)];
+          const vxPath = ax.length > 0 ? `artifact:${wkTarget}:${ax[0].blake3}:${ax[0].encoding}` : vx.compiler_path;
+          const vrefPath = aref.length > 0 ? `artifact:${wkTarget}:${aref[0].blake3}:${aref[0].encoding}` : vref.compiler_path;
+          const vxSig = ax.length > 0 && ax[0].maintainer_sig !== "-" ? ax[0].maintainer_sig : vx.maintainer_sig;
+          const vxHash = ax.length > 0 ? ax[0].blake3 : vx.binary_blake3;
+
+          const jobResp = `JOB|${lid}|${x}|${xRef}|${p}|${isAa}|${isCRef}|${reason}|${vxPath}|${vrefPath}|${rp.source_path}|${rp.name}|${vxSig}|${vxHash}\n`;
           return textResp(jobResp, 200, "text/plain; charset=utf-8", 0);
         }
 

@@ -851,6 +851,7 @@ EngineCore :: [].{
 				$lines = $lines.append("")
 				$lines = $lines.append("next:")
 				$lines = $lines.append("  roc-bench pr list")
+				$lines = $lines.append("  roc-bench bin path main")
 				$lines = $lines.append("  roc-bench try --wait")
 				$lines = $lines.append("  roc-bench ask --for arm64-prod")
 				{ lines: $lines, exit_code: 0 }

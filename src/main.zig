@@ -8,6 +8,7 @@ const runner = @import("runner.zig");
 const engine_bridge = @import("engine_bridge.zig");
 const coordinator = @import("coordinator.zig");
 const client = @import("client.zig");
+const artifacts = @import("artifacts.zig");
 
 const GlobalOpts = struct {
     url: ?[]const u8 = null,
@@ -43,10 +44,14 @@ fn printHelp(io: Io) void {
         \\COMMANDS:
         \\  coordinator start [--port 8787] [--host 127.0.0.1]
         \\  gaps                                     Active milestone progress & highest-payoff gaps
-        \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--wait]
+        \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--local-only] [--wait]
         \\  pr list | pr eval <name> [--compiler PATH] [--scope monotone|boundary|auto] | pr approve <id> | pr status <id>
         \\  compose <idA> <idB> [--compiler PATH]    Register or project PR composition
-        \\  repro <id> --repo <dir> [--pairs 3]      Reproduce interleaved paired A/B locally
+        \\  repro <ref> --repo <name|dir> [--pairs 3]  Auto-download verified binaries & run paired A/B (never rebuild main!)
+        \\  bin path <main|id|name|sha> [--target T] Fetch cached ReleaseFast binary into ~/.cache/roc-bench/bin & print path
+        \\  bin publish <main|id> --compiler PATH    Upload compressed ReleaseFast binary to R2 & attach to variant
+        \\  bin ls [ref] | bin gc [--keep-gb 5]      List published prebuilt binaries / prune local cache
+        \\  auth set [--admin TOK] [--upload TOK]    Save coordinator auth tokens in ~/.config/roc-bench/credentials
         \\  ask [--for PRESET | --repo NAME]         Query M̂ (dev, arm64-prod, x86-server, mem-tight)
         \\  profiles [--count 3]                     Synthesize minimum-regret default profiles
         \\  repo init [--dir .] [--name N] [--with-c-baseline]
@@ -61,6 +66,10 @@ fn printHelp(io: Io) void {
         \\  worker status                            Show fleet workers, noise grades & Information Gain
         \\  milestone set <id> <title> <target_x_c>  Swap active community milestone
         \\  export-snapshot | update-site            Emit bespoke snapshot for read-only website
+        \\
+        \\TIP (AGENTS): Prebuilt ReleaseFast binaries for `main` and PRs are cached in R2.
+        \\  `repro`, `worker start`, and `bin path <ref>` download & verify them automatically (~3s).
+        \\  Never compile `main` from scratch — use `$(roc-bench bin path main)`.
         \\
         \\EXIT CODES:  0=confident/ok   2=collecting   3=canary alert or dominated   1=error
         \\
@@ -287,7 +296,9 @@ pub fn main(init: std.process.Init) !u8 {
             if (opts.url) |url| {
                 const payload = try std.fmt.allocPrint(gpa, "MILESTONE|{s}|{s}|{d:.3}\n", .{ id, title, ratio });
                 defer gpa.free(payload);
-                var resp = try client.postText(gpa, io, url, "/api/milestone/set", payload);
+                const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), true);
+                defer if (tok) |t| gpa.free(t);
+                var resp = try client.postTextAuth(gpa, io, url, "/api/milestone/set", payload, tok);
                 defer resp.deinit(gpa);
                 writeStdout(io, resp.body);
                 return resp.exit_code;
@@ -303,6 +314,214 @@ pub fn main(init: std.process.Init) !u8 {
             defer er.deinit(gpa);
             writeStdout(io, er.output);
             return er.exit_code;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // AUTH (set) — Save Coordinator Auth Tokens (~/.config/roc-bench/credentials)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "auth")) {
+        const sub = if (rest.len > 0) rest[0] else "status";
+        if (std.mem.eql(u8, sub, "set")) {
+            const admin_tok = findFlagValue(rest, "--admin");
+            const upload_tok = findFlagValue(rest, "--upload");
+            if (admin_tok == null and upload_tok == null) {
+                writeStderr(io, "usage: roc-bench auth set [--admin TOKEN] [--upload TOKEN]\n");
+                return 1;
+            }
+            const p = try artifacts.saveCredentials(gpa, io, init.environ_map, admin_tok, upload_tok);
+            defer gpa.free(p);
+            const msg = try std.fmt.allocPrint(gpa, "AUTH SAVED: {s} (mode 0600)\n", .{p});
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+            return 0;
+        } else {
+            const admin_tok = try artifacts.resolveToken(gpa, io, init.environ_map, null, true);
+            defer if (admin_tok) |t| gpa.free(t);
+            const upload_tok = try artifacts.resolveToken(gpa, io, init.environ_map, null, false);
+            defer if (upload_tok) |t| gpa.free(t);
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "AUTH STATUS:  admin={s}  upload={s}\n",
+                .{ if (admin_tok != null) "configured" else "unset", if (upload_tok != null) "configured" else "unset" },
+            );
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+            return 0;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // BIN (path | publish | ls | gc) — Prebuilt ReleaseFast Binary Cache & R2 Sync
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "bin")) {
+        const sub = if (rest.len > 0) rest[0] else "ls";
+        if (std.mem.eql(u8, sub, "gc")) {
+            const keep_s = findFlagValue(rest, "--keep-gb") orelse "5";
+            const keep_gb = std.fmt.parseFloat(f64, keep_s) catch 5.0;
+            const res = try artifacts.gcCache(gpa, io, init.environ_map, keep_gb);
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "CACHE GC: removed={d}  freed={d:.1} MB  remaining={d:.1} MB (budget={d:.1} GB)\n",
+                .{
+                    res.removed,
+                    @as(f64, @floatFromInt(res.freed_bytes)) / (1024.0 * 1024.0),
+                    @as(f64, @floatFromInt(res.remaining_bytes)) / (1024.0 * 1024.0),
+                    keep_gb,
+                },
+            );
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+            return 0;
+        }
+
+        const url = opts.url orelse {
+            writeStderr(io, "error: `roc-bench bin` requires --url <coordinator_url> (or ROC_BENCH_URL)\n");
+            return 1;
+        };
+
+        if (std.mem.eql(u8, sub, "path")) {
+            const ref = if (rest.len > 1 and !std.mem.startsWith(u8, rest[1], "-")) rest[1] else "main";
+            const target = findFlagValue(rest, "--target");
+            var res = artifacts.resolveAndFetch(gpa, io, init.environ_map, url, ref, target) catch |err| {
+                const em = try std.fmt.allocPrint(
+                    gpa,
+                    "error: could not fetch prebuilt binary for '{s}' ({s}): {s}\n  Check available binaries with: roc-bench bin ls\n",
+                    .{ ref, target orelse artifacts.hostTarget(), @errorName(err) },
+                );
+                defer gpa.free(em);
+                writeStderr(io, em);
+                return 1;
+            };
+            defer res.deinit(gpa);
+            if (!res.cache_hit) {
+                const note = try std.fmt.allocPrint(
+                    gpa,
+                    "downloaded {s} ({s}, {d:.1} MB {s}, blake3={s}) -> {s}\n",
+                    .{
+                        res.variant_name,
+                        res.target,
+                        @as(f64, @floatFromInt(res.compressed_bytes)) / (1024.0 * 1024.0),
+                        res.encoding,
+                        res.blake3[0..@min(res.blake3.len, 12)],
+                        res.local_path,
+                    },
+                );
+                defer gpa.free(note);
+                writeStderr(io, note);
+            }
+            const out = try std.fmt.allocPrint(gpa, "{s}\n", .{res.local_path});
+            defer gpa.free(out);
+            writeStdout(io, out);
+            return 0;
+        } else if (std.mem.eql(u8, sub, "publish")) {
+            const ref = if (rest.len > 1 and !std.mem.startsWith(u8, rest[1], "-")) rest[1] else "main";
+            const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
+            const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
+            const git_sha = findFlagValue(rest, "--git-sha");
+
+            runner.checkCompilerBuildMode(gpa, io, compiler, opts.allow_debug_compiler) catch |err| {
+                if (err == error.DebugCompilerRejected) {
+                    writeStderr(io, "error: refusing to publish Debug roc compiler.\nBuild with ReleaseFast, or pass --allow-debug-compiler for testing.\n");
+                    return 1;
+                }
+                return err;
+            };
+
+            const vid: u64 = if (std.mem.eql(u8, ref, "main"))
+                0
+            else
+                std.fmt.parseInt(u64, ref, 10) catch {
+                    writeStderr(io, "error: publish target must be 'main' or a numeric variant id\n");
+                    return 1;
+                };
+
+            const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), true);
+            defer if (tok) |t| gpa.free(t);
+
+            var up = try artifacts.uploadAndRegister(
+                gpa,
+                io,
+                init.environ_map,
+                url,
+                vid,
+                "keep",
+                target,
+                compiler,
+                git_sha,
+                "-",
+                tok,
+            );
+            defer up.deinit(gpa);
+
+            const msg = try std.fmt.allocPrint(
+                gpa,
+                "PUBLISHED BINARY: variant={s} (id={d})  target={s}  size={d:.1} MB ({s})  deduped={}\nBINARY BLAKE3:    {s}\n\nnext:\n  roc-bench bin path {s}\n",
+                .{
+                    ref,
+                    vid,
+                    up.target,
+                    @as(f64, @floatFromInt(up.compressed_bytes)) / (1024.0 * 1024.0),
+                    up.encoding,
+                    up.deduped,
+                    up.blake3,
+                    ref,
+                },
+            );
+            defer gpa.free(msg);
+            writeStdout(io, msg);
+            return 0;
+        } else if (std.mem.eql(u8, sub, "ls")) {
+            const ref = if (rest.len > 1 and !std.mem.startsWith(u8, rest[1], "-")) rest[1] else "";
+            const path = if (ref.len > 0)
+                try std.fmt.allocPrint(gpa, "/api/artifacts/list?ref={s}", .{ref})
+            else
+                try gpa.dupe(u8, "/api/artifacts/list");
+            defer gpa.free(path);
+            var resp = try client.getText(gpa, io, url, path);
+            defer resp.deinit(gpa);
+            if (resp.status != .ok) {
+                writeStderr(io, resp.body);
+                return 1;
+            }
+            writeStdout(io, "PREBUILT COMPILER BINARIES (R2, $0 egress):\n");
+            writeStdout(io, "  VID | NAME                   | TARGET       | GIT_SHA  | SIZE     | ENC  | BLAKE3\n");
+            writeStdout(io, "  ----+------------------------+--------------+----------+----------+------+-------------\n");
+            var lines = std.mem.splitScalar(u8, resp.body, '\n');
+            var count: usize = 0;
+            while (lines.next()) |raw| {
+                const line = std.mem.trim(u8, raw, " \r\n");
+                if (!std.mem.startsWith(u8, line, "ARTIFACT|")) continue;
+                var it = std.mem.splitScalar(u8, line, '|');
+                _ = it.next(); // ARTIFACT
+                const vid_s = it.next() orelse "0";
+                const vname = it.next() orelse "-";
+                const tgt = it.next() orelse "-";
+                const b3 = it.next() orelse "-";
+                const sha = it.next() orelse "-";
+                const enc = it.next() orelse "-";
+                const sz = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+                const row = try std.fmt.allocPrint(
+                    gpa,
+                    "  {s: <3} | {s: <22} | {s: <12} | {s: <8} | {d: >5.1} MB | {s: <4} | {s}\n",
+                    .{
+                        vid_s,
+                        vname[0..@min(vname.len, 22)],
+                        tgt,
+                        sha[0..@min(sha.len, 8)],
+                        @as(f64, @floatFromInt(sz)) / (1024.0 * 1024.0),
+                        enc,
+                        b3[0..@min(b3.len, 12)],
+                    },
+                );
+                defer gpa.free(row);
+                writeStdout(io, row);
+                count += 1;
+            }
+            if (count == 0) {
+                writeStdout(io, "  (none yet — publish main with: roc-bench bin publish main --compiler <ReleaseFast roc>)\n");
+            }
+            return 0;
         }
     }
 
@@ -337,6 +556,9 @@ pub fn main(init: std.process.Init) !u8 {
         defer gpa.free(payload);
 
         var vid_str: []u8 = undefined;
+        var uploaded_note: []u8 = try gpa.dupe(u8, "local-only");
+        defer gpa.free(uploaded_note);
+
         if (opts.url) |url| {
             var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
             defer resp.deinit(gpa);
@@ -346,6 +568,39 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             }
             vid_str = try gpa.dupe(u8, trimmed["OK|".len..]);
+
+            if (!hasFlag(rest, "--local-only")) {
+                const vid_num = std.fmt.parseInt(u64, vid_str, 10) catch 0;
+                const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
+                const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), false);
+                defer if (tok) |t| gpa.free(t);
+                if (artifacts.uploadAndRegister(
+                    gpa,
+                    io,
+                    init.environ_map,
+                    url,
+                    vid_num,
+                    "try",
+                    target,
+                    compiler,
+                    findFlagValue(rest, "--git-sha"),
+                    "-",
+                    tok,
+                )) |up_val| {
+                    var up = up_val;
+                    defer up.deinit(gpa);
+                    gpa.free(uploaded_note);
+                    uploaded_note = try std.fmt.allocPrint(
+                        gpa,
+                        "uploaded ({s}, {d:.1} MB {s}, deduped={})",
+                        .{ up.target, @as(f64, @floatFromInt(up.compressed_bytes)) / (1024.0 * 1024.0), up.encoding, up.deduped },
+                    );
+                } else |err| {
+                    const warn = try std.fmt.allocPrint(gpa, "warning: artifact upload skipped ({s}); pass --local-only to suppress\n", .{@errorName(err)});
+                    defer gpa.free(warn);
+                    writeStderr(io, warn);
+                }
+            }
         } else {
             var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
             defer store.deinit();
@@ -356,8 +611,8 @@ pub fn main(init: std.process.Init) !u8 {
 
         const out = try std.fmt.allocPrint(
             gpa,
-            "SUBMITTED TRY: id={s}  name={s}  scope={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
-            .{ vid_str, name, scope, &bin_hash, vid_str },
+            "SUBMITTED TRY: id={s}  name={s}  scope={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\nARTIFACT:      {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
+            .{ vid_str, name, scope, &bin_hash, uploaded_note, vid_str },
         );
         defer gpa.free(out);
         writeStdout(io, out);
@@ -420,6 +675,18 @@ pub fn main(init: std.process.Init) !u8 {
             if (opts.url) |url| {
                 var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
                 defer resp.deinit(gpa);
+                const trimmed = std.mem.trim(u8, resp.body, " \r\n");
+                if (resp.status == .ok and std.mem.startsWith(u8, trimmed, "OK|") and !hasFlag(rest, "--local-only")) {
+                    const vid_num = std.fmt.parseInt(u64, trimmed["OK|".len..], 10) catch 0;
+                    const tier = if (hasFlag(rest, "--approve")) "keep" else "try";
+                    const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
+                    const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), hasFlag(rest, "--approve"));
+                    defer if (tok) |t| gpa.free(t);
+                    if (artifacts.uploadAndRegister(gpa, io, init.environ_map, url, vid_num, tier, target, compiler, findFlagValue(rest, "--git-sha"), sig_str, tok)) |up_val| {
+                        var up = up_val;
+                        up.deinit(gpa);
+                    } else |_| {}
+                }
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
@@ -438,7 +705,9 @@ pub fn main(init: std.process.Init) !u8 {
             if (opts.url) |url| {
                 const payload = try std.fmt.allocPrint(gpa, "APPROVE|{s}|{s}\n", .{ vid_s, &sig });
                 defer gpa.free(payload);
-                var resp = try client.postText(gpa, io, url, "/api/variants/approve", payload);
+                const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), true);
+                defer if (tok) |t| gpa.free(t);
+                var resp = try client.postTextAuth(gpa, io, url, "/api/variants/approve", payload, tok);
                 defer resp.deinit(gpa);
                 writeStdout(io, resp.body);
                 return resp.exit_code;
@@ -473,6 +742,17 @@ pub fn main(init: std.process.Init) !u8 {
             if (opts.url) |url| {
                 var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
                 defer resp.deinit(gpa);
+                const trimmed = std.mem.trim(u8, resp.body, " \r\n");
+                if (resp.status == .ok and std.mem.startsWith(u8, trimmed, "OK|") and !hasFlag(rest, "--local-only")) {
+                    const vid_num = std.fmt.parseInt(u64, trimmed["OK|".len..], 10) catch 0;
+                    const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
+                    const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), true);
+                    defer if (tok) |t| gpa.free(t);
+                    if (artifacts.uploadAndRegister(gpa, io, init.environ_map, url, vid_num, "keep", target, comp_bin, findFlagValue(rest, "--git-sha"), "-", tok)) |up_val| {
+                        var up = up_val;
+                        up.deinit(gpa);
+                    } else |_| {}
+                }
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
@@ -492,12 +772,42 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // -------------------------------------------------------------------------
-    // REPRO (Local Interleaved Paired A/B Reproduction)
+    // REPRO (Local Interleaved Paired A/B Reproduction — auto-downloads from R2!)
     // -------------------------------------------------------------------------
     if (std.mem.eql(u8, cmd, "repro")) {
-        const repo_dir = findFlagValue(rest, "--repo") orelse ".";
+        const raw_repo = findFlagValue(rest, "--repo") orelse ".";
         const pairs_s = findFlagValue(rest, "--pairs") orelse "3";
         const pairs = std.fmt.parseInt(u64, pairs_s, 10) catch 3;
+
+        // Resolve `--repo collatz_400k` by name under benchmarks/ if not already a directory with roc-bench.roc
+        var owned_repo_dir: ?[]u8 = null;
+        defer if (owned_repo_dir) |d| gpa.free(d);
+        var repo_dir: []const u8 = raw_repo;
+        const probe_manifest = try std.fs.path.join(gpa, &.{ raw_repo, "roc-bench.roc" });
+        defer gpa.free(probe_manifest);
+        const has_direct = blk: {
+            const f = Io.Dir.cwd().openFile(io, probe_manifest, .{}) catch break :blk false;
+            f.close(io);
+            break :blk true;
+        };
+        if (!has_direct) {
+            if (discoverBenchDirs(gpa, io, "benchmarks")) |bdirs| {
+                defer {
+                    for (bdirs) |d| gpa.free(d);
+                    gpa.free(bdirs);
+                }
+                for (bdirs) |d| {
+                    var bm = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                    const matched = std.mem.eql(u8, bm.name, raw_repo);
+                    bm.deinit(gpa);
+                    if (matched) {
+                        owned_repo_dir = try gpa.dupe(u8, d);
+                        repo_dir = owned_repo_dir.?;
+                        break;
+                    }
+                }
+            } else |_| {}
+        }
 
         var owned_cand: ?[]u8 = null;
         defer if (owned_cand) |p| gpa.free(p);
@@ -510,10 +820,38 @@ pub fn main(init: std.process.Init) !u8 {
         var ref_bin: []const u8 = opts.roc_bin;
         var vlabel: []const u8 = "custom";
 
-        if (findFlagValue(rest, "--compiler")) |explicit_cand| {
-            cand_bin = explicit_cand;
-        } else if (rest.len > 0 and !std.mem.startsWith(u8, rest[0], "-")) {
-            if (std.fmt.parseInt(u64, rest[0], 10)) |vid| {
+        const explicit_ref = findFlagValue(rest, "--ref-compiler");
+        const explicit_cand = findFlagValue(rest, "--compiler");
+        const ref_arg = if (rest.len > 0 and !std.mem.startsWith(u8, rest[0], "-")) rest[0] else null;
+
+        if (explicit_ref) |r| {
+            ref_bin = r;
+        } else if (opts.url) |url| {
+            // Auto-fetch cached `main` binary from R2 — never force agents to rebuild `main`!
+            if (artifacts.resolveAndFetch(gpa, io, init.environ_map, url, "main", null)) |res_val| {
+                var res = res_val;
+                defer res.deinit(gpa);
+                owned_ref = try gpa.dupe(u8, res.local_path);
+                ref_bin = owned_ref.?;
+            } else |_| {}
+        }
+
+        if (explicit_cand) |ec| {
+            cand_bin = ec;
+        } else if (ref_arg) |arg| {
+            if (opts.url) |url| {
+                var res = artifacts.resolveAndFetch(gpa, io, init.environ_map, url, arg, null) catch |err| {
+                    const em = try std.fmt.allocPrint(gpa, "error: could not fetch prebuilt binary for '{s}': {s}\n", .{ arg, @errorName(err) });
+                    defer gpa.free(em);
+                    writeStderr(io, em);
+                    return 1;
+                };
+                defer res.deinit(gpa);
+                owned_cand = try gpa.dupe(u8, res.local_path);
+                cand_bin = owned_cand.?;
+                owned_vname = try gpa.dupe(u8, res.variant_name);
+                vlabel = owned_vname.?;
+            } else if (std.fmt.parseInt(u64, arg, 10)) |vid| {
                 var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
                 defer store.deinit();
                 if (vid < store.variants.items.len) {
@@ -521,7 +859,7 @@ pub fn main(init: std.process.Init) !u8 {
                     cand_bin = owned_cand.?;
                     owned_vname = try gpa.dupe(u8, store.variants.items[vid].name);
                     vlabel = owned_vname.?;
-                    if (store.variants.items.len > 0 and store.variants.items[0].compiler_path.len > 0) {
+                    if (owned_ref == null and store.variants.items.len > 0 and store.variants.items[0].compiler_path.len > 0) {
                         owned_ref = try gpa.dupe(u8, store.variants.items[0].compiler_path);
                         ref_bin = owned_ref.?;
                     }
@@ -913,12 +1251,17 @@ pub fn main(init: std.process.Init) !u8 {
                 const is_aa = std.mem.eql(u8, it.next() orelse "0", "1");
                 const is_c_ref = std.mem.eql(u8, it.next() orelse "0", "1");
                 const reason = it.next() orelse "active";
-                const x_bin = it.next() orelse opts.roc_bin;
-                const ref_bin = it.next() orelse opts.roc_bin;
+                const raw_x_bin = it.next() orelse opts.roc_bin;
+                const raw_ref_bin = it.next() orelse opts.roc_bin;
                 const raw_repo_path = it.next() orelse ".";
                 const repo_name = it.next() orelse "repo";
                 _ = it.next(); // x_sig
                 const expected_bin_hash = it.next() orelse "-";
+
+                const x_bin = try artifacts.resolveCompilerSpec(gpa, io, init.environ_map, opts.url, raw_x_bin);
+                defer gpa.free(x_bin);
+                const ref_bin = try artifacts.resolveCompilerSpec(gpa, io, init.environ_map, opts.url, raw_ref_bin);
+                defer gpa.free(ref_bin);
 
                 const repo_path = if (std.mem.eql(u8, raw_repo_path, "private-local"))
                     (priv_dir orelse {
@@ -1011,4 +1354,5 @@ test {
     _ = crypto;
     _ = manifest_mod;
     _ = runner;
+    _ = artifacts;
 }

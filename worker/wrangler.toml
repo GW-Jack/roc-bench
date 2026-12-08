@@ -23,13 +23,13 @@ class_name = "CoordinatorDO"
 tag = "v1"
 new_sqlite_classes = ["CoordinatorDO"]
 
-# Optional zero-egress R2 bucket for append-only log backups + signed ReleaseFast compiler binaries.
-# Create with: `npx wrangler r2 bucket create roc-bench-archive`, then uncomment below:
-# [[r2_buckets]]
-# binding = "ARCHIVE"
-# bucket_name = "roc-bench-archive"
+# Zero-egress R2 bucket for append-only log backups + signed ReleaseFast compiler binaries.
+[[r2_buckets]]
+binding = "ARCHIVE"
+bucket_name = "roc-bench-archive"
 
 [vars]
 DEFAULT_ROC_BIN = "roc"
-# Set an admin secret for `/api/variants/approve`, `/api/milestone/set`, and `PUT /api/artifacts/*`:
-#   npx wrangler secret put ADMIN_TOKEN
+# Configure auth secrets via Wrangler:
+#   wrangler secret put ADMIN_TOKEN --cwd worker
+#   wrangler secret put UPLOAD_TOKEN --cwd worker

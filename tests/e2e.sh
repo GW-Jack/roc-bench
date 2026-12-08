@@ -66,7 +66,7 @@ echo "=== 6. Submit 2 public C-baselined repos + 1 private-local repo ==="
 "$RB" --url "$URL" repo submit --dir "$ROOT/benchmarks/beat_c/binary_trees" --private-local --worker cloud-sandbox
 
 echo "=== 7. Submit unmerged Tier-1 try commit ==="
-"$RB" --url "$URL" --allow-debug-compiler try try-opt-experiment --compiler "$ROC_BIN" --author jack
+"$RB" --url "$URL" --allow-debug-compiler try try-opt-experiment --compiler "$ROC_BIN" --author jack --local-only
 
 echo "=== 8. Verify Two-Tier Trust Isolation on volunteer-node (public-signed) ==="
 # Run 3 A/A calibration pairs + 2 public C-baseline anchor runs, then 1 more poll which MUST return IDLE
@@ -104,7 +104,7 @@ echo "PASS: Stage 0 COMPILE_ONLY detected automatically from identical .text BLA
 
 # Variant 2: Stage 1 MONOTONE universal win on ARM64 alone (new pass adds +4% codegen compile time,
 # but scope=monotone, code_size <= 0, rss <= 0, concordant -16% runtime -> inside --opt=speed cone, resolves exit 0)
-"$RB" --url "$URL" --allow-debug-compiler try monotone-arc-win --compiler "$ROC_BIN" --author jack --scope monotone >/dev/null
+"$RB" --url "$URL" --allow-debug-compiler try monotone-arc-win --compiler "$ROC_BIN" --author jack --scope monotone --local-only >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|2|0|0|0|0.010000|0.040000|-0.160000|-0.060000|0|a1|-0.020000|0" >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|2|0|1|0|0.010000|0.035000|-0.170000|-0.050000|0|a2|-0.015000|0" >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|2|0|2|0|0.010000|0.045000|-0.150000|-0.070000|0|a3|-0.010000|0" >/dev/null
@@ -123,7 +123,7 @@ echo "PASS: Stage 1 MONOTONE win (even with +4% pass compile time) resolved imme
 
 # Variant 3: Stage 2 BOUNDARY via explicit compiler scope (--scope boundary, e.g. regalloc/cmov
 # with ZERO .text size change!) -> still triggers BOUNDARY and returns exit 2 (COLLECTING)
-"$RB" --url "$URL" --allow-debug-compiler try boundary-regalloc --compiler "$ROC_BIN" --author jack --scope boundary >/dev/null
+"$RB" --url "$URL" --allow-debug-compiler try boundary-regalloc --compiler "$ROC_BIN" --author jack --scope boundary --local-only >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|3|0|0|0|0.000000|0.010000|-0.090000|0.000000|0|b1|0.000000|0" >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|3|0|1|0|0.000000|0.010000|-0.100000|0.000000|0|b2|0.000000|0" >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|3|0|2|0|0.000000|0.010000|-0.080000|0.000000|0|b3|0.000000|0" >/dev/null
@@ -140,7 +140,7 @@ fi
 echo "PASS: Stage 2 BOUNDARY (scope=boundary even with y_text=0) escalated to cross-arch guard (exit 2)"
 
 # Variant 4: Stage 1 MONOTONE strict pessimization (+15% runtime) -> cone-dominated immediately on ARM64 alone (exit 3)
-"$RB" --url "$URL" --allow-debug-compiler try monotone-pessimization --compiler "$ROC_BIN" --author jack --scope monotone >/dev/null
+"$RB" --url "$URL" --allow-debug-compiler try monotone-pessimization --compiler "$ROC_BIN" --author jack --scope monotone --local-only >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|4|0|0|0|0.005000|0.005000|0.150000|0.000000|0|p1|0.000000|0" >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|4|0|1|0|0.005000|0.005000|0.140000|0.000000|0|p2|0.000000|0" >/dev/null
 curl -sf -X POST "$URL/api/jobs/submit" --data-binary "RESULT|0|4|0|2|0|0.005000|0.005000|0.160000|0.000000|0|p3|0.000000|0" >/dev/null

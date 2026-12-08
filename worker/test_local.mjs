@@ -183,6 +183,33 @@ await Promise.all(pending);
   assert.equal(logs.text, r2Store.get("backups/evidence.log"));
 }
 
+// 8b. Verify per-target artifact register, resolve (by main / id / name / git_sha), list, and job poll resolution
+{
+  const unauthMain = await call("POST", "/api/artifacts/register", "ARTIFACT|0|arm64-macos|abcdef0123456789abcdef0123456789|0e3bb199|zstd|72500000|-");
+  assert.equal(unauthMain.status, 401, "main artifact publish must require admin token");
+
+  const regMain = await call(
+    "POST",
+    "/api/artifacts/register",
+    "ARTIFACT|0|arm64-macos|abcdef0123456789abcdef0123456789|0e3bb199|zstd|72500000|-",
+    { authorization: "Bearer test-secret" },
+  );
+  assert.equal(regMain.status, 200);
+  assert.equal(regMain.text.trim(), "OK|0|arm64-macos|abcdef0123456789abcdef0123456789");
+
+  const resMain = await call("GET", "/api/artifacts/resolve?ref=main&target=arm64-macos");
+  assert.equal(resMain.status, 200);
+  assert.ok(resMain.text.includes("ARTIFACT|0|main|arm64-macos|abcdef0123456789abcdef0123456789|0e3bb199|zstd|72500000|-|/api/artifacts/arm64-macos/abcdef0123456789abcdef0123456789"));
+
+  const resSha = await call("GET", "/api/artifacts/resolve?ref=0e3bb1&target=arm64-macos");
+  assert.equal(resSha.status, 200);
+  assert.ok(resSha.text.includes("|0|main|"));
+
+  const ls = await call("GET", "/api/artifacts/list");
+  assert.equal(ls.status, 200);
+  assert.ok(ls.text.includes("abcdef0123456789abcdef0123456789"));
+}
+
 // 9. Verify swappable milestone updates cached snapshot
 {
   const ms = await call(

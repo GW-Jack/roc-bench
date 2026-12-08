@@ -21,6 +21,27 @@ cd worker
 node ./test_local.mjs
 ```
 
+## Prebuilt Compiler Binaries (Cloudflare R2, \$0 egress)
+
+The Worker binds `ARCHIVE` (`roc-bench-archive` R2 bucket) with a 14-day lifecycle rule expiring `artifacts/try/` drafts while keeping `artifacts/keep/` (`main` and promoted PRs).
+
+```bash
+export ROC_BENCH_URL="https://roc-bench-coordinator.<your-subdomain>.workers.dev"
+
+# Save admin/upload tokens once (~/.config/roc-bench/credentials, mode 0600)
+./roc-bench auth set --admin "$ADMIN_TOKEN" --upload "$UPLOAD_TOKEN"
+
+# Publish a ReleaseFast main binary (zstd-compressed, 32 MiB multipart, BLAKE3-deduped)
+./roc-bench bin publish main --compiler ../roc/zig-out/bin/roc
+
+# List published binaries
+./roc-bench bin ls
+
+# Any agent or worker fetches & verifies automatically (~5s cold, <0.5s cached):
+MAIN_ROC=$(./roc-bench bin path main)
+./roc-bench repro --compiler ./zig-out/bin/roc --repo collatz_400k
+```
+
 ## Deploy to Cloudflare
 
 1. Install Wrangler & sign in:
