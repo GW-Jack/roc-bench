@@ -74,7 +74,7 @@ Benchmarking compiler PRs and community repos involves compiling and executing c
 
 When a worker receives job `(x, x_ref, p, pairs=B)`:
 1. Verify signatures of compiler binaries for `x` and `x_ref` and pinned commit hash of repo `p`.
-2. Build repo `p` with both compilers (`roc build --timings --opt=speed`) in interleaved order (`x_ref, x, x, x_ref, ...`), recording `frontend_time` and `codegen_time`.
+2. Build repo `p` with both compilers, each at its variant's opt level (`roc build --timings --opt=<level>`), in interleaved order (`x_ref, x, x, x_ref, ...`) after one untimed build of each, recording `frontend_time` and `codegen_time` as the mean log ratio over the pairs. Every phase after the frontend counts as codegen, whichever backend ran.
 3. Verify `expected_stdout_blake3` for both built executables (if mismatch → abort and upload `MISCOMPILE` alert immediately!).
 4. Run warmup iterations, then execute $B$ interleaved runtime pairs (`x_ref, x, x, x_ref, ...`), capturing wall-clock `runtime` and `peak_rss` (`getrusage` / `/usr/bin/time` / `perf_event_open` where available).
 5. Compute paired log-ratios $y_k^{(b)} = \log(M_k^{(b)}(x) / M_k^{(b)}(x_{\text{ref}}))$ and upload to coordinator.

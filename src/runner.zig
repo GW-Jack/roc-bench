@@ -5,10 +5,64 @@ const Allocator = std.mem.Allocator;
 const crypto = @import("crypto.zig");
 const manifest_mod = @import("manifest.zig");
 
+/// The `--opt` level a Roc build uses when nothing names another.
+pub const default_opt = "speed";
+
+/// The `roc build --opt` levels that produce an executable to measure.
+pub const opt_levels = [_][]const u8{ "speed", "size", "native", "dev" };
+
+pub fn isOptLevel(s: []const u8) bool {
+    for (opt_levels) |level| {
+        if (std.mem.eql(u8, s, level)) return true;
+    }
+    return false;
+}
+
+/// A Roc compiler under measurement: the binary and the `--opt` level it
+/// builds benchmarks with. Two opt levels of one binary are two subjects.
+pub const Compiler = struct {
+    bin: []const u8,
+    opt: []const u8 = default_opt,
+
+    pub fn eql(a: Compiler, b: Compiler) bool {
+        return std.mem.eql(u8, a.bin, b.bin) and std.mem.eql(u8, a.opt, b.opt);
+    }
+};
+
+/// The mean of a set of paired log ratios and how far that mean can be
+/// trusted.
+pub const LogRatios = struct {
+    n: u64 = 0,
+    sum: f64 = 0.0,
+    sum_sq: f64 = 0.0,
+
+    pub fn add(self: *LogRatios, y: f64) void {
+        self.n += 1;
+        self.sum += y;
+        self.sum_sq += y * y;
+    }
+
+    pub fn mean(self: LogRatios) f64 {
+        return if (self.n == 0) 0.0 else self.sum / @as(f64, @floatFromInt(self.n));
+    }
+
+    /// The standard error of the mean. One pair has no spread to estimate it
+    /// from, which reads as zero.
+    pub fn stdErr(self: LogRatios) f64 {
+        if (self.n < 2) return 0.0;
+        const nf: f64 = @floatFromInt(self.n);
+        const variance = @max(0.0, (self.sum_sq - self.sum * self.sum / nf) / (nf - 1.0));
+        return @sqrt(variance / nf);
+    }
+};
+
 pub const CompileTimings = struct {
     frontend_ms: f64,
     codegen_ms: f64,
     total_ms: f64,
+    /// The whole `roc build` process, timed from outside it. The phase times
+    /// above are whole milliseconds, which is coarse for a small program.
+    wall_ms: f64 = 0.0,
     compile_rss_bytes: u64 = 0,
     compile_insns: u64 = 0,
     compile_cycles: u64 = 0,
@@ -51,6 +105,19 @@ pub const PairResult = struct {
     y_branch_misses: f64 = 0.0,
     same_code: bool = false,
     stdout_blake3: [64]u8,
+    /// log(cand / ref) of the build process's wall time and of the
+    /// instructions it retired. Instructions vary far less from run to run
+    /// than time does; they are zero where the host does not count them.
+    y_ct_wall: f64 = 0.0,
+    y_ct_insns: f64 = 0.0,
+    /// Standard errors of `y_fe`, `y_cg`, `y_ct_wall` and `y_rt` over the
+    /// pairs; zero when there was one pair.
+    se_fe: f64 = 0.0,
+    se_cg: f64 = 0.0,
+    se_ct_wall: f64 = 0.0,
+    se_rt: f64 = 0.0,
+    base_ct_wall_ms: f64 = 0.0,
+    cand_ct_wall_ms: f64 = 0.0,
     base_ct_ms: f64 = 0.0,
     cand_ct_ms: f64 = 0.0,
     base_compile_rss_kb: u64 = 0,
@@ -440,20 +507,67 @@ pub fn checkCompilerBuildMode(gpa: Allocator, io: Io, roc_bin: []const u8, allow
     }
 }
 
-/// Extract integer milliseconds from a `roc build --timings` phase line like:
+/// Milliseconds from a completed `roc build --timings` row such as
 ///   `  ✓ Type Checking                                40ms, RSS 12MB - 46MB`
+///   `  ✓ LLVM Optimize + Emit                      5_655ms, RSS 158MB - 295MB`
+/// The compiler groups the digits of a duration in threes with `_`.
 pub fn parseMsFromLine(line: []const u8) ?f64 {
-    const ms_idx = std.mem.indexOf(u8, line, "ms") orelse return null;
-    if (ms_idx == 0) return null;
-    var start = ms_idx;
-    while (start > 0 and (std.ascii.isDigit(line[start - 1]) or line[start - 1] == '.')) {
-        start -= 1;
-    }
-    if (start == ms_idx) return null;
-    return std.fmt.parseFloat(f64, line[start..ms_idx]) catch null;
+    return if (findDuration(line)) |d| d.ms else null;
 }
 
-/// Parse `roc build --timings` phase breakdown into frontend_ms and codegen_ms.
+const Duration = struct {
+    ms: f64,
+    /// Where the number starts in the row.
+    start: usize,
+};
+
+/// The first `<digits>ms` in `line`. A row's name may itself contain "ms".
+fn findDuration(line: []const u8) ?Duration {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, line, from, "ms")) |ms_idx| : (from = ms_idx + 2) {
+        var start = ms_idx;
+        var value: f64 = 0.0;
+        var scale: f64 = 1.0;
+        var digits: usize = 0;
+        while (start > 0) {
+            const c = line[start - 1];
+            if (std.ascii.isDigit(c)) {
+                value += @as(f64, @floatFromInt(c - '0')) * scale;
+                scale *= 10.0;
+                digits += 1;
+            } else if (c != '_' or digits == 0) {
+                break;
+            }
+            start -= 1;
+        }
+        if (digits > 0) return .{ .ms = value, .start = start };
+    }
+    return null;
+}
+
+const phase_row_prefix = "  ✓ ";
+
+/// The phases that run before any code is generated for the program.
+const frontend_phases = [_][]const u8{
+    "Resolving Dependencies",
+    "Type Checking",
+    "Shared Lowering + Compile-Time Eval",
+};
+
+/// A row that splits up time another row already reports.
+fn isBreakdownRow(name: []const u8) bool {
+    const markers = [_][]const u8{ "Detail", "Steps", "Phases", "(summed)" };
+    for (markers) |marker| {
+        if (std.mem.indexOf(u8, name, marker) != null) return true;
+    }
+    return false;
+}
+
+/// Sum the phases `roc build --timings` reports into frontend and codegen
+/// time. Every phase after the frontend counts as codegen, whatever backend
+/// ran: LLVM, the native optimizing backend and the dev backend each report
+/// different phase names, and a list of known codegen names silently drops
+/// the ones it does not hold.
 pub fn parseRocTimings(output: []const u8, wall_ms: f64) CompileTimings {
     var fe: f64 = 0.0;
     var cg: f64 = 0.0;
@@ -461,26 +575,17 @@ pub fn parseRocTimings(output: []const u8, wall_ms: f64) CompileTimings {
 
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \r\n");
-        if (std.mem.indexOf(u8, line, "Resolving Dependencies") != null or
-            std.mem.indexOf(u8, line, "Type Checking") != null or
-            std.mem.indexOf(u8, line, "Shared Lowering + Compile-Time Eval") != null)
-        {
-            if (parseMsFromLine(line)) |ms| {
-                fe += ms;
-                saw_phase = true;
-            }
-        } else if (std.mem.indexOf(u8, line, "Specializing") != null or
-            std.mem.indexOf(u8, line, "Static Data") != null or
-            std.mem.indexOf(u8, line, "LLVM IR Generation") != null or
-            std.mem.indexOf(u8, line, "LLVM Optimize + Emit") != null or
-            std.mem.indexOf(u8, line, "Linking") != null)
-        {
-            if (parseMsFromLine(line)) |ms| {
-                cg += ms;
-                saw_phase = true;
-            }
-        }
+        const line = std.mem.trimEnd(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, line, phase_row_prefix)) continue;
+        const duration = findDuration(line) orelse continue;
+        if (duration.start < phase_row_prefix.len) continue;
+        const name = std.mem.trim(u8, line[phase_row_prefix.len..duration.start], " ");
+        if (name.len == 0 or isBreakdownRow(name)) continue;
+        saw_phase = true;
+        const is_frontend = for (frontend_phases) |phase| {
+            if (std.mem.eql(u8, name, phase)) break true;
+        } else false;
+        if (is_frontend) fe += duration.ms else cg += duration.ms;
     }
 
     if (!saw_phase) {
@@ -582,7 +687,7 @@ fn safeLogRatio(cand: u64, base: u64) f64 {
 pub fn buildRocBinary(
     gpa: Allocator,
     io: Io,
-    roc_bin: []const u8,
+    compiler: Compiler,
     repo_dir: []const u8,
     entry_rel: []const u8,
     out_bin: []const u8,
@@ -592,6 +697,8 @@ pub fn buildRocBinary(
     defer gpa.free(entry_abs);
     const out_flag = try std.fmt.allocPrint(gpa, "--output={s}", .{out_bin});
     defer gpa.free(out_flag);
+    const opt_flag = try std.fmt.allocPrint(gpa, "--opt={s}", .{compiler.opt});
+    defer gpa.free(opt_flag);
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
@@ -600,7 +707,7 @@ pub fn buildRocBinary(
     } else if (builtin.os.tag == .linux) {
         try argv.appendSlice(gpa, &.{ "/usr/bin/time", "-v" });
     }
-    try argv.appendSlice(gpa, &.{ roc_bin, "build", "--no-cache", "--opt=speed", "--timings", out_flag, entry_abs });
+    try argv.appendSlice(gpa, &.{ compiler.bin, "build", "--no-cache", opt_flag, "--timings", out_flag, entry_abs });
 
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
@@ -624,6 +731,7 @@ pub fn buildRocBinary(
     const wall_ms: f64 = @as(f64, @floatFromInt(@max(@as(i96, 1), t1.nanoseconds - t0.nanoseconds))) / 1_000_000.0;
     const timing_src = if (std.mem.indexOf(u8, res.stderr, "Type Checking") != null) res.stderr else res.stdout;
     var ct = parseRocTimings(timing_src, wall_ms);
+    ct.wall_ms = wall_ms;
     const hw = parseTimeAndHwStderr(res.stderr);
     ct.compile_rss_bytes = hw.rss_bytes;
     ct.compile_insns = hw.instructions;
@@ -731,17 +839,20 @@ pub fn runSandboxedOnce(
 fn runRocCommandTimed(
     gpa: Allocator,
     io: Io,
-    roc_bin: []const u8,
+    compiler: Compiler,
     subcmd: []const u8,
-    extra_flag: ?[]const u8,
+    /// `roc check` generates no code and takes no `--opt`.
+    with_opt: bool,
     entry_path: []const u8,
 ) !struct { ms: f64, blake3: [64]u8, summary: []u8 } {
+    const opt_flag = try std.fmt.allocPrint(gpa, "--opt={s}", .{compiler.opt});
+    defer gpa.free(opt_flag);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.append(gpa, roc_bin);
+    try argv.append(gpa, compiler.bin);
     try argv.append(gpa, subcmd);
     try argv.append(gpa, "--no-cache");
-    if (extra_flag) |ef| try argv.append(gpa, ef);
+    if (with_opt) try argv.append(gpa, opt_flag);
     try argv.append(gpa, entry_path);
 
     const t0 = Io.Clock.awake.now(io);
@@ -789,6 +900,100 @@ fn runRocCommandTimed(
     };
 }
 
+const CompilePair = struct {
+    /// Mean over the build pairs of log(cand / ref).
+    fe: LogRatios,
+    cg: LogRatios,
+    wall: LogRatios,
+    insns: LogRatios,
+    /// Mean timings of each compiler's timed builds.
+    ref: CompileTimings,
+    cand: CompileTimings,
+};
+
+/// Time `num_pairs` builds of the benchmark with each compiler, alternating
+/// which one goes first.
+///
+/// Compile time is the only signal a change that leaves the generated code
+/// alone has, so it gets the same paired, interleaved treatment as run time:
+/// one build of each is one draw from a noisy distribution, and always
+/// building the reference first gives the candidate whatever the reference's
+/// build left warm. Both compilers get one untimed build first, which warms
+/// the page cache, the dyld cache and the platform host archive for each.
+fn timeBuildsInterleaved(
+    gpa: Allocator,
+    io: Io,
+    cand: Compiler,
+    ref: Compiler,
+    repo_dir: []const u8,
+    entry_rel: []const u8,
+    cand_out: []const u8,
+    ref_out: []const u8,
+    num_pairs: u64,
+) !CompilePair {
+    _ = try buildRocBinary(gpa, io, ref, repo_dir, entry_rel, ref_out);
+    _ = try buildRocBinary(gpa, io, cand, repo_dir, entry_rel, cand_out);
+
+    const pairs = @max(@as(u64, 1), num_pairs);
+    var fe: LogRatios = .{};
+    var cg: LogRatios = .{};
+    var wall: LogRatios = .{};
+    var insns: LogRatios = .{};
+    var ref_sum: CompileTimings = .{ .frontend_ms = 0.0, .codegen_ms = 0.0, .total_ms = 0.0 };
+    var cand_sum: CompileTimings = .{ .frontend_ms = 0.0, .codegen_ms = 0.0, .total_ms = 0.0 };
+    for (0..pairs) |i| {
+        const cand_first = (i % 2) == 1;
+        var t_ref: CompileTimings = undefined;
+        var t_cand: CompileTimings = undefined;
+        if (cand_first) {
+            t_cand = try buildRocBinary(gpa, io, cand, repo_dir, entry_rel, cand_out);
+            t_ref = try buildRocBinary(gpa, io, ref, repo_dir, entry_rel, ref_out);
+        } else {
+            t_ref = try buildRocBinary(gpa, io, ref, repo_dir, entry_rel, ref_out);
+            t_cand = try buildRocBinary(gpa, io, cand, repo_dir, entry_rel, cand_out);
+        }
+
+        fe.add(@log(t_cand.frontend_ms / t_ref.frontend_ms));
+        cg.add(@log(t_cand.codegen_ms / t_ref.codegen_ms));
+        wall.add(@log(t_cand.wall_ms / t_ref.wall_ms));
+        insns.add(safeLogRatio(t_cand.compile_insns, t_ref.compile_insns));
+        addTimings(&ref_sum, t_ref);
+        addTimings(&cand_sum, t_cand);
+    }
+
+    return .{
+        .fe = fe,
+        .cg = cg,
+        .wall = wall,
+        .insns = insns,
+        .ref = meanTimings(ref_sum, pairs),
+        .cand = meanTimings(cand_sum, pairs),
+    };
+}
+
+fn addTimings(sum: *CompileTimings, t: CompileTimings) void {
+    sum.frontend_ms += t.frontend_ms;
+    sum.codegen_ms += t.codegen_ms;
+    sum.total_ms += t.total_ms;
+    sum.wall_ms += t.wall_ms;
+    sum.compile_rss_bytes += t.compile_rss_bytes;
+    sum.compile_insns += t.compile_insns;
+    sum.compile_cycles += t.compile_cycles;
+}
+
+fn meanTimings(sum: CompileTimings, n: u64) CompileTimings {
+    const nf: f64 = @floatFromInt(n);
+    return .{
+        .frontend_ms = sum.frontend_ms / nf,
+        .codegen_ms = sum.codegen_ms / nf,
+        .total_ms = sum.total_ms / nf,
+        .wall_ms = sum.wall_ms / nf,
+        .compile_rss_bytes = sum.compile_rss_bytes / n,
+        .compile_insns = sum.compile_insns / n,
+        .compile_cycles = sum.compile_cycles / n,
+    };
+}
+
 /// Run an interleaved paired A/B benchmark of two Roc compilers (cand vs ref) on a repo.
 /// Dispatches cleanly by `m.mode` ("app" | "test" | "check").
 /// When `skip_runtime_if_same_code` is true (A/B PR comparison) and the emitted `.text`
@@ -797,8 +1002,8 @@ fn runRocCommandTimed(
 pub fn runInterleavedRocPair(
     gpa: Allocator,
     io: Io,
-    cand_roc_bin: []const u8,
-    ref_roc_bin: []const u8,
+    cand: Compiler,
+    ref: Compiler,
     repo_dir: []const u8,
     m: manifest_mod.Manifest,
     num_pairs: u64,
@@ -812,9 +1017,9 @@ pub fn runInterleavedRocPair(
         const entry_abs = try std.fs.path.join(gpa, &.{ repo_dir, m.roc_entry });
         defer gpa.free(entry_abs);
         const subcmd: []const u8 = if (is_test) "test" else "check";
-        const extra_flag: ?[]const u8 = if (is_test) "--opt=speed" else null;
 
         var sum_log: f64 = 0.0;
+        var whole: LogRatios = .{};
         var sum_ref: f64 = 0.0;
         var sum_cand: f64 = 0.0;
         var expected_hash: [64]u8 = undefined;
@@ -822,10 +1027,10 @@ pub fn runInterleavedRocPair(
 
         for (0..pairs) |i| {
             const first_cand = (i % 2) == 1;
-            const r1 = if (!first_cand) try runRocCommandTimed(gpa, io, ref_roc_bin, subcmd, extra_flag, entry_abs) else undefined;
-            const rc = try runRocCommandTimed(gpa, io, cand_roc_bin, subcmd, extra_flag, entry_abs);
+            const r1 = if (!first_cand) try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs) else undefined;
+            const rc = try runRocCommandTimed(gpa, io, cand, subcmd, is_test, entry_abs);
             defer gpa.free(rc.summary);
-            const rr = if (first_cand) try runRocCommandTimed(gpa, io, ref_roc_bin, subcmd, extra_flag, entry_abs) else r1;
+            const rr = if (first_cand) try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs) else r1;
             defer gpa.free(rr.summary);
 
             if (!std.mem.eql(u8, &rr.blake3, &rc.blake3)) return error.Miscompile;
@@ -835,6 +1040,7 @@ pub fn runInterleavedRocPair(
                 return error.NonDeterministicOutput;
             }
             sum_log += @log(rc.ms / rr.ms);
+            whole.add(@log(rc.ms / rr.ms));
             sum_ref += rr.ms;
             sum_cand += rc.ms;
         }
@@ -844,6 +1050,8 @@ pub fn runInterleavedRocPair(
             .y_fe = if (is_test) mean_log * 0.5 else mean_log,
             .y_cg = if (is_test) mean_log * 0.5 else 0.0,
             .y_rt = if (is_test) mean_log else 0.0,
+            .se_rt = if (is_test) whole.stdErr() else 0.0,
+            .se_fe = if (is_test) 0.0 else whole.stdErr(),
             .y_rss = 0.0,
             .y_text = 0.0,
             .same_code = !is_test,
@@ -861,11 +1069,9 @@ pub fn runInterleavedRocPair(
     const cand_out = try std.fs.path.join(gpa, &.{ scratch_dir, "bench_cand" });
     defer gpa.free(cand_out);
 
-    // 1 untimed warmup build warms OS page cache, dyld cache, and platform libhost.a
-    // so cold-filesystem latency does not bias ct_ref vs ct_cand (or A/A calibration).
-    _ = try buildRocBinary(gpa, io, ref_roc_bin, repo_dir, m.roc_entry, ref_out);
-    const ct_ref = try buildRocBinary(gpa, io, ref_roc_bin, repo_dir, m.roc_entry, ref_out);
-    const ct_cand = try buildRocBinary(gpa, io, cand_roc_bin, repo_dir, m.roc_entry, cand_out);
+    const ct = try timeBuildsInterleaved(gpa, io, cand, ref, repo_dir, m.roc_entry, cand_out, ref_out, num_pairs);
+    const ct_ref = ct.ref;
+    const ct_cand = ct.cand;
 
     const ref_code = try inspectCodeSection(gpa, io, ref_out);
     const cand_code = try inspectCodeSection(gpa, io, cand_out);
@@ -878,8 +1084,15 @@ pub fn runInterleavedRocPair(
     // proves runtime & RSS deltas are zero — skip runtime execution completely.
     if (skip_runtime_if_same_code and same_code) {
         return .{
-            .y_fe = @log(ct_cand.frontend_ms / ct_ref.frontend_ms),
-            .y_cg = @log(ct_cand.codegen_ms / ct_ref.codegen_ms),
+            .y_fe = ct.fe.mean(),
+            .y_cg = ct.cg.mean(),
+            .y_ct_wall = ct.wall.mean(),
+            .y_ct_insns = ct.insns.mean(),
+            .se_fe = ct.fe.stdErr(),
+            .se_cg = ct.cg.stdErr(),
+            .se_ct_wall = ct.wall.stdErr(),
+            .base_ct_wall_ms = ct_ref.wall_ms,
+            .cand_ct_wall_ms = ct_cand.wall_ms,
             .y_rt = 0.0,
             .y_rss = 0.0,
             .y_text = 0.0,
@@ -935,6 +1148,7 @@ pub fn runInterleavedRocPair(
     }
 
     var sum_log_rt: f64 = 0.0;
+    var rt: LogRatios = .{};
     var sum_log_rss: f64 = 0.0;
     var sum_log_allocs: f64 = 0.0;
     var sum_log_alloc_bytes: f64 = 0.0;
@@ -974,6 +1188,7 @@ pub fn runInterleavedRocPair(
         const rss_cand: f64 = @floatFromInt(@max(@as(u64, 1), m_cand.peak_rss_bytes));
 
         sum_log_rt += @log(rt_cand / rt_ref);
+        rt.add(@log(rt_cand / rt_ref));
         sum_log_rss += @log(rss_cand / rss_ref);
         sum_log_allocs += safeLogRatio(m_cand.alloc_count, m_ref_final.alloc_count);
         sum_log_alloc_bytes += safeLogRatio(m_cand.alloc_bytes, m_ref_final.alloc_bytes);
@@ -998,8 +1213,16 @@ pub fn runInterleavedRocPair(
 
     const pf: f64 = @floatFromInt(pairs);
     return .{
-        .y_fe = @log(ct_cand.frontend_ms / ct_ref.frontend_ms),
-        .y_cg = @log(ct_cand.codegen_ms / ct_ref.codegen_ms),
+        .y_fe = ct.fe.mean(),
+        .y_cg = ct.cg.mean(),
+        .y_ct_wall = ct.wall.mean(),
+        .y_ct_insns = ct.insns.mean(),
+        .se_fe = ct.fe.stdErr(),
+        .se_cg = ct.cg.stdErr(),
+        .se_ct_wall = ct.wall.stdErr(),
+        .se_rt = rt.stdErr(),
+        .base_ct_wall_ms = ct_ref.wall_ms,
+        .cand_ct_wall_ms = ct_cand.wall_ms,
         .y_rt = sum_log_rt / pf,
         .y_rss = sum_log_rss / pf,
         .y_text = y_text,
@@ -1038,12 +1261,12 @@ pub fn runInterleavedRocPair(
     };
 }
 
-/// Run an interleaved paired benchmark comparing Roc (`--opt=speed`) directly against
+/// Run an interleaved paired benchmark comparing a Roc compiler directly against
 /// a C baseline (`IdiomaticC` or `TunedC`). Returns log(Roc / C).
 pub fn runInterleavedVsCBaseline(
     gpa: Allocator,
     io: Io,
-    roc_bin: []const u8,
+    roc: Compiler,
     repo_dir: []const u8,
     m: manifest_mod.Manifest,
     cb: manifest_mod.CBaseline,
@@ -1055,7 +1278,7 @@ pub fn runInterleavedVsCBaseline(
     const roc_out = try std.fs.path.join(gpa, &.{ scratch_dir, "bench_roc_vsc" });
     defer gpa.free(roc_out);
 
-    const ct_roc = try buildRocBinary(gpa, io, roc_bin, repo_dir, m.roc_entry, roc_out);
+    const ct_roc = try buildRocBinary(gpa, io, roc, repo_dir, m.roc_entry, roc_out);
     const c_bin = try buildCBaseline(gpa, io, repo_dir, cb);
     defer gpa.free(c_bin);
 
@@ -1200,14 +1423,14 @@ pub fn runInterleavedVsCBaseline(
 pub fn runInterleavedVsC(
     gpa: Allocator,
     io: Io,
-    roc_bin: []const u8,
+    roc: Compiler,
     repo_dir: []const u8,
     m: manifest_mod.Manifest,
     num_pairs: u64,
     scratch_dir: []const u8,
 ) !PairResult {
     const cb = m.c_baseline orelse return error.NoCBaseline;
-    return runInterleavedVsCBaseline(gpa, io, roc_bin, repo_dir, m, cb, num_pairs, scratch_dir);
+    return runInterleavedVsCBaseline(gpa, io, roc, repo_dir, m, cb, num_pairs, scratch_dir);
 }
 
 test "parseRocTimings extracts frontend and codegen phases cleanly" {
@@ -1225,6 +1448,77 @@ test "parseRocTimings extracts frontend and codegen phases cleanly" {
     const t = parseRocTimings(sample, 220.0);
     try testing.expectApproxEqAbs(@as(f64, 118.0), t.frontend_ms, 0.01);
     try testing.expectApproxEqAbs(@as(f64, 102.0), t.codegen_ms, 0.01);
+}
+
+test "parseRocTimings reads grouped digits and skips breakdown rows" {
+    const testing = std.testing;
+    const sample =
+        \\roc build                                       10.7s, peak RSS 846MB
+        \\  ✓ Resolving Dependencies                        3ms, RSS 7MB - 8MB
+        \\  ✓ Type Checking                                46ms, RSS 8MB - 846MB
+        \\      Parsing (summed)                            4ms
+        \\  ✓ Checked Publication Detail                   48ms
+        \\  ✓ Shared Lowering + Compile-Time Eval       4_769ms, RSS 36MB - 138MB
+        \\      Static Data                                 0ms
+        \\  ✓ Shared Monotype Lowering Detail              38ms, RSS 36MB - 138MB
+        \\  ✓ Specializing                                190ms, RSS 138MB - 246MB
+        \\  ✓ LIR Pass Phases                             117ms
+        \\  ✓ LIR Pass Steps                              117ms
+        \\  ✓ Static Data                                   0ms, RSS 156MB
+        \\  ✓ LLVM IR Generation                           46ms, RSS 156MB - 163MB
+        \\  ✓ LLVM Optimize + Emit                      5_655ms, RSS 158MB - 295MB
+        \\  ✓ Linking                                      14ms, RSS 203MB - 209MB
+        \\  Slowest Module Check and Publication
+    ;
+    const t = parseRocTimings(sample, 10700.0);
+    try testing.expectApproxEqAbs(@as(f64, 4818.0), t.frontend_ms, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 5905.0), t.codegen_ms, 0.01);
+}
+
+test "parseRocTimings counts the native backend's phases as codegen" {
+    const testing = std.testing;
+    const sample =
+        \\  ✓ Resolving Dependencies                        0ms, RSS 7MB - 8MB
+        \\  ✓ Type Checking                                26ms, RSS 8MB - 849MB
+        \\  ✓ Shared Lowering + Compile-Time Eval       5_025ms, RSS 35MB - 138MB
+        \\  ✓ Specializing                                480ms, RSS 137MB - 254MB
+        \\  ✓ Post-ARC Steps                                3ms
+        \\  ✓ Static Data                                   0ms, RSS 137MB
+        \\  ✓ arm64 Backend                                44ms, RSS 137MB - 152MB
+        \\  ✓ Object Materialization                        1ms, RSS 151MB
+        \\  ✓ Preparing Link Inputs                         1ms, RSS 151MB
+        \\  ✓ Linking                                       9ms, RSS 151MB
+    ;
+    const t = parseRocTimings(sample, 5600.0);
+    try testing.expectApproxEqAbs(@as(f64, 5051.0), t.frontend_ms, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 535.0), t.codegen_ms, 0.01);
+}
+
+test "parseMsFromLine ignores an ms inside the row name" {
+    const testing = std.testing;
+    try testing.expectApproxEqAbs(@as(f64, 1234567.0), parseMsFromLine("  ✓ Platforms  1_234_567ms").?, 0.01);
+    try testing.expect(parseMsFromLine("  Frontend checking work") == null);
+}
+
+test "LogRatios gives the mean and its standard error" {
+    const testing = std.testing;
+    var r: LogRatios = .{};
+    try testing.expectEqual(@as(f64, 0.0), r.stdErr());
+    r.add(0.1);
+    try testing.expectEqual(@as(f64, 0.0), r.stdErr());
+    r.add(0.3);
+    r.add(0.2);
+    try testing.expectApproxEqAbs(@as(f64, 0.2), r.mean(), 1e-12);
+    // Sample standard deviation 0.1 over three pairs.
+    try testing.expectApproxEqAbs(@as(f64, 0.1 / @sqrt(3.0)), r.stdErr(), 1e-12);
+}
+
+test "isOptLevel accepts the levels that build an executable" {
+    const testing = std.testing;
+    try testing.expect(isOptLevel("native"));
+    try testing.expect(isOptLevel(default_opt));
+    try testing.expect(!isOptLevel("interpreter"));
+    try testing.expect(!isOptLevel("fast"));
 }
 
 test "compareOutputs handles exact and explicit float tolerance" {

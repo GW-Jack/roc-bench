@@ -10,11 +10,16 @@ const coordinator = @import("coordinator.zig");
 const client = @import("client.zig");
 const artifacts = @import("artifacts.zig");
 const pass_audit = @import("pass_audit.zig");
+const round = @import("round.zig");
 
 const GlobalOpts = struct {
     url: ?[]const u8 = null,
     data_dir: []const u8 = "data",
+    /// Whether `--data-dir` was given, as opposed to left at its default.
+    data_dir_explicit: bool = false,
     roc_bin: []const u8 = "../roc/zig-out/bin/roc",
+    /// The opt level the compiler this command names builds benchmarks with.
+    opt: []const u8 = runner.default_opt,
     engine_bin: []const u8 = ".cache/roc-bench-engine",
     web_dir: []const u8 = "web",
     allow_debug_compiler: bool = false,
@@ -39,16 +44,22 @@ fn printHelp(io: Io) void {
         \\  --url <http://host:port>   Coordinator URL (or set ROC_BENCH_URL)
         \\  --data-dir <dir>           Local state directory [default: data]
         \\  --roc-bin <path>           Path to ReleaseFast roc binary [default: ../roc/zig-out/bin/roc]
+        \\  --opt <level>              Opt level the named compiler builds benchmarks with:
+        \\                             speed | size | native | dev [default: speed]
         \\  --engine-bin <path>        Path to compiled pure-Roc engine [default: .cache/roc-bench-engine]
         \\  --allow-debug-compiler     Permit Debug roc compiler (correctness testing only)
         \\
         \\COMMANDS:
         \\  coordinator start [--port 8787] [--host 127.0.0.1]
         \\  gaps                                     Active milestone progress & highest-payoff gaps
+        \\  round [name] [--compiler PATH] [--base PATH] [--base-opt LEVEL] [--suite S | --repo R] [--filter Q] [--pairs 3]
+        \\        [--no-aa] [--no-c] [--keep-scratch]  Measure a compiler against a base on this machine, start to finish
         \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--local-only] [--wait]
+        \\                                           Register a compiler for the fleet's workers to measure
         \\  pr list | pr eval <name> [--compiler PATH] [--scope monotone|boundary|auto] | pr approve <id> | pr status <id>
         \\  compose <idA> <idB> [--compiler PATH]    Register or project PR composition
         \\  repro <ref> --repo <name|dir> [--pairs 3]  Auto-download verified binaries & run paired A/B (never rebuild main!)
+        \\  repro --repo <name|dir> --compiler PATH --ref-compiler PATH [--ref-opt LEVEL]  The same for two local compilers
         \\  bin path <main|id|name|sha> [--target T] Fetch cached ReleaseFast binary into ~/.cache/roc-bench/bin & print path
         \\  bin publish <main|id> --compiler PATH    Upload compressed ReleaseFast binary to R2 & attach to variant
         \\  bin ls [ref] | bin gc [--keep-gb 5]      List published prebuilt binaries / prune local cache
@@ -65,10 +76,14 @@ fn printHelp(io: Io) void {
         \\  suite verify [--root benchmarks] [--suite S] [--filter Q] [--pairs 2]
         \\  suite submit [--root benchmarks] [--suite S] [--filter Q]
         \\  worker init [--name N] [--trust public-signed|self-only|all-cloud-sandbox] [--owner U]
-        \\  worker start [--worker-id ID] [--once | --max-jobs N] [--pairs 3] [--private-repo-dir DIR]
+        \\  worker start [--worker-id ID] [--once | --max-jobs N] [--pairs 3] [--private-repo-dir DIR] [--keep-scratch]
         \\  worker status                            Show fleet workers, noise grades & Information Gain
         \\  milestone set <id> <title> <target_x_c>  Swap active community milestone
         \\  export-snapshot | update-site            Emit bespoke snapshot for read-only website
+        \\
+        \\TIP (AGENTS): To evaluate a compiler you built, run one command:
+        \\  roc-bench round my-change --compiler <cand roc> --base <base roc> [--opt native]
+        \\  It needs no coordinator or worker, covers every benchmark once, and prints the verdict.
         \\
         \\TIP (AGENTS): Prebuilt ReleaseFast binaries for `main` and PRs are cached in R2.
         \\  `repro`, `worker start`, and `bin path <ref>` download & verify them automatically (~3s).
@@ -84,6 +99,69 @@ fn findFlagValue(args: []const []const u8, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, a, name) and i + 1 < args.len) return args[i + 1];
     }
     return null;
+}
+
+/// Every value given for `name`, which may be repeated and may hold a
+/// comma-separated list each time.
+fn collectFlagValues(gpa: Allocator, args: []const []const u8, name: []const u8) !std.ArrayList([]const u8) {
+    var values: std.ArrayList([]const u8) = .empty;
+    errdefer values.deinit(gpa);
+    for (args, 0..) |a, i| {
+        if (!std.mem.eql(u8, a, name) or i + 1 >= args.len) continue;
+        var it = std.mem.splitScalar(u8, args[i + 1], ',');
+        while (it.next()) |v| {
+            if (v.len > 0) try values.append(gpa, v);
+        }
+    }
+    return values;
+}
+
+/// The first argument that is neither a flag nor the value of one of
+/// `value_flags`, wherever it stands among the flags.
+fn firstPositional(args: []const []const u8, value_flags: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!std.mem.startsWith(u8, a, "-")) return a;
+        for (value_flags) |vf| {
+            if (std.mem.eql(u8, a, vf)) {
+                i += 1;
+                break;
+            }
+        }
+    }
+    return null;
+}
+
+/// Whether the coordinator at `url` records each variant's opt level and
+/// hands it to its workers.
+fn coordinatorRecordsOpt(gpa: Allocator, io: Io, url: []const u8) bool {
+    var resp = client.getText(gpa, io, url, "/api/health") catch return false;
+    defer resp.deinit(gpa);
+    return std.mem.indexOf(u8, resp.body, coordinator.opt_capability) != null;
+}
+
+/// Registering a variant at another opt level than speed with a coordinator
+/// that does not record opt levels would have every worker measure it at
+/// speed and report that as the answer. Says so and returns true if this
+/// command must stop.
+fn optUnsupportedByCoordinator(gpa: Allocator, io: Io, opts: GlobalOpts) bool {
+    const url = opts.url orelse return false;
+    if (std.mem.eql(u8, opts.opt, runner.default_opt)) return false;
+    if (coordinatorRecordsOpt(gpa, io, url)) return false;
+    writeStderr(io, "error: this coordinator does not record opt levels, so its workers would build this variant at --opt=speed.\nMeasure another opt level locally with `roc-bench round`.\n");
+    return true;
+}
+
+fn rejectDebugCompiler(gpa: Allocator, io: Io, compiler: []const u8, allow_debug: bool) !bool {
+    runner.checkCompilerBuildMode(gpa, io, compiler, allow_debug) catch |err| {
+        if (err != error.DebugCompilerRejected) return err;
+        const msg = try std.fmt.allocPrint(gpa, "error: {s} is a Debug roc compiler; its timings say nothing about a release compiler.\nBuild with ReleaseFast, or pass --allow-debug-compiler for correctness testing.\n", .{compiler});
+        defer gpa.free(msg);
+        writeStderr(io, msg);
+        return true;
+    };
+    return false;
 }
 
 fn hasFlag(args: []const []const u8, name: []const u8) bool {
@@ -153,7 +231,7 @@ fn queryEngine(
         const resp = try client.postText(gpa, io, url, "/api/query", payload);
         return .{ .output = resp.body, .exit_code = resp.exit_code };
     } else {
-        var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+        var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
         defer store.deinit();
         return engine_bridge.runEngine(gpa, io, opts.engine_bin, &store, cmd, arg1, arg2);
     }
@@ -187,7 +265,13 @@ pub fn main(init: std.process.Init) !u8 {
             i += 1;
         } else if (std.mem.eql(u8, a, "--data-dir") and i + 1 < raw_args.items.len) {
             opts.data_dir = raw_args.items[i + 1];
+            opts.data_dir_explicit = true;
             i += 1;
+        } else if (std.mem.eql(u8, a, "--opt") and i + 1 < raw_args.items.len) {
+            opts.opt = raw_args.items[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, a, "--opt=")) {
+            opts.opt = a["--opt=".len..];
         } else if (std.mem.eql(u8, a, "--roc-bin") and i + 1 < raw_args.items.len) {
             opts.roc_bin = raw_args.items[i + 1];
             i += 1;
@@ -202,6 +286,13 @@ pub fn main(init: std.process.Init) !u8 {
         } else {
             try cmd_args.append(gpa, a);
         }
+    }
+
+    if (!runner.isOptLevel(opts.opt)) {
+        const msg = try std.fmt.allocPrint(gpa, "error: unknown --opt level '{s}'. A benchmark is built with one of: speed, size, native, dev.\n", .{opts.opt});
+        defer gpa.free(msg);
+        writeStderr(io, msg);
+        return 1;
     }
 
     if (cmd_args.items.len == 0) {
@@ -231,6 +322,7 @@ pub fn main(init: std.process.Init) !u8 {
             .engine_bin = opts.engine_bin,
             .web_dir = opts.web_dir,
             .default_roc_bin = opts.roc_bin,
+            .default_opt = opts.opt,
         });
         return 0;
     }
@@ -306,7 +398,7 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
                 try store.setMilestone(io, id, title, ratio);
                 writeStdout(io, "OK|milestone updated\n");
@@ -349,6 +441,10 @@ pub fn main(init: std.process.Init) !u8 {
             }
             var resp = try client.getText(gpa, io, url, q.writer.buffered());
             defer resp.deinit(gpa);
+            if (resp.status == .not_found) {
+                writeStderr(io, "error: this coordinator keeps no pass audits; only the hosted one does.\nRead the audits `roc-bench pass-audit` wrote locally by leaving out --url.\n");
+                return 1;
+            }
             if (resp.status != .ok) {
                 writeStderr(io, resp.body);
                 return 1;
@@ -387,6 +483,13 @@ pub fn main(init: std.process.Init) !u8 {
         const pass_filter = findFlagValue(rest, "--pass");
         const substr_filter = findFlagValue(rest, "--filter");
         const pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "2", 10) catch 2;
+
+        if (!std.mem.eql(u8, opts.opt, runner.default_opt)) {
+            // An audit record does not say which opt level it was measured at,
+            // and its verdicts are about what LLVM makes of a pass's output.
+            writeStderr(io, "error: pass-audit measures --opt=speed only.\n");
+            return 1;
+        }
 
         runner.checkCompilerBuildMode(gpa, io, compiler, opts.allow_debug_compiler) catch |err| {
             if (err == error.DebugCompilerRejected) {
@@ -726,12 +829,112 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // -------------------------------------------------------------------------
+    // ROUND (One Local Optimization Round: Candidate vs Base, Every Benchmark Once)
+    // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "round")) {
+        const round_value_flags = [_][]const u8{ "--compiler", "--base", "--base-opt", "--suite", "--repo", "--filter", "--root", "--pairs", "--author", "--scope" };
+        const name = firstPositional(rest, &round_value_flags) orelse "round";
+        const cand: runner.Compiler = .{ .bin = findFlagValue(rest, "--compiler") orelse opts.roc_bin, .opt = opts.opt };
+        const base: runner.Compiler = .{
+            .bin = findFlagValue(rest, "--base") orelse cand.bin,
+            .opt = findFlagValue(rest, "--base-opt") orelse opts.opt,
+        };
+        if (!runner.isOptLevel(base.opt)) {
+            writeStderr(io, "error: unknown --base-opt level. A benchmark is built with one of: speed, size, native, dev.\n");
+            return 1;
+        }
+        if (try rejectDebugCompiler(gpa, io, cand.bin, opts.allow_debug_compiler)) return 1;
+        if (try rejectDebugCompiler(gpa, io, base.bin, opts.allow_debug_compiler)) return 1;
+
+        const root = findFlagValue(rest, "--root") orelse "benchmarks";
+        const substr_filter = findFlagValue(rest, "--filter");
+        var repo_args = try collectFlagValues(gpa, rest, "--repo");
+        defer repo_args.deinit(gpa);
+        var suite_args = try collectFlagValues(gpa, rest, "--suite");
+        defer suite_args.deinit(gpa);
+        if (repo_args.items.len == 0 and suite_args.items.len == 0) try suite_args.append(gpa, "beat-c");
+
+        var bench_dirs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (bench_dirs.items) |d| gpa.free(d);
+            bench_dirs.deinit(gpa);
+        }
+        {
+            const all_dirs = try discoverBenchDirs(gpa, io, root);
+            defer {
+                for (all_dirs) |d| gpa.free(d);
+                gpa.free(all_dirs);
+            }
+            for (all_dirs) |d| {
+                var bm = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                defer bm.deinit(gpa);
+                const named = for (repo_args.items) |ra| {
+                    if (std.mem.eql(u8, bm.name, ra)) break true;
+                } else false;
+                const in_suite = for (suite_args.items) |sa| {
+                    if (manifestMatchesFilter(bm, sa, substr_filter)) break true;
+                } else false;
+                if (named or in_suite) try bench_dirs.append(gpa, try gpa.dupe(u8, d));
+            }
+            // A --repo that names a directory holding a manifest, wherever it is.
+            for (repo_args.items) |ra| {
+                const probe = try std.fs.path.join(gpa, &.{ ra, "roc-bench.roc" });
+                defer gpa.free(probe);
+                Io.Dir.cwd().access(io, probe, .{}) catch continue;
+                const already = for (bench_dirs.items) |d| {
+                    if (std.mem.eql(u8, d, ra)) break true;
+                } else false;
+                if (!already) try bench_dirs.append(gpa, try gpa.dupe(u8, ra));
+            }
+        }
+        if (bench_dirs.items.len == 0) {
+            writeStderr(io, "error: no benchmark matches. List them with `roc-bench suite list`.\n");
+            return 1;
+        }
+
+        // Without --data-dir, a round's store is the one for its base: the
+        // base's noise calibration and C anchors are measured once and every
+        // later candidate against that base reuses them.
+        const store_dir = if (opts.data_dir_explicit)
+            try gpa.dupe(u8, opts.data_dir)
+        else blk: {
+            const base_hash = crypto.blake3FileHex(gpa, io, base.bin) catch {
+                const msg = try std.fmt.allocPrint(gpa, "error: cannot read the base compiler {s}\n", .{base.bin});
+                defer gpa.free(msg);
+                writeStderr(io, msg);
+                return 1;
+            };
+            const leaf = try std.fmt.allocPrint(gpa, "{s}-{s}", .{ base_hash[0..12], base.opt });
+            defer gpa.free(leaf);
+            break :blk try std.fs.path.join(gpa, &.{ opts.data_dir, "rounds", leaf });
+        };
+        defer gpa.free(store_dir);
+
+        return round.run(gpa, io, .{
+            .name = name,
+            .cand = cand,
+            .base = base,
+            .author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev"),
+            .scope = findFlagValue(rest, "--scope") orelse runner.detectCompilerScope(gpa, io, cand.bin),
+            .store_dir = store_dir,
+            .engine_bin = opts.engine_bin,
+            .bench_dirs = bench_dirs.items,
+            .pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "3", 10) catch 3,
+            .with_aa = !hasFlag(rest, "--no-aa"),
+            .with_c = !hasFlag(rest, "--no-c"),
+            .keep_scratch = hasFlag(rest, "--keep-scratch"),
+        });
+    }
+
+    // -------------------------------------------------------------------------
     // TRY (Unmerged Local Commit -> Tier-1 Cloud / Self-Only)
     // -------------------------------------------------------------------------
     if (std.mem.eql(u8, cmd, "try")) {
-        const name = if (rest.len > 0 and !std.mem.startsWith(u8, rest[0], "-")) rest[0] else "try-local";
+        const try_value_flags = [_][]const u8{ "--compiler", "--author", "--scope", "--target", "--token", "--git-sha" };
+        const name = firstPositional(rest, &try_value_flags) orelse "try-local";
         const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
         const author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev");
+        if (optUnsupportedByCoordinator(gpa, io, opts)) return 1;
         const scope = if (hasFlag(rest, "--cross-arch"))
             "boundary"
         else if (findFlagValue(rest, "--scope")) |s|
@@ -750,8 +953,8 @@ pub fn main(init: std.process.Init) !u8 {
         const bin_hash = crypto.blake3FileHex(gpa, io, compiler) catch @as([64]u8, @splat('0'));
         const payload = try std.fmt.allocPrint(
             gpa,
-            "VARIANT|{s}|try|tier1|-|{s}|{s}|{s}|-|{s}\n",
-            .{ name, author, compiler, &bin_hash, scope },
+            "VARIANT|{s}|try|tier1|-|{s}|{s}|{s}|-|{s}|{s}\n",
+            .{ name, author, compiler, &bin_hash, scope, opts.opt },
         );
         defer gpa.free(payload);
 
@@ -802,17 +1005,17 @@ pub fn main(init: std.process.Init) !u8 {
                 }
             }
         } else {
-            var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+            var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
             defer store.deinit();
-            const vid = try store.addVariant(io, name, "try", "tier1", "-", author, compiler, &bin_hash, "-", scope);
+            const vid = try store.addVariant(io, name, "try", "tier1", "-", author, compiler, &bin_hash, "-", scope, opts.opt);
             vid_str = try std.fmt.allocPrint(gpa, "{d}", .{vid});
         }
         defer gpa.free(vid_str);
 
         const out = try std.fmt.allocPrint(
             gpa,
-            "SUBMITTED TRY: id={s}  name={s}  scope={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\nARTIFACT:      {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
-            .{ vid_str, name, scope, &bin_hash, uploaded_note, vid_str },
+            "SUBMITTED TRY: id={s}  name={s}  opt={s}  scope={s}  trust=tier1 (cloud-sandbox + self-only workers)\nBINARY BLAKE3: {s}\nARTIFACT:      {s}\n\nnext:\n  roc-bench worker start --once\n  roc-bench pr status {s}\n",
+            .{ vid_str, name, opts.opt, scope, &bin_hash, uploaded_note, vid_str },
         );
         defer gpa.free(out);
         writeStdout(io, out);
@@ -821,6 +1024,10 @@ pub fn main(init: std.process.Init) !u8 {
             var er = try queryEngine(gpa, io, opts, "pr-status", vid_str, "1");
             defer er.deinit(gpa);
             writeStdout(io, er.output);
+            if (er.exit_code == 2) {
+                // `try` registers the variant and measures nothing itself.
+                writeStdout(io, "\nNothing measures this variant until a worker takes its jobs (`roc-bench worker start`).\nTo measure a compiler on this machine in one command, run `roc-bench round`.\n");
+            }
             return er.exit_code;
         }
         return 0;
@@ -854,6 +1061,7 @@ pub fn main(init: std.process.Init) !u8 {
             else
                 runner.detectCompilerScope(gpa, io, compiler);
             const bin_hash = crypto.blake3FileHex(gpa, io, compiler) catch @as([64]u8, @splat('0'));
+            if (optUnsupportedByCoordinator(gpa, io, opts)) return 1;
 
             // Sign binary digest if approved
             var sig_str: []u8 = try gpa.dupe(u8, "-");
@@ -867,8 +1075,8 @@ pub fn main(init: std.process.Init) !u8 {
 
             const payload = try std.fmt.allocPrint(
                 gpa,
-                "VARIANT|{s}|pr|{s}|-|{s}|{s}|{s}|{s}|{s}\n",
-                .{ name, trust, author, compiler, &bin_hash, sig_str, scope },
+                "VARIANT|{s}|pr|{s}|-|{s}|{s}|{s}|{s}|{s}|{s}\n",
+                .{ name, trust, author, compiler, &bin_hash, sig_str, scope, opts.opt },
             );
             defer gpa.free(payload);
 
@@ -890,9 +1098,9 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
-                const vid = try store.addVariant(io, name, "pr", trust, "-", author, compiler, &bin_hash, sig_str, scope);
+                const vid = try store.addVariant(io, name, "pr", trust, "-", author, compiler, &bin_hash, sig_str, scope, opts.opt);
                 const m = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
                 defer gpa.free(m);
                 writeStdout(io, m);
@@ -912,7 +1120,7 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
                 const vid = std.fmt.parseInt(u64, vid_s, 10) catch 0;
                 const ok = try store.approveVariant(io, vid, &sig);
@@ -937,7 +1145,8 @@ pub fn main(init: std.process.Init) !u8 {
             const parents = try std.fmt.allocPrint(gpa, "{s},{s}", .{ a_id, b_id });
             defer gpa.free(parents);
             const bin_hash = crypto.blake3FileHex(gpa, io, comp_bin) catch @as([64]u8, @splat('0'));
-            const payload = try std.fmt.allocPrint(gpa, "VARIANT|{s}|comp|tier2|{s}|roc|{s}|{s}|-|boundary\n", .{ cname, parents, comp_bin, &bin_hash });
+            if (optUnsupportedByCoordinator(gpa, io, opts)) return 1;
+            const payload = try std.fmt.allocPrint(gpa, "VARIANT|{s}|comp|tier2|{s}|roc|{s}|{s}|-|boundary|{s}\n", .{ cname, parents, comp_bin, &bin_hash, opts.opt });
             defer gpa.free(payload);
             if (opts.url) |url| {
                 var resp = try client.postText(gpa, io, url, "/api/variants/register", payload);
@@ -956,9 +1165,9 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
-                const vid = try store.addVariant(io, cname, "comp", "tier2", parents, "roc", comp_bin, &bin_hash, "-", "boundary");
+                const vid = try store.addVariant(io, cname, "comp", "tier2", parents, "roc", comp_bin, &bin_hash, "-", "boundary", opts.opt);
                 const m = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
                 defer gpa.free(m);
                 writeStdout(io, m);
@@ -1016,8 +1225,19 @@ pub fn main(init: std.process.Init) !u8 {
         var owned_vname: ?[]u8 = null;
         defer if (owned_vname) |p| gpa.free(p);
 
+        var owned_cand_opt: ?[]u8 = null;
+        defer if (owned_cand_opt) |p| gpa.free(p);
+        var owned_ref_opt: ?[]u8 = null;
+        defer if (owned_ref_opt) |p| gpa.free(p);
+
         var cand_bin: []const u8 = opts.roc_bin;
         var ref_bin: []const u8 = opts.roc_bin;
+        var cand_opt: []const u8 = opts.opt;
+        var ref_opt: []const u8 = findFlagValue(rest, "--ref-opt") orelse opts.opt;
+        if (!runner.isOptLevel(ref_opt)) {
+            writeStderr(io, "error: unknown --ref-opt level. A benchmark is built with one of: speed, size, native, dev.\n");
+            return 1;
+        }
         var vlabel: []const u8 = "custom";
 
         const explicit_ref = findFlagValue(rest, "--ref-compiler");
@@ -1041,7 +1261,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (ref_arg) |arg| {
             if (opts.url) |url| {
                 var res = artifacts.resolveAndFetch(gpa, io, init.environ_map, url, arg, null) catch |err| {
-                    const em = try std.fmt.allocPrint(gpa, "error: could not fetch prebuilt binary for '{s}': {s}\n", .{ arg, @errorName(err) });
+                    const em = try std.fmt.allocPrint(gpa, "error: could not fetch prebuilt binary for '{s}': {s}\nA variant registered with --local-only has no uploaded binary. Name the two compilers yourself:\n  roc-bench repro --repo <name> --compiler <candidate roc> --ref-compiler <base roc>\n", .{ arg, @errorName(err) });
                     defer gpa.free(em);
                     writeStderr(io, em);
                     return 1;
@@ -1052,16 +1272,20 @@ pub fn main(init: std.process.Init) !u8 {
                 owned_vname = try gpa.dupe(u8, res.variant_name);
                 vlabel = owned_vname.?;
             } else if (std.fmt.parseInt(u64, arg, 10)) |vid| {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
                 if (vid < store.variants.items.len) {
                     owned_cand = try gpa.dupe(u8, store.variants.items[vid].compiler_path);
                     cand_bin = owned_cand.?;
                     owned_vname = try gpa.dupe(u8, store.variants.items[vid].name);
                     vlabel = owned_vname.?;
+                    owned_cand_opt = try gpa.dupe(u8, store.variants.items[vid].opt);
+                    cand_opt = owned_cand_opt.?;
                     if (owned_ref == null and store.variants.items.len > 0 and store.variants.items[0].compiler_path.len > 0) {
                         owned_ref = try gpa.dupe(u8, store.variants.items[0].compiler_path);
                         ref_bin = owned_ref.?;
+                        owned_ref_opt = try gpa.dupe(u8, store.variants.items[0].opt);
+                        ref_opt = owned_ref_opt.?;
                     }
                 } else {
                     const em = try std.fmt.allocPrint(gpa, "error: variant id {d} not found in {s}\n", .{ vid, opts.data_dir });
@@ -1077,7 +1301,7 @@ pub fn main(init: std.process.Init) !u8 {
         var m = try manifest_mod.loadFromDir(gpa, io, repo_dir);
         defer m.deinit(gpa);
 
-        const res = try runner.runInterleavedRocPair(gpa, io, cand_bin, ref_bin, repo_dir, m, pairs, "/tmp/roc-bench-repro", false);
+        const res = try runner.runInterleavedRocPair(gpa, io, .{ .bin = cand_bin, .opt = cand_opt }, .{ .bin = ref_bin, .opt = ref_opt }, repo_dir, m, pairs, "/tmp/roc-bench-repro", false);
         const ct_ratio = if (res.base_ct_ms > 0.0) res.cand_ct_ms / res.base_ct_ms else @exp(0.5 * (res.y_fe + res.y_cg));
         const crss_ratio = @exp(res.y_compile_rss);
         const rt_ratio = @exp(res.y_rt);
@@ -1095,15 +1319,15 @@ pub fn main(init: std.process.Init) !u8 {
         const ow = &out_buf.writer;
         try ow.print(
             \\REPRO:        variant={s}  repo={s}  pairs={d}
-            \\BASE_ROC:     {s}
-            \\CAND_ROC:     {s}
+            \\BASE_ROC:     {s} --opt={s}
+            \\CAND_ROC:     {s} --opt={s}
             \\STDOUT_B3:    {s}
             \\COMPILE:      {d:.1}ms -> {d:.1}ms ({d:.2}x, fe={d:.2}x cg={d:.2}x) | peak_rss: {d:.1}MB -> {d:.1}MB ({d:.2}x)
             \\RUNTIME:      {d:.2}ms -> {d:.2}ms ({d:.2}x) | peak_rss: {d:.2}MB -> {d:.2}MB ({d:.2}x)
             \\
         ,
             .{
-                vlabel, m.name, pairs, ref_bin, cand_bin, &res.stdout_blake3,
+                vlabel, m.name, pairs, ref_bin, ref_opt, cand_bin, cand_opt, &res.stdout_blake3,
                 res.base_ct_ms, res.cand_ct_ms, ct_ratio, @exp(res.y_fe), @exp(res.y_cg),
                 @as(f64, @floatFromInt(res.base_compile_rss_kb)) / 1024.0,
                 @as(f64, @floatFromInt(res.cand_compile_rss_kb)) / 1024.0,
@@ -1179,7 +1403,8 @@ pub fn main(init: std.process.Init) !u8 {
             var m = try manifest_mod.loadFromDir(gpa, io, dir);
             defer m.deinit(gpa);
 
-            const aa = try runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify", false);
+            const subject: runner.Compiler = .{ .bin = opts.roc_bin, .opt = opts.opt };
+            const aa = try runner.runInterleavedRocPair(gpa, io, subject, subject, dir, m, pairs, "/tmp/roc-bench-verify", false);
             const perturb_s: []const u8 = if (aa.perturbed_ok) "OK (input-sensitive)" else "n/a";
             const msg = try std.fmt.allocPrint(
                 gpa,
@@ -1199,7 +1424,7 @@ pub fn main(init: std.process.Init) !u8 {
             writeStdout(io, msg);
 
             if (m.c_baseline != null) {
-                const vsc = try runner.runInterleavedVsC(gpa, io, opts.roc_bin, dir, m, pairs, "/tmp/roc-bench-verify-c");
+                const vsc = try runner.runInterleavedVsC(gpa, io, subject, dir, m, pairs, "/tmp/roc-bench-verify-c");
                 const agree_s: []const u8 = if (vsc.agreed_via_tol) "tol" else "exact";
                 const cmsg = try std.fmt.allocPrint(
                     gpa,
@@ -1210,7 +1435,7 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, cmsg);
             }
             if (m.c_tuned) |ct| {
-                const vst = try runner.runInterleavedVsCBaseline(gpa, io, opts.roc_bin, dir, m, ct, pairs, "/tmp/roc-bench-verify-ct");
+                const vst = try runner.runInterleavedVsCBaseline(gpa, io, subject, dir, m, ct, pairs, "/tmp/roc-bench-verify-ct");
                 const agree_s: []const u8 = if (vst.agreed_via_tol) "tol" else "exact";
                 const ctmsg = try std.fmt.allocPrint(
                     gpa,
@@ -1252,7 +1477,7 @@ pub fn main(init: std.process.Init) !u8 {
                 writeStdout(io, resp.body);
                 return resp.exit_code;
             } else {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
                 const rid = try store.addRepo(io, m.name, m.archetype, vis, 1.0, m.c_baseline != null, owner_wk, src_field);
                 const msg = try std.fmt.allocPrint(gpa, "REPO SUBMITTED: {s} (id={d}, {s})\n", .{ m.name, rid, vis });
@@ -1316,6 +1541,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return err;
             };
 
+            const subject: runner.Compiler = .{ .bin = opts.roc_bin, .opt = opts.opt };
             var passed: usize = 0;
             var failed: usize = 0;
             writeStdout(io, "NAME                  SUITE         MODE   STATUS   AGREE   PERTURB  BLAKE3_PREFIX\n");
@@ -1326,7 +1552,7 @@ pub fn main(init: std.process.Init) !u8 {
 
                 const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-sv-{s}", .{m.name});
                 defer gpa.free(scratch);
-                const aa = runner.runInterleavedRocPair(gpa, io, opts.roc_bin, opts.roc_bin, d, m, pairs, scratch, false) catch |err| {
+                const aa = runner.runInterleavedRocPair(gpa, io, subject, subject, d, m, pairs, scratch, false) catch |err| {
                     const fline = try std.fmt.allocPrint(gpa, "{s:<21} {s:<13} {s:<6} FAIL({s})\n", .{ m.name, m.suite, m.mode, @errorName(err) });
                     defer gpa.free(fline);
                     writeStdout(io, fline);
@@ -1340,7 +1566,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (m.c_baseline != null) {
                     const cscratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-svc-{s}", .{m.name});
                     defer gpa.free(cscratch);
-                    if (runner.runInterleavedVsC(gpa, io, opts.roc_bin, d, m, pairs, cscratch)) |vsc| {
+                    if (runner.runInterleavedVsC(gpa, io, subject, d, m, pairs, cscratch)) |vsc| {
                         if (vsc.agreed_via_tol) agree_s = "tol";
                         pert_ok = pert_ok or vsc.perturbed_ok;
                     } else |err| {
@@ -1354,7 +1580,7 @@ pub fn main(init: std.process.Init) !u8 {
                 if (c_ok and m.c_tuned != null) {
                     const tscratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-svt-{s}", .{m.name});
                     defer gpa.free(tscratch);
-                    if (runner.runInterleavedVsCBaseline(gpa, io, opts.roc_bin, d, m, m.c_tuned.?, 1, tscratch)) |vst| {
+                    if (runner.runInterleavedVsCBaseline(gpa, io, subject, d, m, m.c_tuned.?, 1, tscratch)) |vst| {
                         if (vst.agreed_via_tol) agree_s = "tol";
                     } else |err| {
                         const fline = try std.fmt.allocPrint(gpa, "{s:<21} {s:<13} {s:<6} FAIL_CT({s})\n", .{ m.name, m.suite, m.mode, @errorName(err) });
@@ -1401,7 +1627,7 @@ pub fn main(init: std.process.Init) !u8 {
                     defer gpa.free(msg);
                     writeStdout(io, msg);
                 } else {
-                    var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                    var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                     defer store.deinit();
                     const rid = try store.addRepo(io, m.name, m.archetype, "public", 1.0, m.c_baseline != null, "", d);
                     const msg = try std.fmt.allocPrint(gpa, "SUBMITTED: {s:<21} ({s}) -> id={d}\n", .{ m.name, m.suite, rid });
@@ -1452,7 +1678,7 @@ pub fn main(init: std.process.Init) !u8 {
                 }
                 wid_str = try gpa.dupe(u8, trimmed["OK|".len..]);
             } else {
-                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin);
+                var store = try store_mod.Store.init(gpa, io, opts.data_dir, opts.roc_bin, opts.opt);
                 defer store.deinit();
                 const wid = try store.addWorker(io, name, arch, trust, owner, &kp.public_hex);
                 wid_str = try std.fmt.allocPrint(gpa, "{d}", .{wid});
@@ -1490,6 +1716,7 @@ pub fn main(init: std.process.Init) !u8 {
                 std.fmt.parseInt(u64, findFlagValue(rest, "--max-jobs") orelse "1", 10) catch 1;
             const pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "2", 10) catch 2;
             const priv_dir = findFlagValue(rest, "--private-repo-dir");
+            const keep_scratch = hasFlag(rest, "--keep-scratch");
 
             var completed: u64 = 0;
             while (completed < max_jobs) : (completed += 1) {
@@ -1506,7 +1733,7 @@ pub fn main(init: std.process.Init) !u8 {
                     break;
                 }
 
-                // JOB|lease_id|x|x_ref|p|is_aa|is_c_ref|reason|x_bin|ref_bin|repo_path|repo_name|x_sig|x_hash
+                // JOB|lease_id|x|x_ref|p|is_aa|is_c_ref|reason|x_bin|ref_bin|repo_path|repo_name|x_sig|x_hash|x_opt|ref_opt
                 var it = std.mem.splitScalar(u8, line, '|');
                 _ = it.next(); // JOB
                 const lid = it.next() orelse "0";
@@ -1522,6 +1749,9 @@ pub fn main(init: std.process.Init) !u8 {
                 const repo_name = it.next() orelse "repo";
                 _ = it.next(); // x_sig
                 const expected_bin_hash = it.next() orelse "-";
+                // A coordinator that does not record opt levels sends none: everything it holds was built at speed.
+                const x_opt = it.next() orelse runner.default_opt;
+                const ref_opt = it.next() orelse runner.default_opt;
 
                 const x_bin = try artifacts.resolveCompilerSpec(gpa, io, init.environ_map, opts.url, raw_x_bin);
                 defer gpa.free(x_bin);
@@ -1538,8 +1768,8 @@ pub fn main(init: std.process.Init) !u8 {
 
                 const status_msg = try std.fmt.allocPrint(
                     gpa,
-                    "worker[{s}]: lease={s} ({s}) x={s} ref={s} repo={s} (aa={}, c_ref={})\n",
-                    .{ wid_str, lid, reason, x_s, xref_s, repo_name, is_aa, is_c_ref },
+                    "worker[{s}]: lease={s} ({s}) x={s} ref={s} repo={s} (aa={}, c_ref={}, opt={s} vs {s})\n",
+                    .{ wid_str, lid, reason, x_s, xref_s, repo_name, is_aa, is_c_ref, x_opt, ref_opt },
                 );
                 defer gpa.free(status_msg);
                 writeStdout(io, status_msg);
@@ -1560,11 +1790,14 @@ pub fn main(init: std.process.Init) !u8 {
 
                 const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-w{s}-l{s}", .{ wid_str, lid });
                 defer gpa.free(scratch);
+                // A lease's executables are of no use once its result is in.
+                defer if (!keep_scratch) Io.Dir.cwd().deleteTree(io, scratch) catch {};
 
+                const x_compiler: runner.Compiler = .{ .bin = x_bin, .opt = x_opt };
                 const pair_res = if (is_c_ref)
-                    runner.runInterleavedVsC(gpa, io, x_bin, repo_path, m, pairs, scratch)
+                    runner.runInterleavedVsC(gpa, io, x_compiler, repo_path, m, pairs, scratch)
                 else
-                    runner.runInterleavedRocPair(gpa, io, x_bin, ref_bin, repo_path, m, pairs, scratch, !is_aa);
+                    runner.runInterleavedRocPair(gpa, io, x_compiler, .{ .bin = ref_bin, .opt = ref_opt }, repo_path, m, pairs, scratch, !is_aa);
 
                 if (pair_res) |pr| {
                     const sub_payload = try std.fmt.allocPrint(
@@ -1626,4 +1859,22 @@ test {
     _ = runner;
     _ = artifacts;
     _ = pass_audit;
+    _ = round;
+}
+
+test "firstPositional skips flags and their values" {
+    const testing = std.testing;
+    const value_flags = [_][]const u8{ "--compiler", "--author" };
+    try testing.expectEqualStrings("name", firstPositional(&.{ "--wait", "--compiler", "/bin/roc", "--local-only", "name" }, &value_flags).?);
+    try testing.expectEqualStrings("name", firstPositional(&.{ "name", "--compiler", "/bin/roc" }, &value_flags).?);
+    try testing.expect(firstPositional(&.{ "--compiler", "/bin/roc", "--wait" }, &value_flags) == null);
+}
+
+test "collectFlagValues gathers repeated and comma-separated values" {
+    const testing = std.testing;
+    var values = try collectFlagValues(testing.allocator, &.{ "--suite", "beat-c,gameboy", "--pairs", "2", "--suite", "exercism" }, "--suite");
+    defer values.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), values.items.len);
+    try testing.expectEqualStrings("gameboy", values.items[1]);
+    try testing.expectEqualStrings("exercism", values.items[2]);
 }

@@ -166,5 +166,36 @@ echo "=== 12. Verify swappable milestone updates live /snapshot.txt ==="
 curl -sf "$URL/snapshot.txt" | grep -q "MILESTONE|beat-c-15|Beat Idiomatic C by 15%"
 echo "PASS: swappable milestone reflected live in /snapshot.txt"
 
+echo "=== 13. Opt levels: an unknown one is refused, a variant keeps the one it was registered with ==="
+if "$RB" --url "$URL" --opt fastest gaps >/dev/null 2>&1; then
+    echo "FAIL: an unknown --opt level should have been refused"
+    exit 1
+fi
+"$RB" --url "$URL" --allow-debug-compiler --opt native try --local-only --compiler "$ROC_BIN" native-try | grep -q "name=native-try  opt=native"
+grep -q "|native-try|.*|native$" "$DATA_DIR/variants.log"
+grep -q "^VARIANT|0|main|.*|speed$" "$DATA_DIR/variants.log"
+echo "PASS: --opt is validated, recorded per variant, and the name is found after the flags"
+
+echo "=== 14. One-command local round (no coordinator, no worker) ==="
+# --opt dev keeps this quick under a Debug compiler; the candidate is the base, so the code is identical.
+set +e
+ROUND_OUT="$("$RB" --data-dir "$DATA_DIR/round" --allow-debug-compiler --opt dev round e2e-round --compiler "$ROC_BIN" --repo collatz_400k --pairs 2 --no-c)"
+ROUND_EXIT=$?
+set -e
+echo "$ROUND_OUT"
+echo "$ROUND_OUT" | grep -q "MEASURED: 1 of 1 benchmark(s)"
+echo "$ROUND_OUT" | grep -q "collatz_400k .* code identical, not run"
+echo "$ROUND_OUT" | grep -q "REGIME:       COMPILE_ONLY"
+if [ "$ROUND_EXIT" -ne 0 ] && [ "$ROUND_EXIT" -ne 2 ]; then
+    echo "FAIL: expected a verdict exit code (0 or 2) from the round, got $ROUND_EXIT"
+    exit 1
+fi
+# The store belongs to that base: another base must be refused, not mixed in.
+if "$RB" --data-dir "$DATA_DIR/round" --allow-debug-compiler --opt dev round other --compiler "$ROC_BIN" --base-opt speed --repo collatz_400k --pairs 1 --no-c --no-aa >/dev/null 2>&1; then
+    echo "FAIL: a round against a different base should not reuse the store"
+    exit 1
+fi
+echo "PASS: round measured candidate vs base locally and pinned its store to the base"
+
 echo ""
 echo "ALL END-TO-END TESTS PASSED!"

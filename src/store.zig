@@ -15,6 +15,9 @@ pub const Variant = struct {
     binary_blake3: []const u8,
     maintainer_sig: []const u8, // Ed25519 signature hex or "-"
     scope: []const u8, // auto | monotone | boundary
+    /// The `roc build --opt` level this variant builds benchmarks with. A
+    /// variant is a compiler binary at one opt level.
+    opt: []const u8,
 };
 
 pub const Repo = struct {
@@ -106,7 +109,10 @@ pub const Store = struct {
     leases: std.ArrayList(Lease) = .empty,
     next_lease_id: u64 = 1,
 
-    pub fn init(gpa: Allocator, io: Io, data_dir: []const u8, default_roc_bin: []const u8) !Store {
+    /// Open the store in `data_dir`. A new store gets `main`, the reference
+    /// every other variant is measured against: `default_roc_bin` building at
+    /// `default_opt`. An existing store keeps the reference it was made with.
+    pub fn init(gpa: Allocator, io: Io, data_dir: []const u8, default_roc_bin: []const u8, default_opt: []const u8) !Store {
         try Io.Dir.cwd().createDirPath(io, data_dir);
         var s: Store = .{
             .gpa = gpa,
@@ -119,7 +125,7 @@ pub const Store = struct {
         };
         try s.loadAll(io);
         if (s.variants.items.len == 0) {
-            _ = try s.addVariant(io, "main", "main", "tier2", "-", "roc", default_roc_bin, "-", "-", "auto");
+            _ = try s.addVariant(io, "main", "main", "tier2", "-", "roc", default_roc_bin, "-", "-", "auto", default_opt);
         }
         return s;
     }
@@ -139,6 +145,7 @@ pub const Store = struct {
             gpa.free(v.binary_blake3);
             gpa.free(v.maintainer_sig);
             gpa.free(v.scope);
+            gpa.free(v.opt);
         }
         self.variants.deinit(gpa);
         for (self.repos.items) |r| {
@@ -234,6 +241,8 @@ pub const Store = struct {
                     .binary_blake3 = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .maintainer_sig = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .scope = try self.gpa.dupe(u8, p.next() orelse "auto"),
+                    // Logs written before variants carried an opt level were all measured at speed.
+                    .opt = try self.gpa.dupe(u8, p.next() orelse "speed"),
                 });
             }
         }
@@ -364,6 +373,7 @@ pub const Store = struct {
         binary_blake3: []const u8,
         maintainer_sig: []const u8,
         scope: []const u8,
+        opt: []const u8,
     ) !u64 {
         const id: u64 = self.variants.items.len;
         try self.variants.append(self.gpa, .{
@@ -377,11 +387,12 @@ pub const Store = struct {
             .binary_blake3 = try self.gpa.dupe(u8, binary_blake3),
             .maintainer_sig = try self.gpa.dupe(u8, maintainer_sig),
             .scope = try self.gpa.dupe(u8, scope),
+            .opt = try self.gpa.dupe(u8, opt),
         });
         const line = try std.fmt.allocPrint(
             self.gpa,
-            "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
-            .{ id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope },
+            "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
+            .{ id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope, opt },
         );
         defer self.gpa.free(line);
         try self.appendLine(io, "variants.log", line);
@@ -403,8 +414,8 @@ pub const Store = struct {
         for (self.variants.items) |v| {
             const line = try std.fmt.allocPrint(
                 self.gpa,
-                "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
-                .{ v.id, v.name, v.kind, v.trust, v.parents, v.author, v.compiler_path, v.binary_blake3, v.maintainer_sig, v.scope },
+                "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
+                .{ v.id, v.name, v.kind, v.trust, v.parents, v.author, v.compiler_path, v.binary_blake3, v.maintainer_sig, v.scope, v.opt },
             );
             defer self.gpa.free(line);
             try buf.appendSlice(self.gpa, line);

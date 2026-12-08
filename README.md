@@ -38,7 +38,22 @@ zig build test
 # Live snapshot: http://127.0.0.1:8787/snapshot.txt
 ```
 
-### 3. Register Workers & Benchmarks, Submit Local `try` Commits
+### 3. Evaluate a Compiler You Built, in One Command
+```sh
+# Candidate against base on this machine: no coordinator, no worker. Every benchmark is measured once.
+./roc-bench round my-change --compiler /path/to/cand/roc --base /path/to/base/roc
+
+# The same at another opt level, on other suites
+./roc-bench --opt native round my-change --compiler /path/to/cand/roc --base /path/to/base/roc --suite beat-c,backend-ct
+
+# Two opt levels of one compiler against each other
+./roc-bench --opt native round native-vs-speed --compiler /path/to/roc --base-opt speed
+```
+A round prints, per benchmark, compile time and (where the generated code differs) run time, each with the
+standard error over its pairs, then the engine's verdict. Its measurements go into a store kept per base
+compiler (`data/rounds/<base hash>-<opt>`), which the other commands read with `--data-dir`.
+
+### 4. Register Workers & Benchmarks, Submit Local `try` Commits
 ```sh
 # Register a volunteer node (Tier-2 signed PRs only) and a cloud sandbox node (Tier-1 try + Tier-2)
 ./roc-bench --url http://127.0.0.1:8787 worker init --name my-m5 --trust public-signed
@@ -63,14 +78,15 @@ zig build test
 ./roc-bench --url http://127.0.0.1:8787 profiles --count 3
 ```
 
-### 4. Repository Layout
+### 5. Repository Layout
 - [engine.roc](engine.roc) & [sim/](sim/) — Pure-Roc mathematical core (Student-$t_4$ A/A EM, conic $W \ge 0$ IRLS, Empirical-Bayes canary residuals, Chebyshev Pareto manifold, 5D Halton QMC hypervolume, ROPE PR classifier, Sherman-Morrison in-flight active scheduler, Beat Idiomatic C milestone engine, and standalone 4-experiment validation suite [sim/main.roc](sim/main.roc)).
 - [src/](src/) & [build.zig](build.zig) — Native Zig 0.17 runtime (`coordinator`, bespoke HTTP wire API, append-only log store, `roc-bench.roc` parser, sandboxed interleaved A/B runner with `roc build --timings` + `clang -O3` + BLAKE3 miscompile verification, Ed25519 signing, and full CLI).
-- [benchmarks/](benchmarks/) — Real deterministic Roc benchmark suites (153 total manifests across 6 suites):
+- [benchmarks/](benchmarks/) — Real deterministic Roc benchmark suites (156 total manifests across 7 suites):
   - `beat-c` (17 apps): Full 17-app Beat-C Campaign scaled workloads (`collatz_400k`, `list_sum_200m`, `aoc_parse_960k`, `dict_800k`, `json_to_str_2m`, `sort_2m`, `sort_property`, `nbody_f64`, `matmul_f64`, `dec_finance`, `binary_trees`, `bytecode_vm`, `sha256_4mb`, `json_parse_100k`, `closure_pipe`, `sieve_2m`, `dijkstra_512`) paired with both `IdiomaticC` (`clang -O3`) and `TunedC` (`clang -O3 -march=native -flto`) baselines, perturbed-input anti-CTFE checks, and clean libc hosts (`benchmarks/platform/` and `benchmarks/platform_alloc/`).
   - `gameboy` (2 emulators): Headless, zero-SDL, deterministic DMG benchmarks for both [RocBoy](https://github.com/D35P4C1T0/rocboy) (MIT) and [roc-ngb-emu](https://github.com/ricardo-valero/roc-ngb-emu) (fetched on demand at pinned commit + minimal Roc 0.1.0 patch), both running the open-source 32 KiB `BenchRom.roc` exercising SM83 CPU, CB opcodes, WRAM, VRAM tiles/map, 16 animated OAM sprites, PPU scanlines, Timer, and APU.
   - `exercism` (15 flagship) + `exercism-full` (114 additional = 129 total): MIT-licensed self-contained [exercism/roc](https://github.com/exercism/roc) exercises verified via `roc test --no-cache --opt=speed`.
   - `compile-time` (2 suites): `all_syntax_modules` (12-module frontend dependency graph) and `all_syntax_single` (single-file syntax/type-checker stress) via `roc check --no-cache`.
+  - `backend-ct` (3 apps): generated programs with one large procedure each (`match_arms_4k`, `live_vars_300`, `loop_chain_200`), where the time a build spends generating code is large enough to measure. Regenerate with `benchmarks/backend_ct/gen.py`.
   - `concave` (3 real-world packages): [GW-Jack/concave](https://github.com/GW-Jack/concave) multi-module pure-Roc packages (`analytics`, `monitor`, `auth`) fetched at pinned commit.
 - [web/index.html](web/index.html) — Read-only "Fill Up the Bar" milestone showcase (auto-fetches live `/snapshot.txt` when served by the coordinator, or opens offline directly via `file://`).
 - [tests/e2e.sh](tests/e2e.sh) — Full end-to-end integration test covering Debug-compiler guard, HTTP coordinator, website endpoints, Ed25519 workers, two-tier trust isolation, private-local repos, Tier-2 promotion, real Roc-vs-C and Roc-vs-Roc paired execution, and swappable milestones.

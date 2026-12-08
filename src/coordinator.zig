@@ -4,6 +4,7 @@ const http = std.http;
 const Allocator = std.mem.Allocator;
 const store_mod = @import("store.zig");
 const engine_bridge = @import("engine_bridge.zig");
+const runner = @import("runner.zig");
 
 pub const CoordinatorConfig = struct {
     host: []const u8 = "127.0.0.1",
@@ -12,7 +13,15 @@ pub const CoordinatorConfig = struct {
     engine_bin: []const u8,
     web_dir: []const u8,
     default_roc_bin: []const u8,
+    default_opt: []const u8 = runner.default_opt,
 };
+
+/// What `/api/health` answers. `opt` says this coordinator records each
+/// variant's opt level and hands it to workers; a client that registers a
+/// variant at another level than speed checks for it first, because a
+/// coordinator without it would have every worker build at speed.
+pub const health_line = "OK|roc-bench-coordinator-v1|opt\n";
+pub const opt_capability = "|opt";
 
 fn readBody(gpa: Allocator, req: *http.Server.Request) ![]u8 {
     var body_buf: [4096]u8 = undefined;
@@ -49,7 +58,7 @@ fn respondText(req: *http.Server.Request, status: http.Status, body: []const u8,
 }
 
 pub fn serve(gpa: Allocator, io: Io, cfg: CoordinatorConfig) !void {
-    var store = try store_mod.Store.init(gpa, io, cfg.data_dir, cfg.default_roc_bin);
+    var store = try store_mod.Store.init(gpa, io, cfg.data_dir, cfg.default_roc_bin, cfg.default_opt);
     defer store.deinit();
 
     const addr = try Io.net.IpAddress.parseIp4(cfg.host, cfg.port);
@@ -117,7 +126,7 @@ fn handleRequest(
         return;
     }
     if (method == .GET and std.mem.eql(u8, target, "/api/health")) {
-        try respondText(req, .ok, "OK|roc-bench-coordinator-v1\n", "text/plain; charset=utf-8", 0);
+        try respondText(req, .ok, health_line, "text/plain; charset=utf-8", 0);
         return;
     }
 
@@ -151,8 +160,13 @@ fn handleRequest(
             const blake3 = it.next() orelse "-";
             const sig = it.next() orelse "-";
             const scope = it.next() orelse "auto";
-            const vid = try store.addVariant(io, name, kind, trust, parents, author, compiler_path, blake3, sig, scope);
-            const ev_msg = try std.fmt.allocPrint(gpa, "Registered {s} ({s}, {s}, scope={s}) by {s}", .{ name, kind, trust, scope, author });
+            const opt = it.next() orelse runner.default_opt;
+            if (!runner.isOptLevel(opt)) {
+                try respondText(req, .bad_request, "ERR|unknown_opt_level\n", "text/plain; charset=utf-8", 1);
+                return;
+            }
+            const vid = try store.addVariant(io, name, kind, trust, parents, author, compiler_path, blake3, sig, scope, opt);
+            const ev_msg = try std.fmt.allocPrint(gpa, "Registered {s} ({s}, {s}, scope={s}, opt={s}) by {s}", .{ name, kind, trust, scope, opt, author });
             defer gpa.free(ev_msg);
             try store.addEvent(io, "VARIANT", ev_msg);
             const resp = try std.fmt.allocPrint(gpa, "OK|{d}\n", .{vid});
@@ -256,12 +270,13 @@ fn handleRequest(
 
             const job_resp = try std.fmt.allocPrint(
                 gpa,
-                "JOB|{d}|{d}|{d}|{d}|{d}|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
+                "JOB|{d}|{d}|{d}|{d}|{d}|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
                 .{
                     lid, x, x_ref, p,
                     @as(u8, if (is_aa) 1 else 0),
                     @as(u8, if (is_c_ref) 1 else 0),
                     reason, vx.compiler_path, vref.compiler_path, rp.source_path, rp.name, vx.maintainer_sig, vx.binary_blake3,
+                    vx.opt, vref.opt,
                 },
             );
             defer gpa.free(job_resp);
