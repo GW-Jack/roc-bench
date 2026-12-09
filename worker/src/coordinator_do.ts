@@ -722,6 +722,68 @@ export class CoordinatorDOBase {
           return textResp(er.output, 200, "text/plain; charset=utf-8", er.exitCode);
         }
 
+        if (path === "/api/admin/reset") {
+          // Clears what was registered and measured: observations, leases, benchmarks, workers,
+          // every variant but main, and those variants' published binaries. With `main`, main
+          // too goes back to an unpublished compiler at the default opt level. The milestone,
+          // the pass audits and the event log stay. It cannot be undone, so a coordinator with
+          // no admin token to ask for refuses it, and anything but `confirm` only counts.
+          const token = this.env.ADMIN_TOKEN;
+          if (!token || token.length === 0) {
+            return textResp("ERR|reset_needs_an_admin_token\n", 403, "text/plain; charset=utf-8", 1);
+          }
+          if (!this.isAuthorizedAdmin(req)) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          const withMain = parts[2] === "main";
+          const binariesGoing = withMain ? "" : "WHERE variant_id != 0";
+          const count = (table: string, where = ""): number =>
+            Number(this.sql.exec(`SELECT COUNT(*) AS c FROM ${table} ${where}`).one().c);
+          const summary =
+            `variants=${count("variants", "WHERE id != 0")}|binaries=${count("variant_artifacts", binariesGoing)}` +
+            `|repos=${count("repos")}|workers=${count("workers")}|observations=${count("observations")}` +
+            `|main=${withMain ? "unpublished" : "kept"}`;
+          if (parts[1] !== "confirm") {
+            return textResp(`WOULD_RESET|${summary}\n`, 200, "text/plain; charset=utf-8", 0);
+          }
+
+          const bucket = this.env.ARCHIVE;
+          if (bucket) {
+            await bucket.put(`backups/pre-reset-${nowSec()}.log`, this.exportPortableLogs(), {
+              httpMetadata: { contentType: "text/plain; charset=utf-8" },
+            });
+            // A binary is stored once under its hash, so one that a remaining variant also
+            // published stays.
+            const staying = new Set(
+              [...this.sql.exec<ArtifactRow>(`SELECT * FROM variant_artifacts ${withMain ? "WHERE 0" : "WHERE variant_id = 0"}`)].map(
+                (a) => `${a.target}/${a.blake3}`,
+              ),
+            );
+            const keys = new Set<string>();
+            for (const a of this.sql.exec<ArtifactRow>(`SELECT * FROM variant_artifacts ${binariesGoing}`)) {
+              const id = `${a.target}/${a.blake3}`;
+              if (staying.has(id)) continue;
+              keys.add(`artifacts/keep/${id}`);
+              keys.add(`artifacts/try/${id}`);
+            }
+            if (keys.size > 0) await bucket.delete([...keys]);
+          }
+
+          this.sql.exec("DELETE FROM observations");
+          this.sql.exec("DELETE FROM leases");
+          this.sql.exec("DELETE FROM repos");
+          this.sql.exec("DELETE FROM workers");
+          this.sql.exec(`DELETE FROM variant_artifacts ${binariesGoing}`);
+          this.sql.exec("DELETE FROM variants WHERE id != 0");
+          if (withMain) {
+            this.sql.exec("UPDATE variants SET binary_blake3 = '-', maintainer_sig = '-', opt = ? WHERE id = 0", DEFAULT_OPT);
+          }
+          this.addEvent("RESET", `Coordinator reset (${summary.replaceAll("|", ", ")})`);
+          this.bumpVersion();
+          this.scheduleR2Backup();
+          return textResp(`OK|reset|${summary}\n`, 200, "text/plain; charset=utf-8", 0);
+        }
+
         if (path === "/api/variants/register") {
           const name = parts[1] || "unnamed";
           const kind = parts[2] || "try";

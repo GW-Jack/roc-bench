@@ -61,6 +61,9 @@ const r2Bucket = {
     if (!r2Store.has(key)) return null;
     return { body: r2Store.get(key), httpEtag: `"${key}"` };
   },
+  async delete(keys) {
+    for (const key of [keys].flat()) r2Store.delete(key);
+  },
 };
 
 const pending = [];
@@ -316,6 +319,56 @@ if (fs.existsSync(nativeBin)) {
     .join("\n");
   assert.equal(gapsWasm.text, nativeClean, "Native vs WASM gaps output mismatch!");
   console.log("PASS: Exact byte-for-byte native === WASM parity verified on CoordinatorDO `gaps`!");
+}
+
+// 11. Reset. It needs the admin token, only counts unless confirmed, clears what was registered
+// and measured, and keeps main and its binaries unless told to unpublish main too.
+{
+  const admin = { authorization: "Bearer test-secret" };
+  const linesOf = async (tag) => (await call("GET", "/api/export/logs")).text.split("\n").filter((l) => l.startsWith(`${tag}|`));
+
+  // A candidate with two binaries: one of its own, and one that is also main's.
+  const reg = await call("POST", "/api/variants/register", "VARIANT|doomed|try|tier1|-|jack|roc|b3|-|auto|speed");
+  const vid = reg.text.trim().split("|")[1];
+  const own = "2222222222222222bbbbbbbbbbbbbbbb";
+  const mains = "abcdef0123456789abcdef0123456789";
+  assert.equal((await call("POST", "/api/artifacts/register", `ARTIFACT|${vid}|arm64-linux|${own}|sha|zstd|1|-`, admin)).status, 200);
+  assert.equal((await call("POST", "/api/artifacts/register", `ARTIFACT|${vid}|arm64-macos|${mains}|sha|zstd|1|-`, admin)).status, 200);
+  r2Store.set(`artifacts/try/arm64-linux/${own}`, "binary");
+  r2Store.set(`artifacts/keep/arm64-macos/${mains}`, "binary");
+
+  assert.equal((await call("POST", "/api/admin/reset", "RESET|confirm")).status, 401);
+  const before = (await call("GET", "/api/export/logs")).text;
+  const dry = await call("POST", "/api/admin/reset", "RESET|dry-run", admin);
+  assert.ok(/^WOULD_RESET\|variants=[1-9]\d*\|binaries=[1-9]\d*\|repos=[1-9]\d*\|workers=[1-9]\d*\|observations=[1-9]\d*\|main=kept$/.test(dry.text.trim()), dry.text);
+  assert.equal((await call("GET", "/api/export/logs")).text, before, "a dry run must change nothing");
+
+  const done = await call("POST", "/api/admin/reset", "RESET|confirm", admin);
+  assert.equal(done.text.trim(), dry.text.trim().replace("WOULD_RESET", "OK|reset"));
+  for (const tag of ["REPO", "WORKER", "OBS"]) assert.equal((await linesOf(tag)).length, 0, `${tag} records survived a reset`);
+  const variants = await linesOf("VARIANT");
+  assert.equal(variants.length, 1);
+  assert.ok(variants[0].startsWith("VARIANT|0|main|") && !variants[0].includes("|-|-|auto|"), "main keeps its published binary");
+  assert.ok(!r2Store.has(`artifacts/try/arm64-linux/${own}`), "a removed variant's binary must leave R2");
+  assert.ok(r2Store.has(`artifacts/keep/arm64-macos/${mains}`), "a binary main also published must stay");
+  assert.ok([...r2Store.keys()].some((k) => k.startsWith("backups/pre-reset-")), "the store is backed up before it is cleared");
+  assert.equal((await call("GET", "/api/artifacts/resolve?ref=main&target=arm64-macos")).status, 200);
+  assert.equal((await call("POST", "/api/variants/register", "VARIANT|next|try|tier1|-|jack|roc|b3|-|auto|speed")).text.trim(), "OK|1");
+
+  const all = await call("POST", "/api/admin/reset", "RESET|confirm|main", admin);
+  assert.ok(all.text.trim().endsWith("|main=unpublished"), all.text);
+  assert.ok(!r2Store.has(`artifacts/keep/arm64-macos/${mains}`), "unpublishing main removes its binary from R2");
+  assert.equal((await call("GET", "/api/artifacts/resolve?ref=main&target=arm64-macos")).status, 404);
+  assert.ok((await linesOf("VARIANT"))[0].endsWith("|-|-|auto|speed"), "main is unpublished and back at the default opt level");
+  // Nothing is measured against main now, so its opt level can be stated again.
+  const restated = await call("POST", "/api/artifacts/register", `ARTIFACT|0|arm64-macos|${mains}|sha|zstd|1|-|native`, admin);
+  assert.equal(restated.status, 200);
+  assert.ok((await linesOf("VARIANT"))[0].endsWith("|native"));
+
+  // A coordinator with no admin token configured has nobody to ask, and refuses.
+  const open = new CoordinatorDOBase({ storage: { sql: createSqlStorage() }, waitUntil() {} }, { DEFAULT_ROC_BIN: "roc" }, wasmMod);
+  const refused = await open.fetch(new Request("https://roc-bench.example/api/admin/reset", { method: "POST", body: "RESET|confirm" }));
+  assert.equal(refused.status, 403);
 }
 
 console.log("ALL CLOUDFLARE WORKER COORDINATOR TESTS PASSED!");

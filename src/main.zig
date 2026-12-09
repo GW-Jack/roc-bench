@@ -51,6 +51,7 @@ fn printHelp(io: Io) void {
         \\
         \\COMMANDS:
         \\  coordinator start [--port 8787] [--host 127.0.0.1]
+        \\  coordinator reset [--main] [--yes]       Clear a hosted coordinator's measurements, variants, workers and benchmarks (admin)
         \\  gaps                                     Active milestone progress & highest-payoff gaps
         \\  round [name] [--compiler PATH] [--base PATH] [--base-opt LEVEL] [--suite S | --repo R] [--filter Q] [--pairs 5]
         \\        [--no-aa] [--no-c] [--keep-scratch]  Measure a compiler against a base on this machine, start to finish
@@ -320,6 +321,44 @@ pub fn main(init: std.process.Init) !u8 {
     // -------------------------------------------------------------------------
     // COORDINATOR START
     // -------------------------------------------------------------------------
+    if (std.mem.eql(u8, cmd, "coordinator") and rest.len > 0 and std.mem.eql(u8, rest[0], "reset")) {
+        const url = opts.url orelse {
+            writeStderr(io, "error: coordinator reset needs --url (or ROC_BENCH_URL). A local coordinator is reset by deleting its data directory.\n");
+            return 1;
+        };
+        const confirmed = hasFlag(rest, "--yes");
+        const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), true);
+        defer if (tok) |t| gpa.free(t);
+        const payload = try std.fmt.allocPrint(gpa, "RESET|{s}|{s}\n", .{
+            if (confirmed) "confirm" else "dry-run",
+            if (hasFlag(rest, "--main")) "main" else "",
+        });
+        defer gpa.free(payload);
+        var resp = try client.postTextAuth(gpa, io, url, "/api/admin/reset", payload, tok);
+        defer resp.deinit(gpa);
+        if (resp.status == .not_found) {
+            writeStderr(io, "error: this coordinator has no reset. A local one is reset by deleting its data directory.\n");
+            return 1;
+        }
+        if (resp.status != .ok) {
+            writeStderr(io, resp.body);
+            return 1;
+        }
+        // `WOULD_RESET|variants=2|...` or `OK|reset|variants=2|...`
+        const line = std.mem.trim(u8, resp.body, " \r\n");
+        const counts_at = (std.mem.indexOf(u8, line, "variants=") orelse line.len);
+        const counts = try gpa.dupe(u8, line[counts_at..]);
+        defer gpa.free(counts);
+        std.mem.replaceScalar(u8, counts, '|', ' ');
+        const msg = if (confirmed)
+            try std.fmt.allocPrint(gpa, "RESET: removed {s}\n", .{counts})
+        else
+            try std.fmt.allocPrint(gpa, "WOULD REMOVE: {s}\nNothing was changed. Pass --yes to do it; it cannot be undone.\n", .{counts});
+        defer gpa.free(msg);
+        writeStdout(io, msg);
+        return 0;
+    }
+
     if (std.mem.eql(u8, cmd, "coordinator")) {
         const host = findFlagValue(rest, "--host") orelse "127.0.0.1";
         const port_s = findFlagValue(rest, "--port") orelse "8787";

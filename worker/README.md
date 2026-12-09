@@ -53,6 +53,22 @@ measures the same compiler: a worker is not offered a variant that has no binary
 target (`IDLE|no_binary_of_main_for_this_worker` when that variant is `main`). A variant with
 no published binary at all (`try --local-only`) is a path on its author's own machine.
 
+## Reset
+
+Nothing registered with the coordinator or measured through it can be removed one at a time.
+`coordinator reset` clears it all: measurements, benchmarks, workers, every variant but
+`main`, and those variants' binaries in R2. `main`, its binaries, the milestone, the pass
+audits and the event log stay; with `--main`, `main` too goes back to an unpublished compiler
+at `speed`, which is how to give a coordinator a different `main`.
+
+```bash
+./roc-bench coordinator reset           # counts what would go, changes nothing
+./roc-bench coordinator reset --yes     # does it; it cannot be undone
+```
+
+It needs the admin token, and a coordinator deployed without one refuses it. The store's
+portable log is written to `backups/pre-reset-<time>.log` in R2 first.
+
 ## Workers
 
 A worker needs a checkout of this repository, since benchmarks are registered by their path
