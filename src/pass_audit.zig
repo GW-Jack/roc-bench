@@ -143,7 +143,7 @@ fn buildWithPassEnv(
 
     const t0 = Io.Clock.awake.now(io).nanoseconds;
     const res = try std.process.run(gpa, io, .{
-        .argv = &.{ roc_bin, "build", "--no-cache", "--opt=speed", out_flag, entry_path },
+        .argv = &.{ roc_bin, "build", "--no-cache", "--opt=speed", runner.roc_target_flag, out_flag, entry_path },
         .environ_map = &env,
         .stdout_limit = .limited(2 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),

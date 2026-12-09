@@ -1,3 +1,8 @@
+// strdup and strtok_r are POSIX, not ISO C, so glibc declares them under -std=c11 only when asked.
+#if !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

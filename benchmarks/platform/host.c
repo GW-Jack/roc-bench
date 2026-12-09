@@ -1,3 +1,8 @@
+// posix_memalign is POSIX, not ISO C, so glibc declares it under -std=c11 only when asked.
+#if !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

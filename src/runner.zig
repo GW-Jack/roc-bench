@@ -287,6 +287,73 @@ pub fn detectRocTargetName() []const u8 {
     };
 }
 
+/// `roc build --target=...` for this machine. A compiler's default target need not be the
+/// one whose inputs the benchmark platforms prepare (on Linux it is static musl, and they
+/// prepare this machine's glibc), so every build names it.
+pub const roc_target_flag = "--target=" ++ detectRocTargetName();
+
+/// What a Linux link needs besides the host: the C runtime's startup objects and the C
+/// library, under the names the platforms' glibc targets list them by. They are this
+/// machine's own, so a benchmark links the libc its C baseline links.
+const linux_runtime_inputs = [_]struct { name: []const u8, system_name: []const u8 }{
+    .{ .name = "Scrt1.o", .system_name = "Scrt1.o" },
+    .{ .name = "crti.o", .system_name = "crti.o" },
+    .{ .name = "crtn.o", .system_name = "crtn.o" },
+    // The shared object itself: a system's `libc.so` is a linker script.
+    .{ .name = "libc.so", .system_name = "libc.so.6" },
+};
+
+/// Copy this machine's C runtime inputs into a platform's target directory, asking the C
+/// compiler where each one is.
+fn stageLinuxRuntimeInputs(gpa: Allocator, io: Io, target_dir: []const u8) !void {
+    for (linux_runtime_inputs) |input| {
+        const dest = try std.fs.path.join(gpa, &.{ target_dir, input.name });
+        defer gpa.free(dest);
+        if (Io.Dir.cwd().access(io, dest, .{})) |_| continue else |_| {}
+
+        const query = try std.fmt.allocPrint(gpa, "-print-file-name={s}", .{input.system_name});
+        defer gpa.free(query);
+        const found = try std.process.run(gpa, io, .{ .argv = &.{ "clang", query } });
+        defer gpa.free(found.stdout);
+        defer gpa.free(found.stderr);
+        // A file the compiler cannot find is echoed back as the bare name.
+        const src = std.mem.trim(u8, found.stdout, " \r\n");
+        if (!std.fs.path.isAbsolute(src)) {
+            std.debug.print("cannot find this machine's {s}; install the C library's development files (libc6-dev or glibc-devel)\n", .{input.system_name});
+            return error.LinuxRuntimeInputNotFound;
+        }
+        const cp = try std.process.run(gpa, io, .{ .argv = &.{ "cp", src, dest } });
+        defer gpa.free(cp.stdout);
+        defer gpa.free(cp.stderr);
+        switch (cp.term) {
+            .exited => |code| if (code != 0) return error.LinuxRuntimeInputNotFound,
+            else => return error.LinuxRuntimeInputNotFound,
+        }
+    }
+}
+
+/// Whether `perf stat` can count for this user. It is installed on machines where it is
+/// not permitted (`perf_event_paranoid`) or has no counters (most VMs), and there it
+/// exits without running the program it was given.
+var linux_perf_usable: ?bool = null;
+
+fn linuxPerfUsable(gpa: Allocator, io: Io) bool {
+    if (linux_perf_usable) |known| return known;
+    const usable = blk: {
+        const res = std.process.run(gpa, io, .{
+            .argv = &.{ "/usr/bin/perf", "stat", "-x", "|", "-e", "instructions,cycles,branch-misses", "--", "/bin/true" },
+        }) catch break :blk false;
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        break :blk switch (res.term) {
+            .exited => |code| code == 0 and std.mem.indexOf(u8, res.stderr, "<not supported>") == null,
+            else => false,
+        };
+    };
+    linux_perf_usable = usable;
+    return usable;
+}
+
 /// Build the minimal scrubbed environment for all timed/verified benchmark children.
 /// Strips `MallocNanoZone`, `Malloc*`, `DYLD_*`, `LD_*`, `GLIBC_TUNABLES` so allocator
 /// environment switches cannot skew Roc vs C measurements.
@@ -320,9 +387,10 @@ pub fn ensurePlatformHosts(gpa: Allocator, io: Io) !void {
             const src_stat = Io.Dir.cwd().statFile(io, host_c, .{}) catch break :blk false;
             break :blk src_stat.mtime.nanoseconds > lib_stat.mtime.nanoseconds;
         };
+        try Io.Dir.cwd().createDirPath(io, target_dir);
+        if (builtin.os.tag == .linux) try stageLinuxRuntimeInputs(gpa, io, target_dir);
         if (!need_rebuild) continue;
 
-        try Io.Dir.cwd().createDirPath(io, target_dir);
         const obj_path = try std.fs.path.join(gpa, &.{ target_dir, "host.o" });
         defer gpa.free(obj_path);
 
@@ -739,7 +807,7 @@ pub fn buildRocBinary(
     } else if (builtin.os.tag == .linux) {
         try argv.appendSlice(gpa, &.{ "/usr/bin/time", "-v" });
     }
-    try argv.appendSlice(gpa, &.{ compiler.bin, "build", "--no-cache", opt_flag, "--timings", out_flag, entry_abs });
+    try argv.appendSlice(gpa, &.{ compiler.bin, "build", "--no-cache", opt_flag, roc_target_flag, "--timings", out_flag, entry_abs });
 
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
@@ -814,10 +882,10 @@ pub fn runSandboxedOnce(
     } else if (builtin.os.tag == .linux) {
         try argv.append(gpa, "/usr/bin/time");
         try argv.append(gpa, "-v");
-        // Optional Linux hardware counters via `perf stat` when available
-        if (Io.Dir.cwd().access(io, "/usr/bin/perf", .{})) |_| {
+        // Hardware counters, on machines where `perf stat` can count.
+        if (linuxPerfUsable(gpa, io)) {
             try argv.appendSlice(gpa, &.{ "/usr/bin/perf", "stat", "-x", "|", "-e", "instructions,cycles,branch-misses", "--" });
-        } else |_| {}
+        }
     }
 
     try argv.append(gpa, bin_path);
