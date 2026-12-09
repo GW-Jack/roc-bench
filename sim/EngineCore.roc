@@ -788,7 +788,7 @@ EngineCore :: [].{
 						rm = Math.get_f64(est.res_mean, ridx)
 						rv = Math.get_f64(est.res_var, ridx)
 						zsc = rm / (rv.sqrt().max(1.0e-4))
-						if rm > 0.12 and zsc > 3.5 {
+						if rm > Manifold.residual_tau and zsc > Manifold.residual_z {
 							$caught = True
 							$cinfo = "caught ${Math.fmt_pct(rm)} on ${vname($variants, cx)} (z=${Math.fmt3(zsc)})"
 						}
@@ -947,6 +947,7 @@ EngineCore :: [].{
 					free_factors = if ri.code == 2 { 2.U64 } else { d }
 					vs_main = Manifold.distance_from_main(est, cid)
 					vs_main_need = Manifold.differs_above(free_factors)
+					wins = Manifold.targeted_wins(est, cid)
 					unproven_change = rep.classification != NoOp and vs_main <= vs_main_need
 					under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
 					collecting_why = if $max_factor_std > 0.09 {
@@ -967,7 +968,14 @@ EngineCore :: [].{
 						} else {
 							"${cls} (P=${Math.fmt3(top_p)})"
 						}
-						if rep.canary_alert { "${class_part}  +  CANARY ALERT" } else { class_part }
+						with_canary = if rep.canary_alert { "${class_part}  +  CANARY ALERT" } else { class_part }
+						if wins.len() == 0 {
+							with_canary
+						} else if wins.len() == 1 {
+							"${with_canary}  +  TARGETED WIN"
+						} else {
+							"${with_canary}  +  ${wins.len().to_str()} TARGETED WINS"
+						}
 					}
 					routing = if vr.trust == "tier1" { "tier1 (cloud-sandbox + author self-only workers)" } else { "tier2 (full volunteer + cloud fleet)" }
 					var $lines = [
@@ -1052,9 +1060,26 @@ EngineCore :: [].{
 						$lines = $lines.append("CANARY ALERTS: none")
 					}
 					$lines = $lines.append("")
+					# The class above speaks for the corpus. A repo the change improved on its own is listed here.
+					if wins.len() == 0 {
+						$lines = $lines.append("TARGETED WINS: none")
+					} else {
+						$lines = $lines.append("TARGETED WINS (beyond what the factors above predict for the repo):")
+						for win in wins {
+							$lines = $lines.append("  + repo=${rname($repos, win.repo)}  metric=${Format.metric_name(win.metric)}  ${Math.fmt_pct(win.delta)}  (z=${Math.fmt3(win.zscore)})")
+						}
+					}
+					$lines = $lines.append("")
 					$lines = $lines.append("next:")
 					if rep.canary_alert {
 						$lines = $lines.append("  roc-bench repro ${vr.id.to_str()} --repo ${rname($repos, rep.canary_repo)}")
+					} else {
+						match wins.first() {
+							Ok(win) => {
+								$lines = $lines.append("  roc-bench repro ${vr.id.to_str()} --repo ${rname($repos, win.repo)}")
+							}
+							Err(_) => {}
+						}
 					}
 					if under_sampled {
 						$lines = $lines.append("  roc-bench worker start --once")

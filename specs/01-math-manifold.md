@@ -112,6 +112,8 @@ Per-draw classification (mitigating the high-dimensional minimum winner's curse)
 
 Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_{x, p, k} > \tau_{\text{canary}}$ (default `+0.12`) with $z\text{-score} > 3.5$.
 
+Symmetrically, list a **Targeted Win** for every `(p, k)` with $\hat{r}_{x, p, k} < -\tau_{\text{canary}}$ and $z\text{-score} < -3.5$. The class describes the corpus: the fit sets a repo that departs from the factors aside as a residual precisely so that it cannot move them, so a change aimed at one benchmark leaves $z(x)$, and with it the class, where it was. Without the list such a change reads as `NO-OP`. A targeted win changes neither the class nor the exit code.
+
 A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`.
 
 Every class but `NO-OP` also requires that the candidate **differs from main**: $\hat{z}_x^\top \hat{\Sigma}_x^{-1} \hat{z}_x$ must exceed the 95% quantile of $\chi^2$ with as many degrees of freedom as $x$ has free factors (two under `COMPILE_ONLY`, otherwise $d$). The class probabilities cannot stand in for this test. A draw votes `EXPANSION` when the candidate is ahead in any one direction, and a wide posterior centred on main is ahead in some direction in nearly every draw, so a noisy A/A comparison votes `EXPANSION` with probability near one.

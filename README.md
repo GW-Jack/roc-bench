@@ -52,7 +52,8 @@ zig build test
 A round prints, per benchmark, compile time and (where the generated code differs) run time, each with its
 95% interval over the pairs, then the engine's verdict. The verdict is `COLLECTING` until 90% of the posterior
 agrees on one class and, for any class but `NO-OP`, the candidate differs from the base beyond its 95% region.
-A few noisy benchmarks do not get there; more pairs (`--pairs`) or more benchmarks do. Its measurements go into a store kept per base
+A few noisy benchmarks do not get there; more pairs (`--pairs`) or more benchmarks do. The class speaks for
+the benchmarks as a whole, so a win on one of them appears under `TARGETED WINS` and not in the class. Its measurements go into a store kept per base
 compiler (`data/rounds/<base hash>-<opt>`), which the other commands read with `--data-dir`.
 
 ### 4. Register Workers & Benchmarks, Submit Local `try` Commits

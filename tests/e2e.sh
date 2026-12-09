@@ -200,5 +200,70 @@ awk -F'|' 'NF != 36 { bad = 1 } END { exit bad }' "$DATA_DIR/round/observations.
 awk -F'|' 'NF != 36 { bad = 1 } END { exit bad }' "$DATA_DIR/observations.log"
 echo "PASS: round measured candidate vs base locally and pinned its store to the base"
 
+echo "=== 15. A change to one benchmark among many is reported as a targeted win, its mirror as a canary ==="
+# A hand-written store: eight benchmarks with identical code, and three candidates whose compile
+# times differ from main only by noise, except that codegen on bench_3 is 45% faster for the first
+# and 82% slower for the second.
+WINS_DIR="$DATA_DIR/wins"
+mkdir -p "$WINS_DIR"
+{
+    echo "VARIANT|0|main|main|tier2|-|roc|roc|-|-|auto|speed"
+    echo "VARIANT|1|one-win|try|tier1|-|e2e|roc|-|-|auto|speed"
+    echo "VARIANT|2|one-loss|try|tier1|-|e2e|roc|-|-|auto|speed"
+    echo "VARIANT|3|no-change|try|tier1|-|e2e|roc|-|-|auto|speed"
+} > "$WINS_DIR/variants.log"
+echo "WORKER|0|local|0|all-cloud-sandbox|e2e|-" > "$WINS_DIR/workers.log"
+: > "$WINS_DIR/repos.log"
+: > "$WINS_DIR/observations.log"
+# obs <variant> <repo> <frontend log ratio> <codegen log ratio>, each with a 1% standard error
+obs() {
+    echo "OBS|1|$1|0|$2|0|$3|$4|0.000000|0.000000|0|hash|0.000000|1|0|0|0|0|0|0|0|100.000|1000|0.000|0|1000|2000|0|0|1000|1000|0|0.010000|0.010000|0.000000|0.000000" >> "$WINS_DIR/observations.log"
+}
+for p in 0 1 2 3 4 5 6 7; do
+    echo "REPO|$p|bench_$p|general|public|1.000|0||benchmarks/none" >> "$WINS_DIR/repos.log"
+    noise="0.00$p"
+    obs 3 "$p" "$noise" "-0.002"
+    if [ "$p" -eq 3 ]; then
+        obs 1 "$p" "0.002" "-0.600"
+        obs 2 "$p" "-0.001" "0.600"
+    else
+        obs 1 "$p" "-0.004" "$noise"
+        obs 2 "$p" "0.003" "-$noise"
+    fi
+done
+obs 0 0 "0.004" "-0.005"
+obs 0 4 "-0.006" "0.004"
+obs 0 7 "0.002" "0.003"
+
+set +e
+WIN_OUT="$("$RB" --data-dir "$WINS_DIR" pr status 1)"
+WIN_EXIT=$?
+LOSS_OUT="$("$RB" --data-dir "$WINS_DIR" pr status 2)"
+LOSS_EXIT=$?
+SAME_OUT="$("$RB" --data-dir "$WINS_DIR" pr status 3)"
+set -e
+echo "$WIN_OUT"
+echo "$WIN_OUT" | grep -q "^VERDICT: .*  +  TARGETED WIN$"
+echo "$WIN_OUT" | grep -q "^  + repo=bench_3  metric=codegen_ct  -"
+echo "$WIN_OUT" | grep -q "^CANARY ALERTS: none$"
+echo "$WIN_OUT" | grep -q "^  roc-bench repro 1 --repo bench_3$"
+if [ "$(echo "$WIN_OUT" | grep -c "^  + repo=")" -ne 1 ]; then
+    echo "FAIL: exactly one targeted win was expected"
+    exit 1
+fi
+if [ "$WIN_EXIT" -ne 0 ] && [ "$WIN_EXIT" -ne 2 ]; then
+    echo "FAIL: a targeted win must not change the exit code to an alert, got $WIN_EXIT"
+    exit 1
+fi
+echo "$LOSS_OUT" | grep -q "^  ! repo=bench_3  metric=codegen_ct  +"
+echo "$LOSS_OUT" | grep -q "^TARGETED WINS: none$"
+if [ "$LOSS_EXIT" -ne 3 ]; then
+    echo "FAIL: expected exit 3 for the canary, got $LOSS_EXIT"
+    exit 1
+fi
+echo "$SAME_OUT" | grep -q "^TARGETED WINS: none$"
+echo "$SAME_OUT" | grep -q "^CANARY ALERTS: none$"
+echo "PASS: a one-benchmark win is listed, a one-benchmark loss alerts, and noise does neither"
+
 echo ""
 echo "ALL END-TO-END TESTS PASSED!"

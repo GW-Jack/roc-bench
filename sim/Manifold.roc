@@ -57,6 +57,47 @@ Manifold :: [].{
 		}
 	}
 
+	## A (repo, metric) cell where a candidate's measurements stand apart from what its
+	## factors predict for that repo.
+	ResidualCell : {
+		repo : U64,
+		metric : U64,
+		delta : F64,
+		zscore : F64,
+	}
+
+	## The size a residual must reach, and the z-score it must reach it with, before it is
+	## reported: as a canary alert when it is a regression, as a targeted win when it is an
+	## improvement.
+	residual_tau : F64
+	residual_tau = 0.12
+
+	residual_z : F64
+	residual_z = 3.5
+
+	## The cells where the candidate improved one repo beyond what its factors predict.
+	##
+	## The factors describe what a change does across the corpus, and the fit sets a repo
+	## that departs from them aside as a residual so that it cannot move them. A change
+	## aimed at one benchmark therefore leaves the factors, and so the class, where they
+	## were: without this list it reads as NO-OP.
+	targeted_wins : Estimator, U64 -> List(ResidualCell)
+	targeted_wins = |est, cand| {
+		var $wins = []
+		for p in 0.U64..<est.num_repos {
+			for k in 0.U64..<est.num_metrics {
+				ridx = (cand * est.num_repos + p) * est.num_metrics + k
+				rm = Math.get_f64(est.res_mean, ridx)
+				rv = Math.get_f64(est.res_var, ridx)
+				zsc = rm / (rv.sqrt().max(1.0e-4))
+				if rm < -residual_tau and zsc < -residual_z {
+					$wins = $wins.append({ repo: p, metric: k, delta: rm, zscore: zsc })
+				}
+			}
+		}
+		$wins
+	}
+
 	PrReport : {
 		variant : U64,
 		classification : PrClass,
@@ -620,7 +661,7 @@ Manifold :: [].{
 			std_signed_dist: var_d.sqrt(),
 			witness_variant: $top_witness,
 			top_direction: $top_dir,
-			canary_alert: $max_delta > 0.12 and $max_z > 3.5,
+			canary_alert: $max_delta > residual_tau and $max_z > residual_z,
 			canary_repo: $max_p,
 			canary_metric: $max_k,
 			canary_delta: $max_delta,
