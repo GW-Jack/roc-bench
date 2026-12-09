@@ -343,6 +343,14 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
         }
     }
 
+    var vid_buf: [24]u8 = undefined;
+    const vid_s = std.fmt.bufPrint(&vid_buf, "{d}", .{x}) catch unreachable;
+    var er = try engine_bridge.runEngine(gpa, io, o.engine_bin, &store, "pr-status", vid_s, "0");
+    defer er.deinit(gpa);
+    // The engine ends with its own `next:` footer, which names commands
+    // without this round's store.
+    const verdict_end = std.mem.indexOf(u8, er.output, "\nnext:") orelse er.output.len;
+
     var b1: [32]u8 = undefined;
     var b2: [32]u8 = undefined;
     var b3: [32]u8 = undefined;
@@ -370,17 +378,18 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
         } else {
             try outFmt(gpa, io, "RUNTIME:  not measured: all {d} built benchmark(s) have identical code\n", .{totals.same_code});
         }
+        // The geomeans count every benchmark. The engine's typical change does not: it sets
+        // aside the ones that stand apart, so the two differ by exactly these.
+        var lines = std.mem.splitScalar(u8, er.output[0..verdict_end], '\n');
+        var apart: usize = 0;
+        while (nextStandout(&lines)) |standout| : (apart += 1) {
+            try outFmt(gpa, io, "{s}{s} {s} {s}", .{ if (apart == 0) "APART:    " else "; ", standout.repo, standout.metric, standout.delta });
+        }
+        if (apart > 0) out(io, "\n          These are in the geomeans above and set aside in the engine's typical change below.\n");
         out(io, "          ± is the 95% interval over the pairs. Instruction counts repeat almost exactly; a time that moves while they do not is noise.\n");
     }
     out(io, "\n");
 
-    var vid_buf: [24]u8 = undefined;
-    const vid_s = std.fmt.bufPrint(&vid_buf, "{d}", .{x}) catch unreachable;
-    var er = try engine_bridge.runEngine(gpa, io, o.engine_bin, &store, "pr-status", vid_s, "0");
-    defer er.deinit(gpa);
-    // The engine ends with its own `next:` footer, which names commands
-    // without this round's store.
-    const verdict_end = std.mem.indexOf(u8, er.output, "\nnext:") orelse er.output.len;
     out(io, "ENGINE VERDICT (from every measurement in this store, each weighted by its ± above):\n");
     out(io, er.output[0..verdict_end]);
     try outFmt(gpa, io,
@@ -388,13 +397,79 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
         \\
         \\next:
         \\  roc-bench --data-dir {s} repo list
-        \\  roc-bench --data-dir {s} repro {d} --repo <name>
         \\
-    , .{ o.store_dir, o.store_dir, x });
+    , .{o.store_dir});
+    // The engine names the benchmark to reproduce when one stands apart.
+    if (engineReproArgs(er.output[verdict_end..])) |args| {
+        try outFmt(gpa, io, "  roc-bench --data-dir {s} repro {s}\n", .{ o.store_dir, args });
+    } else {
+        try outFmt(gpa, io, "  roc-bench --data-dir {s} repro {d} --repo <name>\n", .{ o.store_dir, x });
+    }
 
     if (totals.miscompiled > 0) return 3;
     if (totals.failed > 0) return 1;
     return er.exit_code;
+}
+
+/// A benchmark the engine set apart from the typical change: one line of its
+/// CANARY ALERTS or TARGETED WINS block.
+const Standout = struct { repo: []const u8, metric: []const u8, delta: []const u8 };
+
+/// The next standout in the engine's report, which writes one as
+/// `  ! repo=NAME  metric=METRIC  DELTA  (z=Z)`, with `+` in place of `!` for a win.
+fn nextStandout(lines: *std.mem.SplitIterator(u8, .scalar)) ?Standout {
+    while (lines.next()) |line| {
+        const rest = if (std.mem.startsWith(u8, line, "  ! repo="))
+            line["  ! repo=".len..]
+        else if (std.mem.startsWith(u8, line, "  + repo="))
+            line["  + repo=".len..]
+        else
+            continue;
+        var fields = std.mem.tokenizeScalar(u8, rest, ' ');
+        const repo = fields.next() orelse continue;
+        const metric = fields.next() orelse continue;
+        const delta = fields.next() orelse continue;
+        if (!std.mem.startsWith(u8, metric, "metric=")) continue;
+        return .{ .repo = repo, .metric = metric["metric=".len..], .delta = delta };
+    }
+    return null;
+}
+
+/// The arguments of the `repro` command in the engine's `next:` footer, if it names one.
+fn engineReproArgs(footer: []const u8) ?[]const u8 {
+    const prefix = "  roc-bench repro ";
+    var lines = std.mem.splitScalar(u8, footer, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, prefix)) return line[prefix.len..];
+    }
+    return null;
+}
+
+test "standouts and the repro command are read from the engine's report" {
+    const testing = std.testing;
+    const report =
+        \\CANARY ALERTS (change vs main; each stands apart from the typical change):
+        \\  ! repo=nbody_f64  metric=runtime  +154.1%  (z=65.504)
+        \\
+        \\TARGETED WINS (change vs main; each stands apart from the typical change):
+        \\  + repo=match_arms_4k  metric=codegen_ct  -46.4%  (z=-36.752)
+        \\
+        \\next:
+        \\  roc-bench repro 1 --repo nbody_f64
+        \\  roc-bench gaps
+    ;
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    const canary = nextStandout(&lines).?;
+    try testing.expectEqualStrings("nbody_f64", canary.repo);
+    try testing.expectEqualStrings("runtime", canary.metric);
+    try testing.expectEqualStrings("+154.1%", canary.delta);
+    const win = nextStandout(&lines).?;
+    try testing.expectEqualStrings("match_arms_4k", win.repo);
+    try testing.expectEqualStrings("codegen_ct", win.metric);
+    try testing.expectEqualStrings("-46.4%", win.delta);
+    try testing.expect(nextStandout(&lines) == null);
+    try testing.expectEqualStrings("1 --repo nbody_f64", engineReproArgs(report).?);
+    try testing.expect(engineReproArgs("next:\n  roc-bench gaps\n") == null);
 }
 
 test "pct shows a signed percentage and no negative zero" {

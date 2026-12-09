@@ -55,7 +55,8 @@ agrees on one class and, for any class but `NO-OP`, the candidate differs from t
 A few noisy benchmarks do not get there; more pairs (`--pairs`) or more benchmarks do. The class speaks for
 the benchmarks as a whole, so a win on one of them appears under `TARGETED WINS` and not in the class.
 `TYPICAL CHANGE PER METRIC` is the engine's estimate of that whole: what the change does to a benchmark that
-does not stand apart. Its measurements go into a store kept per base
+does not stand apart. The round's own geomeans count every benchmark, and its `APART` line names the ones
+that make the difference. The verdict covers this machine's instruction set only, as its `SCOPE` line says. Its measurements go into a store kept per base
 compiler (`data/rounds/<base hash>-<opt>`), which the other commands read with `--data-dir`.
 
 ### 4. Register Workers & Benchmarks, Submit Local `try` Commits
