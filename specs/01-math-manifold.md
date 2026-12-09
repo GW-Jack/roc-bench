@@ -119,6 +119,8 @@ Symmetrically, list a **Targeted Win** for every `(p, k)` with $\hat{r}_{x, p, k
 
 A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`.
 
+**Coverage is judged against the instruction sets the store has workers for.** A store whose workers are all arm64 leaves `x86_rt` out of the fit, pinned at main, and its verdict says it is about arm64 only; the mirror holds for x86. A `BOUNDARY` variant, whose x86 effect cannot be inferred from arm64, would otherwise wait for a measurement that such a store can never supply. That is the common case for a developer's round on one machine, and it is where most backend work lands. Once the store has a worker of the other instruction set, the verdict waits for it as before.
+
 Every class but `NO-OP` also requires that the candidate **differs from main**: $\hat{z}_x^\top \hat{\Sigma}_x^{-1} \hat{z}_x$ must exceed the 95% quantile of $\chi^2$ with as many degrees of freedom as $x$ has free factors (two under `COMPILE_ONLY`, otherwise $d$). The class probabilities cannot stand in for this test. A draw votes `EXPANSION` when the candidate is ahead in any one direction, and a wide posterior centred on main is ahead in some direction in nearly every draw, so a noisy A/A comparison votes `EXPANSION` with probability near one.
 
 ### 4.3 Profile Synthesis & Manifold Queries

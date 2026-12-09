@@ -923,7 +923,16 @@ EngineCore :: [].{
 					}
 					# Every class but NO-OP says the candidate differs from main, which the evidence must show.
 					# COMPILE_ONLY pins the two runtime factors and memory to zero, leaving two free.
-					free_factors = if ri.code == 2 { 2.U64 } else { d }
+					# A store with machines of one instruction set leaves the other's runtime factor out.
+					sole_runtime = Estimator.sole_runtime_factor($machine_arch)
+					free_factors = if ri.code == 2 {
+						2.U64
+					} else {
+						match sole_runtime {
+							Both => d
+							Sole(_) => d - 1
+						}
+					}
 					vs_main = Manifold.distance_from_main(est, cid)
 					vs_main_need = Manifold.differs_above(free_factors)
 					apart = Manifold.standouts(est, cid)
@@ -957,12 +966,24 @@ EngineCore :: [].{
 							"${with_canary}  +  ${wins.len().to_str()} TARGETED WINS"
 						}
 					}
+					# What the verdict covers: the instruction sets this store has workers for.
+					scope_line = match sole_runtime {
+						Both => "arm64 and x86"
+						Sole(measured) => {
+							if measured == 2 {
+								"arm64 only: this store has no x86 worker, so x86_rt is left out"
+							} else {
+								"x86 only: this store has no arm64 worker, so arm64_rt is left out"
+							}
+						}
+					}
 					routing = if vr.trust == "tier1" { "tier1 (cloud-sandbox + author self-only workers)" } else { "tier2 (full volunteer + cloud fleet)" }
 					var $lines = [
 						"VARIANT:      ${vr.name} (id=${vr.id.to_str()}, kind=${vr.kind}, scope=${vr.scope}, author=${vr.author})",
 						"ROUTING:      ${routing}",
 						"REGIME:       ${ri.label} (${ri.detail})",
 						"RUNS:         ${$cid_runs.to_str()} paired observations",
+						"SCOPE:        ${scope_line}",
 						"VERDICT:      ${verdict_line}",
 						"PROBS:        exp=${Math.fmt3(rep.p_expands)}  slide=${Math.fmt3(rep.p_slides)}  dom=${Math.fmt3(rep.p_dominated)}  noop=${Math.fmt3(rep.p_noop)}",
 						"VS_MAIN:      chi2=${Format.fmt2(vs_main)} over ${free_factors.to_str()} free factors (differs from main at 95% above ${Format.fmt2(vs_main_need)})",
@@ -975,7 +996,15 @@ EngineCore :: [].{
 					for j in 0.U64..<d {
 						zm = Math.get_f64(est.z_mean, cid * d + j)
 						zs = Math.get_f64(est.z_cov, cid * d * d + j * d + j).max(0.0).sqrt()
-						$lines = $lines.append("  ${Format.factor_name(j)}  ${Math.fmt_pct(zm)} +/- ${Format.fmt1_pct_unsigned(zs)}")
+						left_out = match sole_runtime {
+							Both => False
+							Sole(measured) => (j == 2 or j == 3) and j != measured
+						}
+						if left_out {
+							$lines = $lines.append("  ${Format.factor_name(j)}  not measured")
+						} else {
+							$lines = $lines.append("  ${Format.factor_name(j)}  ${Math.fmt_pct(zm)} +/- ${Format.fmt1_pct_unsigned(zs)}")
+						}
 					}
 					# Per-repo measured breakdown for compiler engineers
 					var $has_repo_obs = False

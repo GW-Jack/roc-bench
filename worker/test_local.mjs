@@ -103,6 +103,9 @@ async function call(method, urlPath, body, headers = {}) {
   assert.equal(w0.text.trim(), "OK|0");
   const w1 = await call("POST", "/api/workers/register", "WORKER|cloud-sandbox|0|all-cloud-sandbox|jack|pub1");
   assert.equal(w1.text.trim(), "OK|1");
+  // An x86 worker that never reports: with it in the fleet, a verdict has to answer for x86 too.
+  const w2 = await call("POST", "/api/workers/register", "WORKER|x86-node|1|public-signed||pub2");
+  assert.equal(w2.text.trim(), "OK|2");
 }
 
 // 3. Register repos (2 public + 1 private)
@@ -165,6 +168,7 @@ await Promise.all(pending);
   assert.equal(s2.exitCode, 2, `expected exit 2 for boundary cross-arch guard, got ${s2.exitCode}:\n${s2.text}`);
   assert.ok(s2.text.includes("REGIME:       BOUNDARY"));
   assert.ok(s2.text.includes("VERDICT:      COLLECTING"));
+  assert.ok(s2.text.includes("SCOPE:        arm64 and x86"));
 }
 
 // 8. Verify live /snapshot.txt, R2 backup archive, and portable log export (including worker_sig!)

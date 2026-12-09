@@ -91,6 +91,10 @@ echo "$OUT_VOL2"
 echo "$OUT_VOL2" | grep -q "x=1"
 echo "PASS: Tier-2 promotion verified (volunteer-node picked up signed/approved variant 1)"
 
+# An x86 worker that never reports: with it in the fleet, a verdict has to answer for x86 too,
+# which is what the BOUNDARY check below relies on.
+curl -sf -X POST "$URL/api/workers/register" --data-binary "WORKER|x86-node|1|public-signed|community|-" >/dev/null
+
 echo "=== 11. Verify all CLI manifold queries & 3-Stage Regimes (COMPILE_ONLY / MONOTONE / BOUNDARY) ==="
 "$RB" --url "$URL" gaps
 "$RB" --url "$URL" pr list
@@ -275,6 +279,58 @@ echo "$ALL_OUT" | grep -q "^  codegen_ct   -6[0-2]\.[0-9]% "
 echo "$ALL_OUT" | grep -q "^TARGETED WINS: none$"
 echo "$ALL_OUT" | grep -q "^CANARY ALERTS: none$"
 echo "PASS: a one-benchmark win is listed, a one-benchmark loss alerts, noise does neither, and a shared win is the typical change"
+
+echo "=== 16. A verdict covers the instruction sets the store has workers for ==="
+# A hand-written store with one arm64 worker: a candidate whose code grew (so its effect on x86
+# cannot be inferred) and whose runtime is 10% better on every benchmark.
+SCOPE_DIR="$DATA_DIR/scope"
+mkdir -p "$SCOPE_DIR"
+{
+    echo "VARIANT|0|main|main|tier2|-|roc|roc|-|-|auto|speed"
+    echo "VARIANT|1|faster|try|tier1|-|e2e|roc|-|-|auto|speed"
+} > "$SCOPE_DIR/variants.log"
+echo "WORKER|0|local|0|all-cloud-sandbox|e2e|-" > "$SCOPE_DIR/workers.log"
+: > "$SCOPE_DIR/repos.log"
+: > "$SCOPE_DIR/observations.log"
+# run <variant> <repo> <runtime log ratio> <.text log ratio> <same code>
+run() {
+    echo "OBS|1|$1|0|$2|0|0.001000|0.002000|$3|0.000000|0|hash|$4|$5|0|0|0|0|0|0|0|100.000|1000|50.000|4000|1000|2000|0|0|1000|1000|0|0.010000|0.010000|0.010000|0.000000" >> "$SCOPE_DIR/observations.log"
+}
+for p in 0 1 2 3 4 5 6 7; do
+    echo "REPO|$p|bench_$p|general|public|1.000|0||benchmarks/none" >> "$SCOPE_DIR/repos.log"
+    run 1 "$p" "-0.10$p" "0.020000" 0
+done
+run 0 0 "0.004000" "0.000000" 1
+run 0 4 "-0.005000" "0.000000" 1
+run 0 7 "0.003000" "0.000000" 1
+
+set +e
+ARM_OUT="$("$RB" --data-dir "$SCOPE_DIR" pr status 1)"
+ARM_EXIT=$?
+set -e
+echo "$ARM_OUT"
+echo "$ARM_OUT" | grep -q "^REGIME:       BOUNDARY"
+echo "$ARM_OUT" | grep -q "^SCOPE:        arm64 only"
+echo "$ARM_OUT" | grep -q "^VERDICT:      EXPANSION (P="
+echo "$ARM_OUT" | grep -q "^  x86_rt       not measured$"
+echo "$ARM_OUT" | grep -q "^  arm64_rt     -9\.[0-9]% "
+if [ "$ARM_EXIT" -ne 0 ]; then
+    echo "FAIL: expected a verdict (exit 0) from a store with arm64 workers only, got $ARM_EXIT"
+    exit 1
+fi
+# The same measurements in a store that also has an x86 worker wait for it.
+echo "WORKER|1|x86-node|1|public-signed|e2e|-" >> "$SCOPE_DIR/workers.log"
+set +e
+BOTH_OUT="$("$RB" --data-dir "$SCOPE_DIR" pr status 1)"
+BOTH_EXIT=$?
+set -e
+echo "$BOTH_OUT" | grep -q "^SCOPE:        arm64 and x86"
+echo "$BOTH_OUT" | grep -q "^VERDICT:      COLLECTING"
+if [ "$BOTH_EXIT" -ne 2 ]; then
+    echo "FAIL: expected exit 2 while the store's x86 worker has measured nothing, got $BOTH_EXIT"
+    exit 1
+fi
+echo "PASS: an arm64-only store gives an arm64 verdict, and a store with an x86 worker waits for x86"
 
 echo ""
 echo "ALL END-TO-END TESTS PASSED!"

@@ -129,6 +129,38 @@ Estimator := {
 		factor_of(arch, k)
 	}
 
+	## Whether any machine measures runtime on the given runtime factor (2 = arm64, 3 = x86).
+	measures_runtime_on : List(U64), U64 -> Bool
+	measures_runtime_on = |machine_arch, factor| {
+		var $found = False
+		for arch in machine_arch {
+			if factor_of(arch, 2) == factor {
+				$found = True
+			}
+		}
+		$found
+	}
+
+	## The one runtime factor a set of machines measures, when it measures only one.
+	##
+	## What a store can say about a variant is bounded by the instruction sets it has
+	## machines for. A runtime factor that none of them measures is left out of the fit,
+	## pinned at main, so that a verdict is about the instruction sets that were measured
+	## and does not wait for one that never will be. A store with machines of both, or with
+	## none yet, keeps both factors and the prior that ties them.
+	sole_runtime_factor : List(U64) -> [Sole(U64), Both]
+	sole_runtime_factor = |machine_arch| {
+		arm = measures_runtime_on(machine_arch, 2)
+		x86 = measures_runtime_on(machine_arch, 3)
+		if arm and !x86 {
+			Sole(2)
+		} else if x86 and !arm {
+			Sole(3)
+		} else {
+			Both
+		}
+	}
+
 	init : World -> Estimator
 	init = |w| {
 		init_dynamic(
@@ -288,6 +320,8 @@ Estimator := {
 		var $z_mean = est.z_mean
 		var $z_cov = est.z_cov
 		var $z_chol = est.z_chol
+		sole_runtime = sole_runtime_factor(est.machine_arch)
+
 		# Residuals start closed on every fit: one carried over from an earlier fit would keep
 		# its share of an effect the factors should now be offered first.
 		var $res_mean = Math.zeros(n * p_cnt * k_cnt)
@@ -353,30 +387,43 @@ Estimator := {
 					z3 = Math.get_f64($z_mean, x * d + 3)
 					z4 = Math.get_f64($z_mean, x * d + 4)
 					compile_dist2 = gauss_prec * (z0 * z0 + z1 * z1)
-					tail = if regime == 2 {
-						(nu + 2.0) / (nu + compile_dist2)
-					} else {
-						rt_dist2 = ((su2 + sa2) * (z2 * z2 + z3 * z3) - 2.0 * su2 * z2 * z3) / det_rt
-						(nu + 5.0) / (nu + compile_dist2 + rt_dist2 + gauss_prec * z4 * z4)
-					}
-					prior_prec = tail * gauss_prec
+					pin_prec = 1.0e6
 					p_off = x * d * d
-					$prec = Math.set_f64($prec, p_off + 0 * d + 0, prior_prec)
-					$prec = Math.set_f64($prec, p_off + 1 * d + 1, prior_prec)
 					if regime == 2 {
 						# Stage 0 (COMPILE_ONLY): identical machine code -> runtime & RSS provably 0
-						pin_prec = 1.0e6
+						prior_prec = gauss_prec * (nu + 2.0) / (nu + compile_dist2)
+						$prec = Math.set_f64($prec, p_off + 0 * d + 0, prior_prec)
+						$prec = Math.set_f64($prec, p_off + 1 * d + 1, prior_prec)
 						$prec = Math.set_f64($prec, p_off + 2 * d + 2, pin_prec)
 						$prec = Math.set_f64($prec, p_off + 3 * d + 3, pin_prec)
 						$prec = Math.set_f64($prec, p_off + 4 * d + 4, pin_prec)
 					} else {
-						rt_diag = tail * (su2 + sa2) / det_rt
-						rt_off = -tail * su2 / det_rt
-						$prec = Math.set_f64($prec, p_off + 2 * d + 2, rt_diag)
-						$prec = Math.set_f64($prec, p_off + 3 * d + 3, rt_diag)
-						$prec = Math.set_f64($prec, p_off + 2 * d + 3, rt_off)
-						$prec = Math.set_f64($prec, p_off + 3 * d + 2, rt_off)
-						$prec = Math.set_f64($prec, p_off + 4 * d + 4, prior_prec)
+						match sole_runtime {
+							Both => {
+								rt_dist2 = ((su2 + sa2) * (z2 * z2 + z3 * z3) - 2.0 * su2 * z2 * z3) / det_rt
+								tail = (nu + 5.0) / (nu + compile_dist2 + rt_dist2 + gauss_prec * z4 * z4)
+								$prec = Math.set_f64($prec, p_off + 2 * d + 2, tail * (su2 + sa2) / det_rt)
+								$prec = Math.set_f64($prec, p_off + 3 * d + 3, tail * (su2 + sa2) / det_rt)
+								$prec = Math.set_f64($prec, p_off + 2 * d + 3, -tail * su2 / det_rt)
+								$prec = Math.set_f64($prec, p_off + 3 * d + 2, -tail * su2 / det_rt)
+								$prec = Math.set_f64($prec, p_off + 0 * d + 0, tail * gauss_prec)
+								$prec = Math.set_f64($prec, p_off + 1 * d + 1, tail * gauss_prec)
+								$prec = Math.set_f64($prec, p_off + 4 * d + 4, tail * gauss_prec)
+							}
+							Sole(measured) => {
+								# The measured runtime factor keeps its marginal prior, variance su2 + sa2;
+								# the other is pinned at main.
+								unmeasured = if measured == 2 { 3.U64 } else { 2.U64 }
+								z_rt = if measured == 2 { z2 } else { z3 }
+								rt_prec = 1.0 / (su2 + sa2)
+								tail = (nu + 4.0) / (nu + compile_dist2 + rt_prec * z_rt * z_rt + gauss_prec * z4 * z4)
+								$prec = Math.set_f64($prec, p_off + measured * d + measured, tail * rt_prec)
+								$prec = Math.set_f64($prec, p_off + unmeasured * d + unmeasured, pin_prec)
+								$prec = Math.set_f64($prec, p_off + 0 * d + 0, tail * gauss_prec)
+								$prec = Math.set_f64($prec, p_off + 1 * d + 1, tail * gauss_prec)
+								$prec = Math.set_f64($prec, p_off + 4 * d + 4, tail * gauss_prec)
+							}
+						}
 					}
 				} else {
 					# Composition prior mean = sum of parent Z_means
