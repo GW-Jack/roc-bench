@@ -38,13 +38,13 @@ Runs one optimization round on this machine, start to finish, with no coordinato
 - **Exit code:** the engine's verdict code, 1 if a benchmark could not be measured, 3 if the candidate's program printed something else than the base's.
 
 #### `--opt <level>` (global)
-The opt level the compiler a command names builds benchmarks with: `speed` (default), `size`, `native` or `dev`. A variant is a compiler binary at one opt level: `try`, `pr eval` and `compose` record it, and workers build with it. A coordinator that does not record opt levels (`/api/health` without `|opt`) refuses a variant at any level but `speed`. `pass-audit` measures `speed` only.
+The opt level the compiler a command names builds benchmarks with: `speed` (default), `size`, `native` or `dev`. A variant is a compiler binary at one opt level: `try`, `pr eval` and `compose` record it, and workers build with it. A coordinator's `main` is the one variant that is not registered by a command: `bin publish main` states its opt level along with its compiler, and it cannot change once something has been measured against it. A coordinator that does not record opt levels (`/api/health` without `|opt`) refuses a variant at any level but `speed`. `pass-audit` measures `speed` only.
 
 #### `roc-bench try [REV] [--base main] [--wait] [--confidence 0.90] [--budget <cost>] [--only-local]`
 Evaluates an **unmerged local commit** (default `HEAD`, or a local diff/patch against `--base`) before opening a GitHub PR:
 - Packages the commit diff or prebuilt ReleaseFast compiler artifact (signed by the user's CLI key).
 - **Routing / Trust:** Untrusted unmerged `try` commits run only on the **author's own workers** and **dedicated cloud sandbox pool**—never on other volunteers' bare machines.
-- With `--wait`, streams compact progress lines until posterior classification confidence reaches `--confidence` (or `--budget` expires).
+- With `--wait` against a coordinator, asks for the verdict every `--poll-secs` (10) until there is one or `--wait-secs` (3600) have passed, printing a progress line whenever the run count or tentative verdict changes. The exit code is the verdict's. `try` measures nothing itself: workers do, and on one machine `round` is the command that does both.
 
 Example output:
 ```text

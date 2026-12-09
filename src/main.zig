@@ -54,7 +54,7 @@ fn printHelp(io: Io) void {
         \\  gaps                                     Active milestone progress & highest-payoff gaps
         \\  round [name] [--compiler PATH] [--base PATH] [--base-opt LEVEL] [--suite S | --repo R] [--filter Q] [--pairs 5]
         \\        [--no-aa] [--no-c] [--keep-scratch]  Measure a compiler against a base on this machine, start to finish
-        \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--local-only] [--wait]
+        \\  try [name] [--compiler PATH] [--author U] [--scope monotone|boundary|auto] [--cross-arch] [--local-only] [--wait [--wait-secs 3600] [--poll-secs 10]]
         \\                                           Register a compiler for the fleet's workers to measure
         \\  pr list | pr eval <name> [--compiler PATH] [--scope monotone|boundary|auto] | pr approve <id> | pr status <id>
         \\  compose <idA> <idB> [--compiler PATH]    Register or project PR composition
@@ -215,6 +215,15 @@ fn manifestMatchesFilter(m: manifest_mod.Manifest, suite_filter: ?[]const u8, su
             return false;
     }
     return true;
+}
+
+/// What follows `label` on its line of an engine report, e.g. the verdict after `VERDICT:`.
+fn reportField(report: []const u8, label: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, label)) return std.mem.trim(u8, line[label.len..], " \r");
+    }
+    return "";
 }
 
 fn queryEngine(
@@ -753,6 +762,7 @@ pub fn main(init: std.process.Init) !u8 {
                 compiler,
                 git_sha,
                 "-",
+                opts.opt,
                 tok,
             );
             defer up.deinit(gpa);
@@ -933,7 +943,7 @@ pub fn main(init: std.process.Init) !u8 {
     // TRY (Unmerged Local Commit -> Tier-1 Cloud / Self-Only)
     // -------------------------------------------------------------------------
     if (std.mem.eql(u8, cmd, "try")) {
-        const try_value_flags = [_][]const u8{ "--compiler", "--author", "--scope", "--target", "--token", "--git-sha" };
+        const try_value_flags = [_][]const u8{ "--compiler", "--author", "--scope", "--target", "--token", "--git-sha", "--poll-secs", "--wait-secs" };
         const name = firstPositional(rest, &try_value_flags) orelse "try-local";
         const compiler = findFlagValue(rest, "--compiler") orelse opts.roc_bin;
         const author = findFlagValue(rest, "--author") orelse (init.environ_map.get("USER") orelse "dev");
@@ -991,6 +1001,7 @@ pub fn main(init: std.process.Init) !u8 {
                     compiler,
                     findFlagValue(rest, "--git-sha"),
                     "-",
+                    opts.opt,
                     tok,
                 )) |up_val| {
                     var up = up_val;
@@ -1024,14 +1035,48 @@ pub fn main(init: std.process.Init) !u8 {
         writeStdout(io, out);
 
         if (hasFlag(rest, "--wait")) {
-            var er = try queryEngine(gpa, io, opts, "pr-status", vid_str, "1");
-            defer er.deinit(gpa);
-            writeStdout(io, er.output);
-            if (er.exit_code == 2) {
-                // `try` registers the variant and measures nothing itself.
-                writeStdout(io, "\nNothing measures this variant until a worker takes its jobs (`roc-bench worker start`).\nTo measure a compiler on this machine in one command, run `roc-bench round`.\n");
+            if (opts.url == null) {
+                // `try` registers the variant and measures nothing itself, and a local store has no workers.
+                var er = try queryEngine(gpa, io, opts, "pr-status", vid_str, "1");
+                defer er.deinit(gpa);
+                writeStdout(io, er.output);
+                if (er.exit_code == 2) {
+                    writeStdout(io, "\nNothing measures this variant until a worker takes its jobs (`roc-bench worker start`).\nTo measure a compiler on this machine in one command, run `roc-bench round`.\n");
+                }
+                return er.exit_code;
             }
-            return er.exit_code;
+            // The fleet measures it. Ask the coordinator until it has a verdict or the wait runs out.
+            const poll_secs = std.fmt.parseInt(i64, findFlagValue(rest, "--poll-secs") orelse "10", 10) catch 10;
+            const wait_secs = std.fmt.parseInt(i64, findFlagValue(rest, "--wait-secs") orelse "3600", 10) catch 3600;
+            var waited: i64 = 0;
+            var last_progress: []u8 = try gpa.dupe(u8, "");
+            defer gpa.free(last_progress);
+            while (true) {
+                var er = try queryEngine(gpa, io, opts, "pr-status", vid_str, "1");
+                defer er.deinit(gpa);
+                if (er.exit_code != 2 or waited >= wait_secs) {
+                    writeStdout(io, "\n");
+                    writeStdout(io, er.output);
+                    if (er.exit_code == 2) {
+                        const gave_up = try std.fmt.allocPrint(gpa, "\nStill collecting after {d}s. `roc-bench pr status {s}` asks again; `roc-bench worker status` shows who is measuring.\n", .{ waited, vid_str });
+                        defer gpa.free(gave_up);
+                        writeStdout(io, gave_up);
+                    }
+                    return er.exit_code;
+                }
+                const progress = try std.fmt.allocPrint(gpa, "{s}; {s}", .{ reportField(er.output, "RUNS:"), reportField(er.output, "VERDICT:") });
+                if (std.mem.eql(u8, progress, last_progress)) {
+                    gpa.free(progress);
+                } else {
+                    gpa.free(last_progress);
+                    last_progress = progress;
+                    const line = try std.fmt.allocPrint(gpa, "waiting [{d}s]: {s}\n", .{ waited, progress });
+                    defer gpa.free(line);
+                    writeStdout(io, line);
+                }
+                try io.sleep(Io.Duration.fromSeconds(poll_secs), .awake);
+                waited += poll_secs;
+            }
         }
         return 0;
     }
@@ -1093,7 +1138,7 @@ pub fn main(init: std.process.Init) !u8 {
                     const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
                     const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), hasFlag(rest, "--approve"));
                     defer if (tok) |t| gpa.free(t);
-                    if (artifacts.uploadAndRegister(gpa, io, init.environ_map, url, vid_num, tier, target, compiler, findFlagValue(rest, "--git-sha"), sig_str, tok)) |up_val| {
+                    if (artifacts.uploadAndRegister(gpa, io, init.environ_map, url, vid_num, tier, target, compiler, findFlagValue(rest, "--git-sha"), sig_str, opts.opt, tok)) |up_val| {
                         var up = up_val;
                         up.deinit(gpa);
                     } else |_| {}
@@ -1160,7 +1205,7 @@ pub fn main(init: std.process.Init) !u8 {
                     const target = findFlagValue(rest, "--target") orelse artifacts.hostTarget();
                     const tok = try artifacts.resolveToken(gpa, io, init.environ_map, findFlagValue(rest, "--token"), true);
                     defer if (tok) |t| gpa.free(t);
-                    if (artifacts.uploadAndRegister(gpa, io, init.environ_map, url, vid_num, "keep", target, comp_bin, findFlagValue(rest, "--git-sha"), "-", tok)) |up_val| {
+                    if (artifacts.uploadAndRegister(gpa, io, init.environ_map, url, vid_num, "keep", target, comp_bin, findFlagValue(rest, "--git-sha"), "-", opts.opt, tok)) |up_val| {
                         var up = up_val;
                         up.deinit(gpa);
                     } else |_| {}
@@ -1721,6 +1766,12 @@ pub fn main(init: std.process.Init) !u8 {
             const priv_dir = findFlagValue(rest, "--private-repo-dir");
             const keep_scratch = hasFlag(rest, "--keep-scratch");
 
+            // A job can fail on this machine alone, such as a benchmark that does not build
+            // here; its lease is left to expire and the worker takes the next job. Several
+            // failures in a row are about the machine, not a benchmark, and stop the worker.
+            const max_consecutive_failures = 3;
+            var consecutive_failures: u32 = 0;
+
             var completed: u64 = 0;
             while (completed < max_jobs) : (completed += 1) {
                 const poll_payload = try std.fmt.allocPrint(gpa, "POLL|{s}\n", .{wid_str});
@@ -1803,6 +1854,7 @@ pub fn main(init: std.process.Init) !u8 {
                     runner.runInterleavedRocPair(gpa, io, x_compiler, .{ .bin = ref_bin, .opt = ref_opt }, repo_path, m, pairs, scratch, !is_aa);
 
                 if (pair_res) |pr| {
+                    consecutive_failures = 0;
                     const result_head = try std.fmt.allocPrint(
                         gpa,
                         "RESULT|{s}|{s}|{s}|{s}|{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}|-|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.3}|{d}|{d:.3}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}",
@@ -1846,7 +1898,18 @@ pub fn main(init: std.process.Init) !u8 {
                         writeStderr(io, "worker: MISCOMPILE detected and reported to coordinator!\n");
                         return 3;
                     }
-                    return err;
+                    consecutive_failures += 1;
+                    const failed_msg = try std.fmt.allocPrint(
+                        gpa,
+                        "worker[{s}]: lease={s} repo={s} failed on this machine ({s}); its lease is left to expire\n",
+                        .{ wid_str, lid, repo_name, @errorName(err) },
+                    );
+                    defer gpa.free(failed_msg);
+                    writeStderr(io, failed_msg);
+                    if (consecutive_failures >= max_consecutive_failures) {
+                        writeStderr(io, "worker: stopping after several failed jobs in a row\n");
+                        return err;
+                    }
                 }
             }
             return 0;

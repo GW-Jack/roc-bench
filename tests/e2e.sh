@@ -332,5 +332,80 @@ if [ "$BOTH_EXIT" -ne 2 ]; then
 fi
 echo "PASS: an arm64-only store gives an arm64 verdict, and a store with an x86 worker waits for x86"
 
+echo "=== 17. A fleet: jobs are spread over the benchmarks, and \`try --wait\` waits for the verdict ==="
+# A second coordinator whose one worker is this script: it takes each job and answers with a
+# made-up result (noise of at most 1%, identical code), so nothing is built or run.
+FLEET_PORT=$((PORT + 1))
+FLEET_URL="http://127.0.0.1:$FLEET_PORT"
+FLEET_DIR="$DATA_DIR/fleet"
+FLEET_REPOS=12
+# Enough jobs for five runs of the candidate on every benchmark, well past the verdict.
+FLEET_JOBS=70
+mkdir -p "$FLEET_DIR"
+"$RB" --data-dir "$FLEET_DIR" --web-dir "$ROOT/web" --roc-bin "$ROC_BIN" \
+    coordinator start --host 127.0.0.1 --port "$FLEET_PORT" >"$FLEET_DIR/coord.log" 2>&1 &
+FLEET_PID=$!
+trap 'kill "$FLEET_PID" 2>/dev/null || true; cleanup' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if curl -sf "$FLEET_URL/api/health" >/dev/null; then break; fi
+    sleep 0.2
+done
+curl -sf -X POST "$FLEET_URL/api/workers/register" --data-binary "WORKER|stand-in|0|all-cloud-sandbox|e2e|-" >/dev/null
+p=0
+while [ "$p" -lt "$FLEET_REPOS" ]; do
+    curl -sf -X POST "$FLEET_URL/api/repos/register" --data-binary "REPO|bench_$p|general|public|1.000|0||benchmarks/none" >/dev/null
+    p=$((p + 1))
+done
+
+( set +e
+  "$RB" --url "$FLEET_URL" --allow-debug-compiler try spread --compiler "$ROC_BIN" --local-only \
+      --wait --poll-secs 1 --wait-secs 90 >"$FLEET_DIR/try.out" 2>&1
+  echo "$?" >"$FLEET_DIR/try.exit" ) &
+TRY_PID=$!
+# Let `try` register its variant and report that nothing has run yet.
+sleep 2
+
+: >"$FLEET_DIR/candidate_jobs.txt"
+i=0
+while [ "$i" -lt "$FLEET_JOBS" ]; do
+    i=$((i + 1))
+    job="$(curl -sf -X POST "$FLEET_URL/api/jobs/poll" --data-binary "POLL|0")"
+    case "$job" in
+        JOB\|*) ;;
+        *) echo "FAIL: the stand-in worker was refused a job: $job"; exit 1 ;;
+    esac
+    lid="$(echo "$job" | cut -d'|' -f2)"
+    x="$(echo "$job" | cut -d'|' -f3)"
+    xref="$(echo "$job" | cut -d'|' -f4)"
+    repo="$(echo "$job" | cut -d'|' -f5)"
+    [ "$x" != "$xref" ] && echo "$repo" >>"$FLEET_DIR/candidate_jobs.txt"
+    y="$(echo "$i" | awk '{ printf "%.6f", (($1 * 7919) % 21 - 10) / 1000 }')"
+    curl -sf -X POST "$FLEET_URL/api/jobs/submit" --data-binary \
+        "RESULT|$lid|$x|$xref|$repo|0|$y|$y|$y|0.000000|0|hash|0.000000|1|-|0|0|0|0|0|0|0|100|1000|50|4000|1000|2000|0|0|1000|1000|0|0.010000|0.010000|0.010000|0.000000" >/dev/null
+    sleep 0.1
+done
+wait "$TRY_PID"
+cat "$FLEET_DIR/try.out"
+
+if [ "$(cat "$FLEET_DIR/try.exit")" != "0" ]; then
+    echo "FAIL: \`try --wait\` should have waited for a verdict and exited 0, got $(cat "$FLEET_DIR/try.exit")"
+    exit 1
+fi
+grep -q "^waiting \[0s\]: 0 paired observations on 0 of $FLEET_REPOS benchmarks" "$FLEET_DIR/try.out"
+grep -q "^VERDICT:      NO-OP (P=" "$FLEET_DIR/try.out"
+grep -q "^RUNS:  .* on $FLEET_REPOS of $FLEET_REPOS benchmarks$" "$FLEET_DIR/try.out"
+# The worker went on taking jobs after the verdict. Every benchmark was run, and none was
+# given more than two runs beyond the least-run one.
+COVERED="$(sort -u "$FLEET_DIR/candidate_jobs.txt" | wc -l | tr -d ' ')"
+MOST="$(sort "$FLEET_DIR/candidate_jobs.txt" | uniq -c | sort -rn | head -1 | awk '{print $1}')"
+LEAST="$(sort "$FLEET_DIR/candidate_jobs.txt" | uniq -c | sort -n | head -1 | awk '{print $1}')"
+if [ "$COVERED" -ne "$FLEET_REPOS" ] || [ "$((MOST - LEAST))" -gt 2 ]; then
+    echo "FAIL: candidate jobs covered $COVERED of $FLEET_REPOS benchmarks, between $LEAST and $MOST runs each"
+    sort "$FLEET_DIR/candidate_jobs.txt" | uniq -c
+    exit 1
+fi
+kill "$FLEET_PID" 2>/dev/null || true
+echo "PASS: candidate jobs covered all $FLEET_REPOS benchmarks ($LEAST to $MOST runs each) and \`try --wait\` returned the verdict"
+
 echo ""
 echo "ALL END-TO-END TESTS PASSED!"

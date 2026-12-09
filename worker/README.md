@@ -31,8 +31,14 @@ export ROC_BENCH_URL="https://roc-bench-coordinator.<your-subdomain>.workers.dev
 # Save admin/upload tokens once (~/.config/roc-bench/credentials, mode 0600)
 ./roc-bench auth set --admin "$ADMIN_TOKEN" --upload "$UPLOAD_TOKEN"
 
-# Publish a ReleaseFast main binary (zstd-compressed, 32 MiB multipart, BLAKE3-deduped)
-./roc-bench bin publish main --compiler ../roc/zig-out/bin/roc
+# Publish a ReleaseFast main binary (zstd-compressed, 32 MiB multipart, BLAKE3-deduped).
+# This also states the opt level the fleet builds benchmarks with for main (default speed).
+./roc-bench --opt native bin publish main --compiler ../roc/zig-out/bin/roc
+
+# A binary is for the target of the machine that publishes it. Publish main, and each
+# variant (by id), once from a machine of every target that should measure it:
+./roc-bench bin publish main --compiler /path/to/linux/roc    # run on a Linux worker
+./roc-bench bin publish 7 --compiler /path/to/linux/roc
 
 # List published binaries
 ./roc-bench bin ls
@@ -40,6 +46,38 @@ export ROC_BENCH_URL="https://roc-bench-coordinator.<your-subdomain>.workers.dev
 # Any agent or worker fetches & verifies automatically (~5s cold, <0.5s cached):
 MAIN_ROC=$(./roc-bench bin path main)
 ./roc-bench repro --compiler ./zig-out/bin/roc --repo collatz_400k
+```
+
+A variant with published binaries is run from them and from nothing else, so every machine
+measures the same compiler: a worker is not offered a variant that has no binary for its
+target (`IDLE|no_binary_of_main_for_this_worker` when that variant is `main`). A variant with
+no published binary at all (`try --local-only`) is a path on its author's own machine.
+
+## Workers
+
+A worker needs a checkout of this repository, since benchmarks are registered by their path
+in it, and runs from its root:
+
+```bash
+./roc-bench worker init --name my-box --trust all-cloud-sandbox
+./roc-bench worker start --worker-id <id> --max-jobs 50 --pairs 5
+```
+
+On Linux it also needs `clang` with the C library's development files (`libc6-dev` or
+`glibc-devel`), `ar`, `zstd` and GNU `/usr/bin/time`. Benchmarks are built for the glibc
+target and linked against the machine's own C library, the one their C baselines link.
+Hardware counters are read with `perf stat` where it is permitted and reported as zero
+where it is not.
+
+## Run the Coordinator Locally
+
+`wrangler dev --local` runs this Worker, its Durable Object and an R2 bucket on one machine,
+with nothing deployed. It is how to try a fleet of several machines, or a virtual machine,
+before deploying:
+
+```bash
+cd worker
+npx wrangler dev --local --port 8787 --var ADMIN_TOKEN:dev-admin --var UPLOAD_TOKEN:dev-upload
 ```
 
 ## Deploy to Cloudflare

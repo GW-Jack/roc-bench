@@ -261,6 +261,9 @@ pub fn uploadAndRegister(
     compiler_path: []const u8,
     git_sha_opt: ?[]const u8,
     maintainer_sig: []const u8,
+    /// The opt level the variant builds benchmarks with. It matters for `main`,
+    /// whose opt level is stated by publishing its compiler.
+    opt: []const u8,
     auth_token: ?[]const u8,
 ) !UploadResult {
     const hash_arr = try crypto.blake3FileHex(gpa, io, compiler_path);
@@ -392,8 +395,8 @@ pub fn uploadAndRegister(
 
     const reg_payload = try std.fmt.allocPrint(
         gpa,
-        "ARTIFACT|{d}|{s}|{s}|{s}|{s}|{d}|{s}\n",
-        .{ variant_id, target, blake3, detected_sha, enc_used, compressed_bytes, maintainer_sig },
+        "ARTIFACT|{d}|{s}|{s}|{s}|{s}|{d}|{s}|{s}\n",
+        .{ variant_id, target, blake3, detected_sha, enc_used, compressed_bytes, maintainer_sig, opt },
     );
     defer gpa.free(reg_payload);
     var rresp = try client.postTextAuth(gpa, io, base_url, "/api/artifacts/register", reg_payload, auth_token);

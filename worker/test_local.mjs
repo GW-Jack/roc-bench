@@ -94,7 +94,7 @@ async function call(method, urlPath, body, headers = {}) {
 {
   const r = await call("GET", "/api/health");
   assert.equal(r.status, 200);
-  assert.equal(r.text.trim(), "OK|roc-bench-coordinator-v1");
+  assert.equal(r.text.trim(), "OK|roc-bench-coordinator-v1|opt");
 }
 
 // 2. Register workers (volunteer public-signed + cloud all-cloud-sandbox)
@@ -242,6 +242,50 @@ await Promise.all(pending);
   assert.equal(ms.text.trim(), "OK|updated");
   const snap = await call("GET", "/snapshot.txt");
   assert.ok(snap.text.includes("Beat Tuned C Across the Board"));
+}
+
+// 9a. Opt levels: a variant keeps the one it was registered with, an unknown one is refused,
+// workers are told both sides of a job, and main's is fixed once something is measured against it.
+{
+  const v = await call("POST", "/api/variants/register", "VARIANT|native-try|try|tier1|-|jack|roc-cand3|blake3-3|-|auto|native");
+  assert.ok(v.text.startsWith("OK|"));
+  const bad = await call("POST", "/api/variants/register", "VARIANT|bad|try|tier1|-|jack|roc|b|-|auto|fastest");
+  assert.equal(bad.status, 400);
+  const logs = await call("GET", "/api/export/logs");
+  assert.ok(logs.text.split("\n").some((l) => l.startsWith("VARIANT|") && l.includes("|native-try|") && l.endsWith("|native")));
+  assert.ok(logs.text.split("\n").some((l) => l.startsWith("VARIANT|0|main|") && l.endsWith("|speed")));
+  const poll = await call("POST", "/api/jobs/poll", "POLL|1");
+  assert.ok(poll.text.startsWith("JOB|"), `expected JOB, got ${poll.text}`);
+  const job = poll.text.trim().split("|");
+  assert.equal(job.length, 16, `a JOB carries the opt level of both compilers: ${poll.text}`);
+  assert.ok(["speed", "native"].includes(job[14]) && ["speed", "native"].includes(job[15]));
+  const fixed = await call(
+    "POST",
+    "/api/artifacts/register",
+    "ARTIFACT|0|arm64-macos|abcdef0123456789abcdef0123456789|0e3bb199|zstd|72500000|-|native",
+    { authorization: "Bearer test-secret" },
+  );
+  assert.equal(fixed.status, 409, "main's opt level must not change once observations exist");
+}
+
+// 9a2. A variant with published binaries is measured only where one of them runs. Main is
+// published for arm64-macos alone here, so an x86_64-linux worker gets no job, and gets one
+// once main is published for its target.
+{
+  const reg = await call("POST", "/api/workers/register", "WORKER|linux-x64|1|all-cloud-sandbox|jack|-");
+  const wid = reg.text.trim().split("|")[1];
+  const none = await call("POST", "/api/jobs/poll", `POLL|${wid}`);
+  assert.equal(none.text.trim(), "IDLE|no_binary_of_main_for_this_worker");
+  const pub = await call(
+    "POST",
+    "/api/artifacts/register",
+    "ARTIFACT|0|x86_64-linux|1111111111111111aaaaaaaaaaaaaaaa|0e3bb199|zstd|72500000|-",
+    { authorization: "Bearer test-secret" },
+  );
+  assert.equal(pub.status, 200);
+  const some = await call("POST", "/api/jobs/poll", `POLL|${wid}`);
+  assert.ok(some.text.startsWith("JOB|"), `expected JOB, got ${some.text}`);
+  assert.ok(some.text.includes("|artifact:x86_64-linux:1111111111111111aaaaaaaaaaaaaaaa:zstd|"));
 }
 
 // 9b. A worker's standard errors over its pairs are stored, exported, and handed to the engine

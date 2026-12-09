@@ -52,7 +52,14 @@ interface VariantRow {
   binary_blake3: string;
   maintainer_sig: string;
   scope: string;
+  // The `roc build --opt` level this variant builds benchmarks with. A variant is a compiler
+  // binary at one opt level.
+  opt: string;
 }
+
+const OPT_LEVELS = ["speed", "size", "native", "dev"];
+// Rows written before variants carried an opt level were all measured at speed.
+const DEFAULT_OPT = "speed";
 
 interface RepoRow {
   id: number;
@@ -329,6 +336,12 @@ export class CoordinatorDOBase {
       ["se_rt", "REAL NOT NULL DEFAULT 0.0"],
       ["se_rss", "REAL NOT NULL DEFAULT 0.0"],
     ];
+    const variantCols = new Set(
+      [...this.sql.exec<{ name: string }>("PRAGMA table_info(variants)")].map((c) => c.name),
+    );
+    if (!variantCols.has("opt")) {
+      this.sql.exec(`ALTER TABLE variants ADD COLUMN opt TEXT NOT NULL DEFAULT '${DEFAULT_OPT}'`);
+    }
     const existingCols = new Set(
       [...this.sql.exec<{ name: string }>("PRAGMA table_info(observations)")].map((c) => c.name),
     );
@@ -416,10 +429,11 @@ export class CoordinatorDOBase {
     this.sql.exec("DELETE FROM leases WHERE expires_at <= ?", nowSec());
   }
 
-  private serializeForEngine(cmd: string, arg1: string, arg2: string): string {
+  private serializeForEngine(cmd: string, arg1: string, arg2: string, extraRecords: string[] = []): string {
     this.pruneExpiredLeases();
     const out: string[] = [];
     out.push(`CMD|${cmd}|${arg1}|${arg2}`);
+    out.push(...extraRecords);
 
     const ms = this.sql.exec("SELECT id, title, target_ratio FROM milestone WHERE singleton = 1").one();
     out.push(`MILESTONE|${ms.id}|${ms.title}|${Number(ms.target_ratio).toFixed(3)}`);
@@ -449,9 +463,23 @@ export class CoordinatorDOBase {
     return `${out.join("\n")}\n`;
   }
 
-  private runEngine(cmd: string, arg1 = "", arg2 = ""): EngineResult {
-    const payload = this.serializeForEngine(cmd, arg1, arg2);
+  private runEngine(cmd: string, arg1 = "", arg2 = "", extraRecords: string[] = []): EngineResult {
+    const payload = this.serializeForEngine(cmd, arg1, arg2, extraRecords);
     return runWasmEngine(this.wasmModule, payload);
+  }
+
+  // The variants a worker on `target` cannot obtain the compiler of. A variant with published
+  // binaries is run from them and from nothing else, so that every machine measures the same
+  // compiler; one published for other targets only cannot be measured on this one. A variant
+  // with no published binary is a path on its author's own machine.
+  private unobtainableRecords(target: string): string[] {
+    const rows = this.sql.exec<{ variant_id: number }>(
+      `SELECT DISTINCT variant_id FROM variant_artifacts
+       WHERE variant_id NOT IN (SELECT variant_id FROM variant_artifacts WHERE target = ?)
+       ORDER BY variant_id ASC`,
+      target,
+    );
+    return [...rows].map((r) => `UNOBTAINABLE|${r.variant_id}`);
   }
 
   private getCachedSnapshot(): string {
@@ -469,7 +497,7 @@ export class CoordinatorDOBase {
     lines.push(`MILESTONE|${ms.id}|${ms.title}|${Number(ms.target_ratio).toFixed(3)}`);
     for (const v of this.sql.exec<VariantRow>("SELECT * FROM variants ORDER BY id ASC")) {
       lines.push(
-        `VARIANT|${v.id}|${v.name}|${v.kind}|${v.trust}|${v.parents}|${v.author}|${v.compiler_path}|${v.binary_blake3}|${v.maintainer_sig}|${v.scope}`,
+        `VARIANT|${v.id}|${v.name}|${v.kind}|${v.trust}|${v.parents}|${v.author}|${v.compiler_path}|${v.binary_blake3}|${v.maintainer_sig}|${v.scope}|${v.opt}`,
       );
     }
     for (const r of this.sql.exec<RepoRow>("SELECT * FROM repos ORDER BY id ASC")) {
@@ -530,7 +558,8 @@ export class CoordinatorDOBase {
     try {
       // 1. Health, Live Snapshot, and Portable Evidence Export
       if (method === "GET" && path === "/api/health") {
-        return textResp("OK|roc-bench-coordinator-v1\n", 200, "text/plain; charset=utf-8", 0);
+        // `|opt` says this coordinator records each variant's opt level and hands it to its workers.
+        return textResp("OK|roc-bench-coordinator-v1|opt\n", 200, "text/plain; charset=utf-8", 0);
       }
       if (method === "GET" && path === "/snapshot.txt") {
         return textResp(this.getCachedSnapshot(), 200, "text/plain; charset=utf-8");
@@ -703,15 +732,19 @@ export class CoordinatorDOBase {
           const blake3 = parts[7] || "-";
           const sig = parts[8] || "-";
           const scope = parts[9] || "auto";
+          const opt = parts[10] || DEFAULT_OPT;
+          if (!OPT_LEVELS.includes(opt)) {
+            return textResp(`ERR|unknown_opt|${opt}\n`, 400, "text/plain; charset=utf-8", 1);
+          }
 
           const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM variants").one();
           const vid = Number(nextRow.nid);
           this.sql.exec(
-            `INSERT INTO variants (id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            vid, name, kind, trust, parents, author, compilerPath, blake3, sig, scope,
+            `INSERT INTO variants (id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope, opt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            vid, name, kind, trust, parents, author, compilerPath, blake3, sig, scope, opt,
           );
-          this.addEvent("VARIANT", `Registered ${name} (${kind}, ${trust}, scope=${scope}) by ${author}`);
+          this.addEvent("VARIANT", `Registered ${name} (${kind}, ${trust}, scope=${scope}, opt=${opt}) by ${author}`);
           this.bumpVersion();
           return textResp(`OK|${vid}\n`, 200, "text/plain; charset=utf-8", 0);
         }
@@ -742,6 +775,7 @@ export class CoordinatorDOBase {
           const encoding = parts[5] || "zstd";
           const compressedBytes = parseIntOr(parts[6], 0);
           const sig = parts[7] || "-";
+          const opt = parts[8] || "";
 
           const vRows = [...this.sql.exec<VariantRow>("SELECT * FROM variants WHERE id = ?", vid)];
           if (vRows.length === 0) {
@@ -750,6 +784,20 @@ export class CoordinatorDOBase {
           const isProtected = vid === 0 || vRows[0].trust === "tier2";
           if (isProtected ? !this.isAuthorizedAdmin(req) : !this.isAuthorizedUploader(req)) {
             return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          // Every other variant states its opt level when it is registered. `main` exists from
+          // the start, so publishing its compiler is where its opt level is stated: this is
+          // what makes the fleet's base any compiler at any opt level. It cannot change once
+          // something has been measured against it.
+          if (vid === 0 && opt.length > 0 && opt !== vRows[0].opt) {
+            if (!OPT_LEVELS.includes(opt)) {
+              return textResp(`ERR|unknown_opt|${opt}\n`, 400, "text/plain; charset=utf-8", 1);
+            }
+            const measured = Number(this.sql.exec("SELECT COUNT(*) AS c FROM observations").one().c);
+            if (measured > 0) {
+              return textResp(`ERR|main_opt_is_fixed|${vRows[0].opt}\n`, 409, "text/plain; charset=utf-8", 1);
+            }
+            this.sql.exec("UPDATE variants SET opt = ? WHERE id = 0", opt);
           }
 
           this.sql.exec(
@@ -830,7 +878,7 @@ export class CoordinatorDOBase {
           }
           const wkTarget = targetForArch(wkRows[0].arch);
 
-          const er = this.runEngine("next-job", widStr);
+          const er = this.runEngine("next-job", widStr, "", this.unobtainableRecords(wkTarget));
           const respLine = er.output.trim();
           if (!respLine.startsWith("JOB|")) {
             return textResp(`${respLine}\n`, 200, "text/plain; charset=utf-8", 0);
@@ -863,7 +911,7 @@ export class CoordinatorDOBase {
           const vxSig = ax.length > 0 && ax[0].maintainer_sig !== "-" ? ax[0].maintainer_sig : vx.maintainer_sig;
           const vxHash = ax.length > 0 ? ax[0].blake3 : vx.binary_blake3;
 
-          const jobResp = `JOB|${lid}|${x}|${xRef}|${p}|${isAa}|${isCRef}|${reason}|${vxPath}|${vrefPath}|${rp.source_path}|${rp.name}|${vxSig}|${vxHash}\n`;
+          const jobResp = `JOB|${lid}|${x}|${xRef}|${p}|${isAa}|${isCRef}|${reason}|${vxPath}|${vrefPath}|${rp.source_path}|${rp.name}|${vxSig}|${vxHash}|${vx.opt}|${vref.opt}\n`;
           return textResp(jobResp, 200, "text/plain; charset=utf-8", 0);
         }
 
