@@ -22,7 +22,6 @@ Scheduler :: [].{
 	select_job_with_costs = |est, repo_cost, active_variants, frontier_rel, m, cand_start, canary_beta, rng| {
 		d = est.latent_dim
 		p_cnt = est.num_repos
-		m_cnt = est.num_machines
 		k_cnt = est.num_metrics
 
 		var $best_score = -1.0
@@ -39,27 +38,20 @@ Scheduler :: [].{
 				for p in 0.U64..<p_cnt {
 					cost = Math.get_f64(repo_cost, p).max(0.25)
 
-					# Exact Sherman-Morrison trace(Delta Sigma_z(x)) across all K metrics observed in one run
+					# Exact Sherman-Morrison trace(Delta Sigma_z(x)) across all K metrics observed in one run.
+					# A metric observes one factor, so its loading is that factor's unit vector and
+					# Sigma_z(x) * w is a column of Sigma_z(x).
 					var $trace_red = 0.0
 					for k in 0.U64..<k_cnt {
-						c = World.coord(p, m, k, m_cnt, k_cnt)
-						w_off = c * d
+						f = Estimator.machine_factor(est.machine_arch, m, k)
 						s = Math.get_f64(est.sigma_mk, m * k_cnt + k)
 						s2 = (s * s).max(1.0e-6)
-
-						# Compute v = Sigma_z(x) * w_c
-						var $w_dot_v = 0.0
 						var $v_norm2 = 0.0
 						for i in 0.U64..<d {
-							var $vi = 0.0
-							for j in 0.U64..<d {
-								$vi = $vi + Math.get_f64(est.z_cov, cov_off + i * d + j) * Math.get_f64(est.w_est, w_off + j)
-							}
-							wi = Math.get_f64(est.w_est, w_off + i)
-							$w_dot_v = $w_dot_v + wi * $vi
-							$v_norm2 = $v_norm2 + $vi * $vi
+							vi = Math.get_f64(est.z_cov, cov_off + i * d + f)
+							$v_norm2 = $v_norm2 + vi * vi
 						}
-						$trace_red = $trace_red + $v_norm2 / (s2 + $w_dot_v)
+						$trace_red = $trace_red + $v_norm2 / (s2 + Math.get_f64(est.z_cov, cov_off + f * d + f))
 					}
 
 					# Broad suite coverage first, then canary regression confirmation:
@@ -136,28 +128,21 @@ Scheduler :: [].{
 			est
 		} else {
 			d = est.latent_dim
-			m_cnt = est.num_machines
 			k_cnt = est.num_metrics
 			cov_off = x * d * d
 			var $z_cov = est.z_cov
 
 			for k in 0.U64..<k_cnt {
-				c = World.coord(p, m, k, m_cnt, k_cnt)
-				w_off = c * d
+				f = Estimator.machine_factor(est.machine_arch, m, k)
 				s = Math.get_f64(est.sigma_mk, m * k_cnt + k)
 				s2 = (s * s).max(1.0e-6)
 
+				# v = Sigma_z(x) * e_f, the column of the factor this metric observes
 				var $v = List.with_capacity(d)
-				var $w_dot_v = 0.0
 				for i in 0.U64..<d {
-					var $vi = 0.0
-					for j in 0.U64..<d {
-						$vi = $vi + Math.get_f64($z_cov, cov_off + i * d + j) * Math.get_f64(est.w_est, w_off + j)
-					}
-					$v = $v.append($vi)
-					$w_dot_v = $w_dot_v + Math.get_f64(est.w_est, w_off + i) * $vi
+					$v = $v.append(Math.get_f64($z_cov, cov_off + i * d + f))
 				}
-				denom = s2 + $w_dot_v
+				denom = s2 + Math.get_f64($v, f)
 				for i in 0.U64..<d {
 					vi = Math.get_f64($v, i)
 					for j in 0.U64..<d {
@@ -190,7 +175,6 @@ Scheduler :: [].{
 				machine_arch: est.machine_arch,
 				variant_parents: est.variant_parents,
 				sigma_mk: est.sigma_mk,
-				w_est: est.w_est,
 				z_mean: est.z_mean,
 				z_cov: $z_cov,
 				z_chol: est.z_chol,

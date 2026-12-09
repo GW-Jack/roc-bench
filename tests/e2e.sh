@@ -250,10 +250,9 @@ echo "$WIN_OUT" | grep -q "^VERDICT: .*  +  TARGETED WIN$"
 echo "$WIN_OUT" | grep -q "^  + repo=bench_3  metric=codegen_ct  -"
 echo "$WIN_OUT" | grep -q "^CANARY ALERTS: none$"
 echo "$WIN_OUT" | grep -q "^  roc-bench repro 1 --repo bench_3$"
-# The estimate for the corpus stays at no change in the units of the measurement, and identical
-# code is not given a predicted runtime.
-echo "$WIN_OUT" | grep -q "^PREDICTED CHANGE PER METRIC"
-echo "$WIN_OUT" | grep -q "^  runtime       0.0%  (identical code)$"
+# The typical change stays at none: the one benchmark does not move it.
+echo "$WIN_OUT" | grep -q "^TYPICAL CHANGE PER METRIC"
+echo "$WIN_OUT" | grep -q "^  codegen_ct   [-+ ]0\.[0-9]% "
 if [ "$(echo "$WIN_OUT" | grep -c "^  + repo=")" -ne 1 ]; then
     echo "FAIL: exactly one targeted win was expected"
     exit 1
@@ -270,12 +269,12 @@ if [ "$LOSS_EXIT" -ne 3 ]; then
 fi
 echo "$SAME_OUT" | grep -q "^TARGETED WINS: none$"
 echo "$SAME_OUT" | grep -q "^CANARY ALERTS: none$"
-# A change every benchmark shares belongs to the factors: the predicted codegen change is the
-# measured one (log ratios -0.90 to -0.97, so -59% to -62%), and no benchmark stands apart.
+# A change every benchmark shares is the typical change: it reads as the measured one
+# (log ratios -0.90 to -0.97, so -59% to -62%), and no benchmark stands apart.
 echo "$ALL_OUT" | grep -q "^  codegen_ct   -6[0-2]\.[0-9]% "
 echo "$ALL_OUT" | grep -q "^TARGETED WINS: none$"
 echo "$ALL_OUT" | grep -q "^CANARY ALERTS: none$"
-echo "PASS: a one-benchmark win is listed, a one-benchmark loss alerts, noise does neither, and a shared win stays in the factors"
+echo "PASS: a one-benchmark win is listed, a one-benchmark loss alerts, noise does neither, and a shared win is the typical change"
 
 echo ""
 echo "ALL END-TO-END TESTS PASSED!"

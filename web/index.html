@@ -594,18 +594,6 @@
       color: var(--muted);
       margin-bottom: 8px;
     }
-    .fp-bar {
-      display: flex;
-      height: 7px;
-      border-radius: 999px;
-      overflow: hidden;
-      background: #ece8f6;
-    }
-    .fp-0 { background: #6366f1; }
-    .fp-1 { background: #a855f7; }
-    .fp-2 { background: #059669; }
-    .fp-3 { background: #0284c7; }
-    .fp-4 { background: #f59e0b; }
 
     /* Package Detail Drawer */
     .detail-panel {
@@ -778,7 +766,7 @@
     <section class="card">
       <div class="sec-head">
         <h2>Package &amp; Benchmark Explorer</h2>
-        <div class="hint">Click any Roc package to inspect its C parity, inferred bottleneck mix (W&#770;), and canary history</div>
+        <div class="hint">Click any Roc package to inspect its C parity and canary history</div>
       </div>
 
       <div class="filter-bar">
@@ -856,7 +844,6 @@
             id: parseInt(p[1], 10), name: p[2], archetype: p[3], vis: p[4],
             mainVsC: parseFloat(p[5]), frontierVsC: parseFloat(p[6]), beatsProb: parseFloat(p[7]),
             beatsC: p[8] === "1", novelty: parseFloat(p[9]), canary: p[10] === "1", canaryInfo: p[11],
-            w: [parseFloat(p[12]), parseFloat(p[13]), parseFloat(p[14]), parseFloat(p[15]), parseFloat(p[16])],
           });
         } else if (tag === "WORKER") {
           data.workers.push({
@@ -1092,7 +1079,6 @@
       const detail = document.getElementById("repo-detail");
       if (sel) {
         detail.className = "detail-panel open";
-        const factorNames = ["Frontend", "Codegen", "ARM64 RT", "x86-64 RT", "Mem / ARC"];
         detail.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
             <div>
@@ -1113,15 +1099,6 @@
                 main: <strong>${sel.mainVsC.toFixed(2)}x C</strong> &rarr; open frontier: <strong>${sel.frontierVsC.toFixed(2)}x C</strong>
               </div>
             </div>
-            <div>
-              <div style="font-size:12px;font-weight:700;margin-bottom:6px">Inferred Conic Bottleneck Fingerprint (W&#770;)</div>
-              <div class="fp-bar" style="height:10px;margin-bottom:6px">
-                ${sel.w.map((v, i) => `<div class="fp-${i}" style="width:${(v * 100).toFixed(1)}%" title="${factorNames[i]}: ${(v * 100).toFixed(0)}%"></div>`).join("")}
-              </div>
-              <div style="font-family:var(--mono);font-size:11px;color:var(--muted)">
-                ${sel.w.map((v, i) => v > 0.01 ? `${factorNames[i]} ${(v * 100).toFixed(0)}%` : "").filter(Boolean).join(" &middot; ")}
-              </div>
-            </div>
           </div>`;
       } else {
         detail.className = "detail-panel";
@@ -1139,9 +1116,6 @@
             <span>${r.vis}</span>
             <span>&middot;</span>
             <span>nov ${r.novelty.toFixed(2)}</span>
-          </div>
-          <div class="fp-bar">
-            ${r.w.map((v, i) => `<div class="fp-${i}" style="width:${(v * 100).toFixed(1)}%"></div>`).join("")}
           </div>
         </div>`).join("");
     }

@@ -57,17 +57,17 @@ DELTA_HV:     +0.011
 SIGNED_DIST:  -0.024 ± 0.005  (outside M̂_-)
 WITNESS:      comp(3+5)
 
-INTRINSIC FACTORS (lower is better):
+TYPICAL CHANGE PER METRIC (lower is better):
   frontend_ct   +0.2% ± 0.5%  (neutral)
   codegen_ct    -1.1% ± 0.6%
   arm64_rt      -6.8% ± 0.9%  <-- primary win
   x86_rt        -5.4% ± 0.8%  <-- primary win
-  mem_arc       -3.9% ± 0.5%
+  peak_rss      -3.9% ± 0.5%
 
 VS IDIOMATIC C (projected release profile):
   arm64_rt      1.04x C -> 0.97x C  (BEATS C!)
   x86_rt        1.11x C -> 1.05x C
-  mem_arc       1.08x C -> 1.04x C
+  peak_rss      1.08x C -> 1.04x C
 
 CANARY ALERTS:
   ! repo=deep_nested_records  metric=runtime  +37.4% (z=46.2)  [4/4 runs]
@@ -81,9 +81,9 @@ next:
 ```
 Exit code: `3` (canary alert).
 
-`pr status` prints, under the factors, a `PREDICTED CHANGE PER METRIC` block: what the factors imply for frontend time, codegen time, runtime and peak RSS across the repos. This is the estimate to compare with measurements; the factors themselves are latent and offset one another.
+`pr status` prints a `TYPICAL CHANGE PER METRIC` block: the engine's estimate, one row per factor, of what the candidate does to a benchmark that does not stand apart. It is a robust centre and not a geomean, so a few benchmarks with large changes do not move it; those are listed below it.
 
-It also prints a `TARGETED WINS` block: every repo and metric the candidate improved beyond what its factors predict, with the same thresholds as a canary alert in the other direction. `CANARY ALERTS` lists every regression of that kind, not only the worst. Both show the cell's change against main. The verdict line gains `+ TARGETED WIN`; the class and the exit code are unchanged. A change aimed at one benchmark shows up here and not in the class.
+It also prints a `TARGETED WINS` block: every repo and metric the candidate improved beyond the typical change, with the same thresholds as a canary alert in the other direction. `CANARY ALERTS` lists every regression of that kind, not only the worst. Both show the cell's change against main. The verdict line gains `+ TARGETED WIN`; the class and the exit code are unchanged. A change aimed at one benchmark shows up here and not in the class.
 
 #### `roc-bench pr eval <pr#> [--wait] [--confidence 0.90]`
 Queues an open GitHub PR into the fleet (once approved by a maintainer label or allowlist, fans out across the full volunteer + cloud fleet).
@@ -120,8 +120,8 @@ Runs locally before submission:
 - Rejects flaky or non-deterministic benchmarks with actionable diagnostics (e.g., *"output hash differed across runs"* or *"variance 14.2% — check disk I/O or wall-clock seed"*).
 
 #### `roc-bench repo submit [--public <git-url> | --private-local]`
-- **`--public <git-url>`:** Registers the pinned commit/manifest in the public corpus, dispatches $d + 2$ D-optimal cold-start probes, and reports the inferred conic loadings $\hat{W}_p$, **Novelty Score**, and (if a C baseline is present) initial Roc-vs-C ratio.
-- **`--private-local`:** Registers the repo *only* on the user's local worker. The worker pulls signed approved PR binaries, benchmarks them against the proprietary codebase locally, and uploads only anonymized paired log-ratios and inferred loadings $\hat{W}_p$. Zero source code ever leaves the user's machine.
+- **`--public <git-url>`:** Registers the pinned commit/manifest in the public corpus, dispatches $d + 2$ D-optimal cold-start probes, and reports the **Novelty Score** and (if a C baseline is present) initial Roc-vs-C ratio.
+- **`--private-local`:** Registers the repo *only* on the user's local worker. The worker pulls signed approved PR binaries, benchmarks them against the proprietary codebase locally, and uploads only anonymized paired log-ratios. Zero source code ever leaves the user's machine.
 
 ---
 

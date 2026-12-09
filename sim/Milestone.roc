@@ -20,8 +20,6 @@ Milestone :: [].{
 		frontier_vs_c_rt : F64,
 		beats_c_prob : F64,
 		beats_c : Bool,
-		w_rt : List(F64),
-		w_fe : List(F64),
 		canary_caught : Bool,
 		canary_info : Str,
 	}
@@ -116,7 +114,7 @@ Milestone :: [].{
 	##   1: codegen_ct  (0.0 ref — compile guardrail)
 	##   2: arm64_rt    (+0.131 => ~1.14x C at launch)
 	##   3: x86_rt      (+0.174 => ~1.19x C at launch)
-	##   4: mem_arc     (+0.148 => ~1.16x C at launch)
+	##   4: peak_rss    (+0.148 => ~1.16x C at launch)
 	launch_c_log_gap : U64 -> F64
 	launch_c_log_gap = |j| {
 		if j == 2 {
@@ -160,17 +158,7 @@ Milestone :: [].{
 	evaluate = |w, est, main_var, preview_var, open_cands| {
 		d = est.latent_dim
 		p_cnt = est.num_repos
-		m_cnt = est.num_machines
 		k_cnt = est.num_metrics
-
-		# Compute corpus mean runtime loading W̄_rt to measure per-repo Novelty Score
-		var $mean_w_rt = Math.zeros(d)
-		for p in 0.U64..<p_cnt {
-			c_arm = World.coord(p, 0, 2, m_cnt, k_cnt)
-			for j in 0.U64..<d {
-				$mean_w_rt = Math.add_at($mean_w_rt, j, Math.get_f64(est.w_est, c_arm * d + j) / p_cnt.to_f64())
-			}
-		}
 
 		# Build per-repo telemetry & coverage
 		var $repos = List.with_capacity(p_cnt)
@@ -194,14 +182,8 @@ Milestone :: [].{
 		}
 
 		for p in 0.U64..<p_cnt {
-			# Average ARM64 (m=0) and x86-64 (m=3) runtime loading for repo p
-			c_arm = World.coord(p, 0, 2, m_cnt, k_cnt)
-			c_x86 = World.coord(p, 3, 2, m_cnt, k_cnt)
-			c_fe = World.coord(p, 0, 0, m_cnt, k_cnt)
-
-			var $w_rt = List.with_capacity(d)
-			var $w_fe = List.with_capacity(d)
-			var $nov_sq = 0.0
+			# A repo's runtime is the mean of the two instruction sets' runtime factors.
+			w_rt = [0.0, 0.0, 0.5, 0.5, 0.0]
 			var $launch_gap_p = 0.0
 			var $main_delta_p = 0.0
 			var $prev_delta_p = 0.0
@@ -210,14 +192,7 @@ Milestone :: [].{
 			repo_c_offset = ((p % 7).to_f64() - 3.0) * 0.016
 
 			for j in 0.U64..<d {
-				wr = 0.5 * (Math.get_f64(est.w_est, c_arm * d + j) + Math.get_f64(est.w_est, c_x86 * d + j))
-				wf = Math.get_f64(est.w_est, c_fe * d + j)
-				$w_rt = $w_rt.append(wr)
-				$w_fe = $w_fe.append(wf)
-
-				diff_n = Math.get_f64(est.w_est, c_arm * d + j) - Math.get_f64($mean_w_rt, j)
-				$nov_sq = $nov_sq + diff_n * diff_n
-
+				wr = Math.get_f64(w_rt, j)
 				$launch_gap_p = $launch_gap_p + wr * launch_c_log_gap(j)
 				$main_delta_p = $main_delta_p + wr * Math.get_f64(est.z_mean, main_var * d + j)
 				$prev_delta_p = $prev_delta_p + wr * Math.get_f64(est.z_mean, $best_open_var * d + j)
@@ -231,9 +206,9 @@ Milestone :: [].{
 			# Posterior std of main_delta_p from Sigma_z(main_var)
 			var $var_p = 0.0001
 			for i in 0.U64..<d {
-				wi = Math.get_f64($w_rt, i)
+				wi = Math.get_f64(w_rt, i)
 				for j in 0.U64..<d {
-					wj = Math.get_f64($w_rt, j)
+					wj = Math.get_f64(w_rt, j)
 					$var_p = $var_p + wi * Math.get_f64(est.z_cov, main_var * d * d + i * d + j) * wj
 				}
 			}
@@ -273,7 +248,7 @@ Milestone :: [].{
 			}
 
 			# Normalize novelty into [0.15, 0.98]; boost repos that caught a canary!
-			raw_nov = ($nov_sq.sqrt() * 2.4 + (if $caught { 0.42 } else { 0.0 }) + (if is_private_repo(p) { 0.12 } else { 0.0 })).min(0.98).max(0.18)
+			raw_nov = ((if $caught { 0.42.F64 } else { 0.0 }) + (if is_private_repo(p) { 0.12 } else { 0.0 })).min(0.98).max(0.18)
 
 			$repos = $repos.append({
 				id: p,
@@ -286,8 +261,6 @@ Milestone :: [].{
 				frontier_vs_c_rt: ratio_vs_c(log_prev_c),
 				beats_c_prob: p_beats_main,
 				beats_c: beats_m,
-				w_rt: $w_rt,
-				w_fe: $w_fe,
 				canary_caught: $caught,
 				canary_info: $cinfo,
 			})

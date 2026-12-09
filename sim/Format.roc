@@ -133,7 +133,7 @@ Format :: [].{
 		} else if j == 3 {
 			"x86_rt     "
 		} else {
-			"mem_arc    "
+			"peak_rss   "
 		}
 	}
 
@@ -291,12 +291,7 @@ Format :: [].{
 			priv = if r.is_private { "private" } else { "public" }
 			bc = if r.beats_c { "1" } else { "0" }
 			cc = if r.canary_caught { "1" } else { "0" }
-			w0 = Math.get_f64(r.w_rt, 0)
-			w1 = Math.get_f64(r.w_rt, 1)
-			w2 = Math.get_f64(r.w_rt, 2)
-			w3 = Math.get_f64(r.w_rt, 3)
-			w4 = Math.get_f64(r.w_rt, 4)
-			$lines = $lines.append("REPO|${r.id.to_str()}|${r.name}|${r.archetype}|${priv}|${fmt2(r.main_vs_c_rt)}|${fmt2(r.frontier_vs_c_rt)}|${Math.fmt3(r.beats_c_prob)}|${bc}|${Math.fmt3(r.novelty)}|${cc}|${r.canary_info}|${Math.fmt3(w0)}|${Math.fmt3(w1)}|${Math.fmt3(w2)}|${Math.fmt3(w3)}|${Math.fmt3(w4)}")
+			$lines = $lines.append("REPO|${r.id.to_str()}|${r.name}|${r.archetype}|${priv}|${fmt2(r.main_vs_c_rt)}|${fmt2(r.frontier_vs_c_rt)}|${Math.fmt3(r.beats_c_prob)}|${bc}|${Math.fmt3(r.novelty)}|${cc}|${r.canary_info}")
 		}
 
 		# Compute fleet workers (ranked by Information Gain = clean precision * runs)

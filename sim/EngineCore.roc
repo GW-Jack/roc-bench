@@ -80,32 +80,6 @@ EngineCore :: [].{
 		}
 	}
 
-	## The change that the factors of variant `x` imply for metric `k` on machine `m`, averaged
-	## over the repos, with its posterior standard deviation.
-	##
-	## A factor is a latent bottleneck and not a metric. Every metric loads on several factors,
-	## so a large move in one factor is offset in the others to match metrics that did not
-	## move. The factors serve the geometry; this is the number to hold against a measurement.
-	metric_effect : Estimator, U64, U64, U64 -> { mean : F64, std : F64 }
-	metric_effect = |est, x, m, k| {
-		d = est.latent_dim
-		repos = est.num_repos.to_f64()
-		var $w = Math.zeros(d)
-		for p in 0.U64..<est.num_repos {
-			c = World.coord(p, m, k, est.num_machines, est.num_metrics)
-			for j in 0.U64..<d {
-				$w = Math.add_at($w, j, Math.get_f64(est.w_est, c * d + j) / repos)
-			}
-		}
-		var $variance = 0.0
-		for i in 0.U64..<d {
-			for j in 0.U64..<d {
-				$variance = $variance + Math.get_f64($w, i) * Math.get_f64(est.z_cov, x * d * d + i * d + j) * Math.get_f64($w, j)
-			}
-		}
-		{ mean: Math.dot($w, 0, est.z_mean, x * d, d), std: $variance.max(0.0).sqrt() }
-	}
-
 	RegimeInfo : {
 		code : U64, # 0=BOUNDARY, 1=MONOTONE, 2=COMPILE_ONLY
 		label : Str,
@@ -524,10 +498,8 @@ EngineCore :: [].{
 		for co in $c_obs {
 			if co.p < p_cnt and co.m < m_cnt {
 				# Adjust if measured on variant x != main: log(main/C) = log(x/C) - f(x)
-				c_rt = World.coord(co.p, co.m, 2, m_cnt, k_cnt)
-				c_rss = World.coord(co.p, co.m, 3, m_cnt, k_cnt)
-				fx_rt = if co.x == 0 { 0.0 } else { Math.dot(est.w_est, c_rt * d, est.z_mean, co.x * d, d) }
-				fx_rss = if co.x == 0 { 0.0 } else { Math.dot(est.w_est, c_rss * d, est.z_mean, co.x * d, d) }
+				fx_rt = Math.get_f64(est.z_mean, co.x * d + Estimator.machine_factor($machine_arch, co.m, 2))
+				fx_rss = Math.get_f64(est.z_mean, co.x * d + Estimator.machine_factor($machine_arch, co.m, 3))
 				main_rt = co.y_rt - fx_rt
 				main_rss = co.y_rss - fx_rss
 
@@ -730,14 +702,9 @@ EngineCore :: [].{
 				}
 			}
 
-			# Compute corpus mean runtime loading for Novelty Score
-			var $mean_w = Math.zeros(d)
-			for p in 0.U64..<p_cnt {
-				c_rt = World.coord(p, 0, 2, m_cnt, k_cnt)
-				for j in 0.U64..<d {
-					$mean_w = Math.add_at($mean_w, j, Math.get_f64(est.w_est, c_rt * d + j) / p_cnt.to_f64())
-				}
-			}
+			# The factors that runtime and peak RSS are measured on by the first worker
+			rt_factor = Estimator.machine_factor($machine_arch, 0, 2)
+			rss_factor = Estimator.machine_factor($machine_arch, 0, 3)
 
 			target_log = Math.ln($ms_target_ratio.max(0.1))
 
@@ -753,7 +720,7 @@ EngineCore :: [].{
 			launch2 = arch2_c.max(target_log + 0.16)
 			launch_mem = mem_c.max(target_log + 0.15)
 
-			# Per-repo telemetry (using FULL model prediction W*z + res_mean, and tracking C-baselined repos cleanly)
+			# Per-repo telemetry (using the full model prediction z + res_mean, and tracking C-baselined repos cleanly)
 			var $repo_rows = []
 			var $beats_main_cnt = 0.U64
 			var $beats_prev_cnt = 0.U64
@@ -767,16 +734,14 @@ EngineCore :: [].{
 			for r in $repos {
 				cnt_p = Math.get_f64($c_cnt_p, r.id)
 				log_main_p = if cnt_p > 0.0 { Math.get_f64($c_rt_sum_p, r.id) / cnt_p } else { global_c_rt }
-				c_rt = World.coord(r.id, 0, 2, m_cnt, k_cnt)
-				c_rss = World.coord(r.id, 0, 3, m_cnt, k_cnt)
 				prev_rt_pred = if $best_prev > 0 {
-					(Math.dot(est.w_est, c_rt * d, est.z_mean, $best_prev * d, d)
+					(Math.get_f64(est.z_mean, $best_prev * d + rt_factor)
 						+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 2)).min(0.0)
 				} else {
 					0.0
 				}
 				prev_rss_pred = if $best_prev > 0 {
-					(Math.dot(est.w_est, c_rss * d, est.z_mean, $best_prev * d, d)
+					(Math.get_f64(est.z_mean, $best_prev * d + rss_factor)
 						+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 3)).min(0.0)
 				} else {
 					0.0
@@ -818,15 +783,7 @@ EngineCore :: [].{
 					}
 				}
 
-				var $w_rt = List.with_capacity(d)
-				var $nov_sq = 0.0
-				for j in 0.U64..<d {
-					wj = Math.get_f64(est.w_est, c_rt * d + j)
-					$w_rt = $w_rt.append(wj)
-					dn = wj - Math.get_f64($mean_w, j)
-					$nov_sq = $nov_sq + dn * dn
-				}
-				nov = ($nov_sq.sqrt() * 2.5 + (if $caught { 0.45 } else { 0.0 }) + (if r.vis == "private" { 0.15 } else { 0.0 }) + (if r.has_c { 0.10 } else { 0.0 })).min(0.99).max(0.20)
+				nov = ((if $caught { 0.45.F64 } else { 0.0 }) + (if r.vis == "private" { 0.15 } else { 0.0 }) + (if r.has_c { 0.10 } else { 0.0 })).min(0.99).max(0.20)
 
 				$repo_rows = $repo_rows.append({
 					id: r.id,
@@ -841,11 +798,10 @@ EngineCore :: [].{
 					novelty: nov,
 					canary: $caught,
 					canary_info: $cinfo,
-					w_rt: $w_rt,
 				})
 			}
 
-			# Update axis previews using full per-repo W*z + res_mean geomean across C-baselined repos
+			# Update axis previews using the full per-repo z + res_mean geomean across C-baselined repos
 			c_denom = if $c_repos_cnt > 0 { $c_repos_cnt.to_f64() } else { 1.0 }
 			mean_rt_delta = if $c_repos_cnt > 0 { $sum_prev_rt_delta / c_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 2).min(0.0) }
 			mean_rss_delta = if $c_repos_cnt > 0 { $sum_prev_rss_delta / c_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 4).min(0.0) }
@@ -1014,46 +970,12 @@ EngineCore :: [].{
 						"SIGNED_DIST:  ${Math.fmt3(rep.mean_signed_dist)} +/- ${Math.fmt3(rep.std_signed_dist)}",
 						"WITNESS:      ${vname($variants, rep.witness_variant)}",
 						"",
-						"INTRINSIC FACTORS (delta vs main, lower is better):",
+						"TYPICAL CHANGE PER METRIC (vs main, lower is better; benchmarks that stand apart are listed below):",
 					]
 					for j in 0.U64..<d {
 						zm = Math.get_f64(est.z_mean, cid * d + j)
 						zs = Math.get_f64(est.z_cov, cid * d * d + j * d + j).max(0.0).sqrt()
 						$lines = $lines.append("  ${Format.factor_name(j)}  ${Math.fmt_pct(zm)} +/- ${Format.fmt1_pct_unsigned(zs)}")
-					}
-					# The same estimate in the units of the measurements: runtime once per architecture
-					# that has a worker, the other metrics on the first worker. Identical code leaves
-					# runtime and memory unchanged whatever the loadings say.
-					$lines = $lines.append("")
-					$lines = $lines.append("PREDICTED CHANGE PER METRIC (what the factors imply across the repos, vs main):")
-					for k in 0.U64..<k_cnt {
-						if k == 2 {
-							for a in 0.U64..<a_cnt {
-								var $first_m = m_cnt
-								for m in 0.U64..<m_cnt {
-									ma = match $machine_arch.get(m) {
-										Ok(v) => v
-										Err(_) => a_cnt
-									}
-									if ma == a and $first_m == m_cnt {
-										$first_m = m
-									}
-								}
-								if ri.code == 2 {
-									if a == 0 {
-										$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}   0.0%  (identical code)")
-									}
-								} else if $first_m < m_cnt {
-									eff = metric_effect(est, cid, $first_m, k)
-									$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}  ${Math.fmt_pct(eff.mean)} +/- ${Format.fmt1_pct_unsigned(eff.std)}  (${Format.arch_name(a)})")
-								}
-							}
-						} else if k == 3 and ri.code == 2 {
-							$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}   0.0%  (identical code)")
-						} else {
-							eff = metric_effect(est, cid, 0, k)
-							$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}  ${Math.fmt_pct(eff.mean)} +/- ${Format.fmt1_pct_unsigned(eff.std)}")
-						}
 					}
 					# Per-repo measured breakdown for compiler engineers
 					var $has_repo_obs = False
@@ -1112,7 +1034,7 @@ EngineCore :: [].{
 					}
 					$lines = $lines.append("")
 					if rep.canary_alert {
-						$lines = $lines.append("CANARY ALERTS (change vs main; each stands apart from what the factors predict for its repo):")
+						$lines = $lines.append("CANARY ALERTS (change vs main; each stands apart from the typical change):")
 						for canary in apart.canaries {
 							$lines = $lines.append("  ! repo=${rname($repos, canary.repo)}  metric=${Format.metric_name(canary.metric)}  ${Math.fmt_pct(canary.delta)}  (z=${Math.fmt3(canary.zscore)})")
 						}
@@ -1124,7 +1046,7 @@ EngineCore :: [].{
 					if wins.len() == 0 {
 						$lines = $lines.append("TARGETED WINS: none")
 					} else {
-						$lines = $lines.append("TARGETED WINS (change vs main; each stands apart from what the factors predict for its repo):")
+						$lines = $lines.append("TARGETED WINS (change vs main; each stands apart from the typical change):")
 						for win in wins {
 							$lines = $lines.append("  + repo=${rname($repos, win.repo)}  metric=${Format.metric_name(win.metric)}  ${Math.fmt_pct(win.delta)}  (z=${Math.fmt3(win.zscore)})")
 						}
@@ -1193,7 +1115,8 @@ EngineCore :: [].{
 					var $lbl = "repo:${target}"
 					for rr in $repo_rows {
 						if rr.name.with_ascii_lowercased() == target {
-							$w_match = rr.w_rt
+							# A repo is asked about by its runtime on the first worker's instruction set
+							$w_match = List.map([0.U64, 1, 2, 3, 4], |j| if j == rt_factor { 1.0 } else { 0.0 })
 							$lbl = "repo:${rr.name}"
 							break
 						}
@@ -1307,7 +1230,7 @@ EngineCore :: [].{
 				for rr in $repo_rows {
 					bc = if rr.beats_c { "1" } else { "0" }
 					cc = if rr.canary { "1" } else { "0" }
-					$lines = $lines.append("REPO|${rr.id.to_str()}|${rr.name}|${rr.archetype}|${rr.vis}|${Format.fmt2(rr.main_vs_c)}|${Format.fmt2(rr.prev_vs_c)}|${Math.fmt3(rr.beats_prob)}|${bc}|${Math.fmt3(rr.novelty)}|${cc}|${rr.canary_info}|${Math.fmt3(Math.get_f64(rr.w_rt, 0))}|${Math.fmt3(Math.get_f64(rr.w_rt, 1))}|${Math.fmt3(Math.get_f64(rr.w_rt, 2))}|${Math.fmt3(Math.get_f64(rr.w_rt, 3))}|${Math.fmt3(Math.get_f64(rr.w_rt, 4))}")
+					$lines = $lines.append("REPO|${rr.id.to_str()}|${rr.name}|${rr.archetype}|${rr.vis}|${Format.fmt2(rr.main_vs_c)}|${Format.fmt2(rr.prev_vs_c)}|${Math.fmt3(rr.beats_prob)}|${bc}|${Math.fmt3(rr.novelty)}|${cc}|${rr.canary_info}")
 				}
 				for wk in $workers {
 					sig = Math.get_f64(est.sigma_mk, wk.id * k_cnt + 2)

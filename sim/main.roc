@@ -204,7 +204,7 @@ main! = || {
 	Stdout.line!("  ROC MULTIDIMENSIONAL PARETO MANIFOLD SANDBOX (Pure Roc Simulation)")
 	Stdout.line!("=======================================================================================")
 	Stdout.line!("World: P=${w.num_repos.to_str()} repos, M=${w.num_machines.to_str()} machines (3 archs), K=${w.num_metrics.to_str()} metrics => D=${(w.num_repos * w.num_machines * w.num_metrics).to_str()} coords")
-	Stdout.line!("Intrinsic bottleneck dim: d=${d.to_str()} | Base variants: ${w.num_base_variants.to_str()} (true Pareto front: ${true_front.len().to_str()}, dominated: ${(w.num_base_variants - true_front.len()).to_str()}, HV=${Math.fmt3(true_hv)})")
+	Stdout.line!("Factors: d=${d.to_str()} (one per metric, runtime per instruction set) | Base variants: ${w.num_base_variants.to_str()} (true Pareto front: ${true_front.len().to_str()}, dominated: ${(w.num_base_variants - true_front.len()).to_str()}, HV=${Math.fmt3(true_hv)})")
 	Stdout.line!("")
 
 	# -------------------------------------------------------------------------
@@ -293,70 +293,9 @@ main! = || {
 	Stdout.line!("")
 
 	# -------------------------------------------------------------------------
-	# EXPERIMENT 3: Cold-Start Onboarding of a Brand-New User Repo
+	# EXPERIMENT 3: Profile Synthesis & "Ask the Manifold" Queries
 	# -------------------------------------------------------------------------
-	Stdout.line!("--- EXPERIMENT 3: Cold-Start Repo Onboarding (d+2 = 7 D-Optimal Probes) ---")
-	est_front2 = Manifold.pareto_indices($est2.z_mean, $base_set, d)
-	probes = Scheduler.select_d_optimal_probes($est2.z_mean, est_front2, d, d + 2)
-	var $probe_str = "D-optimal probe variants: "
-	for px in probes {
-		$probe_str = "${$probe_str}${variant_name(w, px)}  "
-	}
-	Stdout.line!($probe_str)
-
-	# Unseen allocation-heavy ARM64 repo (sharply different from the structural prior!)
-	new_w_fe_true = [0.55, 0.05, 0.0, 0.0, 0.40]
-	new_w_rt_true = [0.0, 0.0, 0.25, 0.05, 0.70]
-	var $rng3 = Rng.from_seed(9001)
-	sigma_m0 = Math.get_f64($est2.sigma_mk, 0)
-	var $fe_probes = []
-	var $rt_probes = []
-
-	for px in probes {
-		(t1, r1) = Rng.next_student_t4($rng3)
-		(t2, r2) = Rng.next_student_t4(r1)
-		$rng3 = r2
-		y_fe = Math.dot(new_w_fe_true, 0, w.z_true, px * d, d) + t1 * Math.get_f64(w.machine_noise, 0)
-		y_rt = Math.dot(new_w_rt_true, 0, w.z_true, px * d, d) + t2 * Math.get_f64(w.machine_noise, 0)
-		$fe_probes = $fe_probes.append({ x: px, y: y_fe, sigma: sigma_m0 })
-		$rt_probes = $rt_probes.append({ x: px, y: y_rt, sigma: sigma_m0 })
-	}
-
-	w_fe_inferred = Estimator.infer_cold_start_loading($est2, 0, 0, $fe_probes)
-	w_rt_inferred = Estimator.infer_cold_start_loading($est2, 0, 2, $rt_probes)
-
-	var $fe_err2 = 0.0
-	var $rt_err2 = 0.0
-	var $fe_prior_err2 = 0.0
-	var $rt_prior_err2 = 0.0
-	prior_fe = Estimator.prior_loading(0, 0)
-	prior_rt = Estimator.prior_loading(0, 2)
-	for x in 1.U64..<w.num_base_variants {
-		t_fe = Math.dot(new_w_fe_true, 0, w.z_true, x * d, d)
-		p_fe = Math.dot(w_fe_inferred, 0, $est2.z_mean, x * d, d)
-		b_fe = Math.dot(prior_fe, 0, $est2.z_mean, x * d, d)
-		$fe_err2 = $fe_err2 + (p_fe - t_fe) * (p_fe - t_fe)
-		$fe_prior_err2 = $fe_prior_err2 + (b_fe - t_fe) * (b_fe - t_fe)
-
-		t_rt = Math.dot(new_w_rt_true, 0, w.z_true, x * d, d)
-		p_rt = Math.dot(w_rt_inferred, 0, $est2.z_mean, x * d, d)
-		b_rt = Math.dot(prior_rt, 0, $est2.z_mean, x * d, d)
-		$rt_err2 = $rt_err2 + (p_rt - t_rt) * (p_rt - t_rt)
-		$rt_prior_err2 = $rt_prior_err2 + (b_rt - t_rt) * (b_rt - t_rt)
-	}
-	n_eval = (w.num_base_variants - 1).to_f64()
-	Stdout.line!("  frontend_ct W* = [0.55, 0.05, 0.00, 0.00, 0.40]")
-	Stdout.line!("  frontend_ct Ŵ  = [${Math.fmt3(Math.get_f64(w_fe_inferred, 0))}, ${Math.fmt3(Math.get_f64(w_fe_inferred, 1))}, ${Math.fmt3(Math.get_f64(w_fe_inferred, 2))}, ${Math.fmt3(Math.get_f64(w_fe_inferred, 3))}, ${Math.fmt3(Math.get_f64(w_fe_inferred, 4))}]")
-	Stdout.line!("  frontend_ct pred RMSE across all 33 variants: prior=${Math.fmt3(($fe_prior_err2 / n_eval).sqrt())} -> after 7 probes=${Math.fmt3(($fe_err2 / n_eval).sqrt())}")
-	Stdout.line!("  runtime     W* = [0.00, 0.00, 0.25, 0.05, 0.70]")
-	Stdout.line!("  runtime     Ŵ  = [${Math.fmt3(Math.get_f64(w_rt_inferred, 0))}, ${Math.fmt3(Math.get_f64(w_rt_inferred, 1))}, ${Math.fmt3(Math.get_f64(w_rt_inferred, 2))}, ${Math.fmt3(Math.get_f64(w_rt_inferred, 3))}, ${Math.fmt3(Math.get_f64(w_rt_inferred, 4))}]")
-	Stdout.line!("  runtime     pred RMSE across all 33 variants: prior=${Math.fmt3(($rt_prior_err2 / n_eval).sqrt())} -> after 7 probes=${Math.fmt3(($rt_err2 / n_eval).sqrt())}")
-	Stdout.line!("")
-
-	# -------------------------------------------------------------------------
-	# EXPERIMENT 4: Profile Synthesis & "Ask the Manifold" Queries
-	# -------------------------------------------------------------------------
-	Stdout.line!("--- EXPERIMENT 4: Minimax-Regret Profile Synthesis & Manifold Queries ---")
+	Stdout.line!("--- EXPERIMENT 3: Minimax-Regret Profile Synthesis & Manifold Queries ---")
 	synth_est = Manifold.synthesize_profiles($est2.z_mean, $base_set, 3, d, pref_grid, num_prefs, utopia)
 	synth_true = Manifold.synthesize_profiles(w.z_true, $base_set, 3, d, pref_grid, num_prefs, utopia)
 	est_profiles_true_reg = Manifold.cover_regret(w.z_true, synth_est.profiles, true_front, d, pref_grid, num_prefs, utopia)
@@ -383,9 +322,9 @@ main! = || {
 	Stdout.line!("")
 
 	# -------------------------------------------------------------------------
-	# EXPERIMENT 5: 3-Stage Hierarchical Cross-Arch Prior + Bounded Preference Cones (M5 Only)
+	# EXPERIMENT 4: 3-Stage Hierarchical Cross-Arch Prior + Bounded Preference Cones (M5 Only)
 	# -------------------------------------------------------------------------
-	Stdout.line!("--- EXPERIMENT 5: Hierarchical Cross-Arch Prior + Bounded Preference Cones (M5 Only) ---")
+	Stdout.line!("--- EXPERIMENT 4: Hierarchical Cross-Arch Prior + Bounded Preference Cones (M5 Only) ---")
 	e5_init = Estimator.init_dynamic(6, 3, 2, 3, 4, 5, [0, 1], [[], [], [], [], [], []])
 	# Only machine 0 (ARM64) observes 3 repos per candidate; machine 1 (x86-64) has ZERO observations!
 	e5_obs = [

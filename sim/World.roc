@@ -36,7 +36,6 @@ World := {
 	machine_noise : List(F64),
 	machine_burst_prob : List(F64),
 	repo_cost : List(F64),
-	w_true : List(F64),
 	z_true : List(F64),
 	canary_variant : U64,
 	canary_repo : U64,
@@ -45,11 +44,6 @@ World := {
 	variant_parents : List(List(U64)),
 	variant_names : List(Str),
 }.{
-	coord : U64, U64, U64, U64, U64 -> U64
-	coord = |p, m, k, num_machines, num_metrics| {
-		(p * num_machines + m) * num_metrics + k
-	}
-
 	build : U64 -> World
 	build = |seed| {
 		p_count = 30.U64
@@ -75,75 +69,8 @@ World := {
 			$repo_cost = $repo_cost.append(cost)
 		}
 
-		# Per-repo workload mix: alloc_intensity (runtime & compile memory sensitivity) and codegen_spill
-		var $repo_alloc = List.with_capacity(p_count)
-		var $repo_mix = List.with_capacity(p_count)
-		for p in 0.U64..<p_count {
-			(u1, r1) = Rng.next_f64($rng)
-			(u2, r2) = Rng.next_f64(r1)
-			$rng = r2
-			cluster = p % 5
-			alloc = if cluster == 0 {
-				0.55 + 0.25 * u1
-			} else if cluster == 1 {
-				0.08 + 0.10 * u1
-			} else {
-				0.18 + 0.30 * u1
-			}
-			mix = 0.05 + 0.25 * u2
-			$repo_alloc = $repo_alloc.append(alloc)
-			$repo_mix = $repo_mix.append(mix)
-		}
-
-		# Build ground-truth conic loadings W* (D * d, each row on simplex Delta^{d-1})
-		total_coords = p_count * m_count * k_count
-		var $w_true = List.with_capacity(total_coords * d)
-		for p in 0.U64..<p_count {
-			alloc = Math.get_f64($repo_alloc, p)
-			mix = Math.get_f64($repo_mix, p)
-			for m in 0.U64..<m_count {
-				arch = match machine_arch.get(m) {
-					Ok(a) => a
-					Err(_) => 0
-				}
-				(jitter_m, r1) = Rng.next_f64($rng)
-				$rng = r1
-				m_shift = (jitter_m - 0.5) * 0.06
-
-				for k in 0.U64..<k_count {
-					raw = if k == 0 {
-						# frontend_time: predominantly factor 0 + repo-dependent memory pressure (4)
-						mem_f = (0.05 + 0.35 * alloc + m_shift).max(0.03).min(0.45)
-						[1.0 - mem_f - 0.05, 0.05, 0.0, 0.0, mem_f]
-					} else if k == 1 {
-						# codegen_time: predominantly factor 1 + slight frontend/memory coupling
-						mem_c = (0.05 + 0.25 * mix + m_shift).max(0.03).min(0.35)
-						[0.06, 1.0 - mem_c - 0.06, 0.0, 0.0, mem_c]
-					} else if k == 2 {
-						# runtime: arch CPU throughput (2 for ARM, 3 for x86) + repo-specific ARC/memory (4)
-						mem_w = (alloc + m_shift).max(0.05).min(0.80)
-						cpu_w = 1.0 - mem_w
-						if arch == 1 {
-							[0.0, 0.0, cpu_w * 0.08, cpu_w * 0.92, mem_w]
-						} else {
-							[0.0, 0.0, cpu_w * 0.92, cpu_w * 0.08, mem_w]
-						}
-					} else {
-						# peak_rss: memory/ARC (4) + repo-dependent frontend/codegen arena footprint
-						fe_m = (0.05 + 0.15 * mix).min(0.25)
-						cg_m = (0.08 + 0.10 * (1.0 - alloc)).min(0.22)
-						[fe_m, cg_m, 0.0, 0.0, (1.0 - fe_m - cg_m).max(0.50)]
-					}
-					proj = Math.project_simplex(raw)
-					for j in 0.U64..<d {
-						$w_true = $w_true.append(Math.get_f64(proj, j))
-					}
-				}
-			}
-		}
-
 		# Ground-truth Z* for atomic PRs 0..6
-		# [frontend_ct, codegen_ct, arm_rt, x86_rt, mem_arc] (lower is better)
+		# [frontend_ct, codegen_ct, arm_rt, x86_rt, peak_rss] (lower is better)
 		atomic_z : List(List(F64))
 		atomic_z = [
 			[0.0, 0.0, 0.0, 0.0, 0.0], # 0: main
@@ -304,7 +231,6 @@ World := {
 			machine_noise: machine_noise,
 			machine_burst_prob: machine_burst_prob,
 			repo_cost: $repo_cost,
-			w_true: $w_true,
 			z_true: $z_true,
 			canary_variant: 38,
 			canary_repo: 17,
@@ -317,8 +243,21 @@ World := {
 
 	true_perf : World, U64, U64, U64, U64 -> F64
 	true_perf = |w, x, p, m, k| {
-		c = coord(p, m, k, w.num_machines, w.num_metrics)
-		sys = Math.dot(w.w_true, c * w.latent_dim, w.z_true, x * w.latent_dim, w.latent_dim)
+		# Each metric is its own factor; see `Estimator.factor_of`, which this mirrors.
+		arch = match w.machine_arch.get(m) {
+			Ok(a) => a
+			Err(_) => 0
+		}
+		f = if k == 0 {
+			0.U64
+		} else if k == 1 {
+			1
+		} else if k == 2 {
+			if arch == 1 { 3 } else { 2 }
+		} else {
+			4
+		}
+		sys = Math.get_f64(w.z_true, x * w.latent_dim + f)
 		res = if x == w.canary_variant and p == w.canary_repo and k == w.canary_metric {
 			w.canary_delta
 		} else {

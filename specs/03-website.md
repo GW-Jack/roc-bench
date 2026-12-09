@@ -39,7 +39,6 @@ Visitors can browse and click into every submitted Roc package/repo (plus anonym
 - **Overview grid/list:** Filterable by workload archetype (`alloc-heavy`, `numeric/loop`, `parser/compiler`, `string/io`, `large-app`) or status (`Beating C ✓`, `Within 10% of C`, `Needs Work`).
 - **Package Detail Drawer (on click):**
   - **Speedup Sparkline:** Roc `main` vs. Idiomatic C baseline (if present) vs. best point on $\widehat{\mathcal{M}}$ over time.
-  - **Inferred Bottleneck Fingerprint ($\hat{W}_p$):** Simple horizontal stacked bar showing what this package actually stresses (e.g., `58% mem_arc · 31% arm64_rt · 11% x86_rt`).
   - **Novelty Score & Canary History:** Highlights how much new manifold geometry this repo contributed and lists any regressions it caught before landing on `main`.
 
 ### 2.3 Three-Pillar Contributor Highlights

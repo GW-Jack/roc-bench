@@ -33,7 +33,7 @@ An ambient coordinate is a tuple $c = (p, m, k) \in \mathcal{C}$ of total dimens
   - `3`: `peak_rss` — peak resident memory footprint (plus optional low-noise covariates like `binary_size`, `instructions`, and `alloc_count`).
 
 > **Why phase-split compile timings are mandatory:**
-> Validated empirically in `sim/`: reporting only undifferentiated `total_compile_time` makes `frontend` and `codegen` latent factors collinear and ill-conditioned under sparse sampling. Splitting compile time into `frontend_time` and `codegen_time` (already supported by `roc build --timings`) makes all bottleneck axes cleanly identifiable.
+> A change to the compiler usually moves one of the two and not the other. Reported as one `total_compile_time`, a frontend win and a codegen loss of the same size would read as no change. `roc build --timings` already reports them apart.
 
 ### 2.3 Interleaved Paired Log-Ratio Observations
 Workers never run `base` and `PR` in separate sequential blocks (which lets thermal throttling or background OS activity masquerade as real deltas). Every job runs $B$ interleaved pairs (`ref, x, x, ref, ...`) in one isolated session on machine $m$, producing paired log-ratios:
@@ -51,41 +51,40 @@ where $f(x) \in \mathbb{R}^D$ is true log-performance relative to `main` ($f(x_0
 
 ---
 
-## 3. Surrogate Model: Conic Low-Rank + Sparse Canary Residuals
+## 3. Surrogate Model: One Factor per Metric + Sparse Canary Residuals
 
 ### 3.1 Avoiding High-Dimensional Pareto Collapse
-In raw $\mathbb{R}^D$ ($D \approx 500\text{–}5000$), naive coordinatewise dominance collapses because almost every variant beats every other variant on at least one noisy `(repo, machine)` cell. Yet programs and CPUs share a small number $d \ll D$ of physical bottleneck archetypes (e.g., `frontend_ct`, `codegen_ct`, `arm64_rt`, `x86_rt`, `mem_arc`).
+In raw $\mathbb{R}^D$ ($D \approx 500\text{–}5000$), naive coordinatewise dominance collapses because almost every variant beats every other variant on at least one noisy `(repo, machine)` cell.
 
-Unconstrained factorizations ($W z(x)$ / PCA) are only identifiable up to arbitrary invertible rotations $R$, and Pareto dominance is **not rotation-invariant**.
+The model therefore describes a variant by a short vector $z(x) \in \mathbb{R}^d$, what it does to each metric across the corpus, and keeps what single repos do differently in an explicit **sparse residual channel**:
 
-We therefore enforce **non-negative (conic) loadings on the probability simplex** plus an explicit **sparse residual channel**:
+$$f_{p,m,k}(x) = z_{\varphi(a(m),\,k)}(x) + r_{x, p, k}$$
 
-$$f_{p,m,k}(x) = \sum_{j=1}^{d} W_{p,m,k,j}\, z_j(x) + r_{x, p, k}, \qquad W_{p,m,k,j} \ge 0,\quad \sum_{j=1}^{d} W_{p,m,k,j} = 1$$
+There are $d = 5$ factors: `frontend_ct`, `codegen_ct`, `arm64_rt`, `x86_rt` and `peak_rss`. $\varphi$ sends a metric to its factor. Frontend time, codegen time and peak RSS each have one. Runtime has one per instruction set, since a change can speed one up and slow the other down.
+
+**Why a factor is one metric and not a blend.** An earlier design made every metric a non-negative blend of latent bottleneck factors, with loadings $W_{p,m,k}$ on the simplex learned per repo. The blends were assumed, not measured, and they misread any large change: a tenfold codegen speed-up with unchanged memory showed as a memory factor of +60%, because peak RSS was assumed to load on the codegen factor. They also contradicted a fact the system relies on, that identical code cannot change runtime or peak RSS whatever happens to compile time. With one factor per metric, a factor reads as the typical change in that metric and can be held against a measurement.
 
 ### 3.2 Structural Properties
-1. **Exact monotonic Pareto preservation:** Because $W \ge 0$, every latent axis $z_j$ has unambiguous *"lower is better"* meaning, and $z(x) \preceq z(x')$ in $\mathbb{R}^d$ guarantees systemic dominance $W z(x) \preceq W z(x')$ across all $D$ ambient coordinates.
-2. **Tradeoffs require no negative loadings:** Anti-correlated objectives (e.g., slower codegen for faster runtime) live in the distribution of $z(x)$ across variants—not in negative entries of $W$.
-3. **Hierarchical loading regularization:** Loadings $W_{p, m, k}$ pool/shrink toward architecture-level repo loadings $W_{p, a(m), k}$ and metric-architecture structural priors, enabling immediate generalization across machines of the same architecture.
-4. **Composition prior on $z(x)$:**
+1. **Pareto order on the factors is Pareto order on the metrics:** every axis means *"lower is better"*, and $z(x) \preceq z(x')$ says that $x$ is no worse than $x'$ on any metric for the typical repo.
+2. **The instruction sets are tied only by a prior:** `arm64_rt` and `x86_rt` share a hierarchical prior (§9), so a measurement on one informs the other as far as the variant's regime allows, and no further.
+3. **Composition prior on $z(x)$:**
    - Atomic PRs / `try` commits carry a weakly informative, heavy-tailed prior $z(x) \sim \text{Student-}t_4(\mathbf{0}, \tau_{\text{atom}}^2 I_d)$ on their free factors. Most changes move a factor by a few percent and a few (another opt level, another backend) by a multiple; a Gaussian of scale $\tau_{\text{atom}} = 0.2$ holds an effect of $e^{-2.5}$ back by an eighth even when every repo shows it. It is applied as a scale mixture: the Gaussian precision times $(\nu + d_{\text{free}}) / (\nu + \delta^2)$, with $\delta^2$ the variant's squared distance from main in prior units.
    - PR compositions $v_i \oplus v_j$ carry an additive-interaction prior:
      $$z(v_i \oplus v_j) \sim \mathcal{N}\!\big(z(v_i) + z(v_j),\; \tau_{\text{int}}^2 I_d\big)$$
      so compositions share statistical strength immediately while letting real data capture diminishing returns, synergies, or conflicts.
-5. **Canary residuals $r_{x, p, k}$:**
+4. **Canary residuals $r_{x, p, k}$:**
    - Pooled across machines for each `(variant, repo, metric)` under Empirical-Bayes adaptive shrinkage (prior variance $\tau_r^2$ stays near zero unless evidence exceeds $\sim 3\sigma$, then opens smoothly).
-   - Systemic behavior lives in $W z(x)$; if a PR introduces a pathological edge case in one specific user repo, $r_{x, p, k}$ spikes cleanly without corrupting global factors or being averaged away.
-6. **Dynamic intrinsic dimension $d$:** Monitor cross-repo/cross-machine residual correlation; if unexplained residuals organize along a coherent new axis, increment $d \leftarrow d + 1$.
+   - What the corpus shares lives in $z(x)$; a repo that responds differently, whether a pathological edge case or a benchmark the change was aimed at, shows in $r_{x, p, k}$ without moving the factors or being averaged away.
 
 ### 3.3 Inference Procedure
-Alternating Student-$t_4$ IRLS over $(Z, R, W)$, in an order that decides what is a factor and what is a residual:
+Alternating Student-$t_4$ IRLS over $(Z, R)$, in an order that decides what is a factor and what is a residual:
 - **$Z$ alone first, with $R = 0$.** One least-squares pass starts the factors from what the repos show on average; Student-$t_4$ weights measured from main would call a large effect an outlier in every repo and never let the factors reach it. Student-$t_4$ passes then pull the factors to the robust centre of the repos, until a pass moves no factor by more than $10^{-4}$.
-- **Then $R$ opens**, and six alternating passes over $(Z, R, W)$ follow. A residual so holds what the corpus does not share. Opened earlier, it takes whatever the factors have not reached yet, the factors are then fitted to the remainder, and the split stays at its first guess.
+- **Then $R$ opens**, and six alternating passes over $(Z, R)$ follow. A residual so holds what the corpus does not share. Opened earlier, it takes whatever the factors have not reached yet, the factors are then fitted to the remainder, and the split stays at its first guess.
 
 The steps of a pass:
 1. **Update $\hat{\sigma}_{m,k}$** via Student-$t_4$ EM on A/A null runs.
-2. **Update $(Z, \Sigma_z)$:** Exact $d \times d$ SPD block Cholesky solve per variant $x$ yielding posterior mean $\hat{\mu}_z(x)$, posterior covariance $\widehat{\Sigma}_z(x) = \Lambda_x^{-1}$, and Cholesky factor $L_x$ for joint sampling.
+2. **Update $(Z, \Sigma_z)$:** Exact $d \times d$ SPD block Cholesky solve per variant $x$ yielding posterior mean $\hat{\mu}_z(x)$, posterior covariance $\widehat{\Sigma}_z(x) = \Lambda_x^{-1}$, and Cholesky factor $L_x$ for joint sampling. An observation bears on one factor, so the data add to the diagonal of $\Lambda_x$; the block solve is for the prior, which ties the two runtime factors.
 3. **Update $(R, \text{Var}(R))$:** Student-$t_4$ weighted Empirical-Bayes shrinkage per `(x, p, k)`.
-4. **Update $W$:** Projected gradient updates per `(p, arch, k)` projected onto $\Delta^{d-1}$ via exact Euclidean simplex projection (Duchi et al.).
 
 ---
 
@@ -109,16 +108,14 @@ Given a candidate PR or `try` commit $x_{\text{cand}}$ evaluated against base va
 - **ROPE norm relative to `main`:** $\|z^{(s)}(x_{\text{cand}})\|_\infty$.
 
 Per-draw classification (mitigating the high-dimensional minimum winner's curse):
-1. `NO-OP` if $\|z^{(s)}(x_{\text{cand}})\|_\infty < \epsilon_{\text{rope}}$ (default `0.025`, i.e., within ±2.5% of `main` on every bottleneck axis).
+1. `NO-OP` if $\|z^{(s)}(x_{\text{cand}})\|_\infty < \epsilon_{\text{rope}}$ (default `0.025`, i.e., within ±2.5% of `main` on every factor).
 2. `EXPANSION` if $\Delta\text{HV}^{(s)} > \epsilon_{\text{HV}}$ or $\delta^{(s)} < -\epsilon_{\text{exp}}$ (default `-0.012`).
 3. `DOMINATED` if $\delta^{(s)} > +\epsilon_{\text{dom}}$ (default `+0.010`).
 4. `SLIDE` otherwise (sits on the existing frontier, matched by witness $b^*$).
 
-Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_{x, p, k} > \tau_{\text{canary}}$ (default `+0.12`) with $z\text{-score} > 3.5$, and the cell's fitted change against main, $W_{p,m,k}\, \hat{z}(x) + \hat{r}_{x,p,k}$ on the machines that measured it, also exceeds $\tau_{\text{canary}}$. The second condition keeps a repo that merely gained less than the rest of the corpus from being reported as a regression.
+Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_{x, p, k} > \tau_{\text{canary}}$ (default `+0.12`) with $z\text{-score} > 3.5$, and the cell's fitted change against main, $\hat{z}_{\varphi(a(m),k)}(x) + \hat{r}_{x,p,k}$ on the machines that measured it, also exceeds $\tau_{\text{canary}}$. The second condition keeps a repo that merely gained less than the rest of the corpus from being reported as a regression.
 
 Symmetrically, list a **Targeted Win** for every `(p, k)` with $\hat{r}_{x, p, k} < -\tau_{\text{canary}}$, $z\text{-score} < -3.5$ and a fitted change against main below $-\tau_{\text{canary}}$. The class describes the corpus: the fit sets a repo that departs from the factors aside as a residual precisely so that it cannot move them, so a change aimed at one benchmark leaves $z(x)$, and with it the class, where it was. Without the list such a change reads as `NO-OP`. A targeted win changes neither the class nor the exit code.
-
-**Factors are not metrics.** Every metric loads on several factors, so a large move in one factor is offset in the others to match metrics that did not move: a tenfold codegen speed-up with unchanged memory shows as a large positive `mem_arc`. The factors serve the geometry. The number to hold against a measurement is the **predicted change per metric**, $\bar{W}_{k}\, \hat{z}(x)$ with $\bar{W}_k$ the mean loading of metric $k$ over the repos, which `pr status` prints beside the factors.
 
 A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`.
 
@@ -137,7 +134,7 @@ When an idle worker on machine $m$ polls for work, the coordinator selects the `
 $$\alpha_m(x, p) = \frac{q(x) \cdot \sum_{k=0}^{K-1} \dfrac{\mathbf{w}_{p,m,k}^\top \widehat{\Sigma}_z(x)^2 \mathbf{w}_{p,m,k}}{\hat{\sigma}_{m,k}^2 + \mathbf{w}_{p,m,k}^\top \widehat{\Sigma}_z(x) \mathbf{w}_{p,m,k}} + \beta \cdot \text{CanaryBonus}(x, p)}{C_m(p)}$$
 
 where:
-- The first term is the exact Sherman-Morrison expected reduction in $\text{tr}(\widehat{\Sigma}_z(x))$ from running repo $p$ on machine $m$.
+- The first term is the exact Sherman-Morrison expected reduction in $\text{tr}(\widehat{\Sigma}_z(x))$ from running repo $p$ on machine $m$. $\mathbf{w}_{p,m,k}$ is the unit vector of the factor that metric $k$ is measured on by machine $m$.
 - $q(x)$ is variant $x$'s **frontier relevance** across posterior draws (highest for uncertain boundary variants and pending PRs/tries; near zero for confidently dominated interior variants).
 - $\text{CanaryBonus}(x, p)$ ensures pending PRs sweep across unprobed repos and immediately confirm suspicious residuals.
 
@@ -145,9 +142,9 @@ where:
 Because the Gaussian covariance update $\Sigma_z(x) \leftarrow \Sigma_z(x) - \frac{(\Sigma_z \mathbf{w})(\Sigma_z \mathbf{w})^\top}{\sigma^2 + \mathbf{w}^\top \Sigma_z \mathbf{w}}$ **does not depend on the unseen measurement $y$**, the coordinator applies this rank-1 update immediately upon dispatching a job to a worker (reverting it only if the job times out). This prevents concurrent workers from redundantly piling onto the same `(variant, repo)` cell.
 
 ### Cold-Start Onboarding (`d + 2` D-Optimal Probes)
-When a new repo $p_{\text{new}}$ is submitted, the coordinator selects $d + 2$ distinct frontier variants maximizing $\log\det(\lambda I + \sum z_x z_x^\top)$ (greedy D-optimal design without replacement), infers $\hat{W}_{p_{\text{new}}, \cdot}$ via simplex-projected ridge regression, and computes its **Novelty Score**:
+When a new repo $p_{\text{new}}$ is submitted, the coordinator selects $d + 2$ distinct frontier variants maximizing $\log\det(\lambda I + \sum z_x z_x^\top)$ (greedy D-optimal design without replacement), so that its first runs cover variants that differ from one another.
 
-$$\text{Novelty}(p_{\text{new}}) = \text{distance of } \hat{W}_{p_{\text{new}}} \text{ to existing corpus convex hull} + \text{unexplained residual energy}$$
+Its **Novelty Score** rises when the repo catches a canary, is private, or carries a C baseline. A term for how differently the repo responds from the rest of the corpus went with the loadings it was computed from; the residuals $r_{x,p,k}$ now hold that information and could supply it.
 
 Repos with high novelty automatically earn higher scheduling weight and prominence on the informative-benchmarks leaderboard.
 

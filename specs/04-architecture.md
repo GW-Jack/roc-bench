@@ -10,7 +10,7 @@ flowchart TB
 
     subgraph Coord["Coordinator (Single Stateful Service)"]
         API["Bespoke Wire API (HTTPS)"]
-        EST["Manifold Estimator (Conic IRLS + Chebyshev + Canary)"]
+        EST["Manifold Estimator (Robust IRLS + Chebyshev + Canary)"]
         SCHED["Decoupled Active Scheduler (In-Flight Cov Updates)"]
         SNAP["Read-Only Snapshot Publisher"]
         DB["Append-Only Observation Log + SQLite/LMDB State"]
@@ -66,7 +66,7 @@ Benchmarking compiler PRs and community repos involves compiling and executing c
 ### Private-Local Repo Mode
 - Organizations with proprietary Roc codebases run `roc-bench worker start --private-repos` on their own hardware.
 - The worker pulls **signed Tier-2 PR binaries** and executes paired A/B benchmarks locally against their private repo.
-- Only **anonymized paired log-ratios** $(y_0, \dots, y_{K-1})$, an opaque repo ID (`private-repo-#4`), hardware class $a(m)$, and inferred conic loadings $\hat{W}_p$ leave the machine—never source code, filenames, or binary artifacts.
+- Only **anonymized paired log-ratios** $(y_0, \dots, y_{K-1})$, an opaque repo ID (`private-repo-#4`), and hardware class $a(m)$ leave the machine—never source code, filenames, or binary artifacts.
 
 ---
 
@@ -85,7 +85,7 @@ When a worker receives job `(x, x_ref, p, pairs=B)`:
 ## 4. Phased Implementation Roadmap
 
 ### Phase 1 — Mathematical Sandbox (`sim/`) — *Complete*
-- Pure-Roc synthetic-world simulation validating conic low-rank + canary estimation, ROPE-aware PR classification, cold-start onboarding, profile synthesis, and in-flight decoupled active acquisition at >95% sparsity.
+- Pure-Roc synthetic-world simulation validating factor + canary estimation, ROPE-aware PR classification, profile synthesis, and in-flight decoupled active acquisition at >95% sparsity.
 
 ### Phase 2 — CLI & Website Prototypes Driven by Live Estimator Data — *Complete*
 - Agent-first `roc-bench` CLI subcommands (`gaps`, `try`, `pr`, `compose`, `repro`, `ask`, `profiles`, `repo`, `worker`, `milestone`) backed by the pure-Roc manifold engine.
