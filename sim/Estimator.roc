@@ -8,6 +8,7 @@ import World
 ## with:
 ##   - Student-t (nu = 4) robust IRLS weighting per observation,
 ##   - Conic simplex constraint W_{c, j} >= 0, sum_j W_{c, j} = 1,
+##   - Student-t (nu = 4) prior on the free factors of an atomic variant,
 ##   - Composition prior z(v_i + v_j) ~ N(z(v_i) + z(v_j), tau_int^2 I),
 ##   - Empirical-Bayes sparse shrinkage on idiosyncratic residuals r_{x, p, k}.
 Estimator := {
@@ -33,6 +34,10 @@ Estimator := {
 	res_mean : List(F64),
 	## Sparse residual variance Var(r_{x, p, k}), flat N * P * K
 	res_var : List(F64),
+	## What the factors predict for the variant against main in each (x, p, k), averaged over
+	## the machines that measured the cell, flat N * P * K. With res_mean it gives the cell's
+	## fitted change against main.
+	res_pred : List(F64),
 	## Observation count per (variant, repo), flat N * P
 	obs_count_xp : List(U64),
 }.{
@@ -217,6 +222,7 @@ Estimator := {
 			z_chol: $z_chol,
 			res_mean: res_mean,
 			res_var: $res_var,
+			res_pred: Math.zeros(n * p_cnt * k_cnt),
 			obs_count_xp: $obs_cnt,
 		}
 	}
@@ -313,12 +319,29 @@ Estimator := {
 		var $z_cov = est.z_cov
 		var $z_chol = est.z_chol
 		var $w_est = est.w_est
-		var $res_mean = est.res_mean
+		# Residuals start closed on every fit: one carried over from an earlier fit would keep
+		# its share of an effect the factors should now be offered first.
+		var $res_mean = Math.zeros(n * p_cnt * k_cnt)
 		var $res_var = est.res_var
+		var $res_pred = Math.zeros(n * p_cnt * k_cnt)
 
 		# 2. Alternating robust IRLS updates over (Z, R, W)
-		num_outer = 6.U64
-		for outer in 0.U64..<num_outer {
+		#
+		# The factors are fitted alone first, with the residuals closed: one least-squares pass,
+		# then Student-t passes that pull them from the mean of the repos to their robust centre.
+		# Only then do the residuals open, so that a residual holds what the corpus does not
+		# share. Opened earlier, a residual takes whatever the factors have not reached yet and
+		# the factors are then fitted to the remainder, which fixes the split at its first guess.
+		#
+		# The residuals open once a pass moves no factor by more than `settled`. How many passes
+		# that takes depends on how far the repos disagree, so it is not a fixed count.
+		settled = 1.0e-4
+		max_z_only_passes = 40.U64
+		full_passes = 6.U64
+		var $open_at = max_z_only_passes
+		for outer in 0.U64..<(max_z_only_passes + full_passes) {
+			last_pass = outer + 1 == $open_at + full_passes
+			var $max_step = 0.0
 			# --- Step 2a: Update Z (exact 5x5 Laplace / Cholesky block solve per variant) ---
 			# Pre-allocate per-variant normal equations (precision Lambda_x and RHS b_x)
 			var $prec = Math.zeros(n * d * d)
@@ -328,6 +351,12 @@ Estimator := {
 			#   - Atomic variants use the exact hierarchical runtime prior on (arm64_rt, x86_rt):
 			#       z_arch(x) = z_univ(x) + delta_arch(x),  sigma_u = 0.22,  sigma_a(x) in {0.03, 0.16}
 			#     or exact zero-runtime pinning when regime == 2 (COMPILE_ONLY, identical .text BLAKE3).
+			#     The prior on the free factors is Student-t4 with these scales, not Gaussian: most
+			#     changes move a factor by a few percent and a few (another opt level, another
+			#     backend) by a multiple. It is applied as a scale mixture: the Gaussian precision
+			#     times (nu + free) / (nu + dist2), where dist2 is the variant's squared distance
+			#     from main in prior units. A Gaussian of scale 0.2 holds an effect of e^-2.5 back
+			#     by an eighth even when every repo shows it.
 			#   - Compositions shrink toward sum of parents with interaction std = 0.05.
 			for x in 1.U64..<n {
 				parents = match est.variant_parents.get(x) {
@@ -339,7 +368,27 @@ Estimator := {
 					Err(_) => 0
 				}
 				if parents.len() == 0 {
-					prior_prec = 1.0 / (0.20 * 0.20)
+					gauss_prec = 1.0 / (0.20 * 0.20)
+					# Hierarchical 2x2 runtime block inverse:
+					# Sigma_rt = [[su2 + sa2, su2], [su2, su2 + sa2]]
+					# Lambda_rt = (1 / (sa2 * (2*su2 + sa2))) * [[su2 + sa2, -su2], [-su2, su2 + sa2]]
+					su2 = 0.22 * 0.22
+					sa = if regime == 1 { 0.03 } else { 0.16 }
+					sa2 = sa * sa
+					det_rt = sa2 * (2.0 * su2 + sa2)
+					z0 = Math.get_f64($z_mean, x * d + 0)
+					z1 = Math.get_f64($z_mean, x * d + 1)
+					z2 = Math.get_f64($z_mean, x * d + 2)
+					z3 = Math.get_f64($z_mean, x * d + 3)
+					z4 = Math.get_f64($z_mean, x * d + 4)
+					compile_dist2 = gauss_prec * (z0 * z0 + z1 * z1)
+					tail = if regime == 2 {
+						(nu + 2.0) / (nu + compile_dist2)
+					} else {
+						rt_dist2 = ((su2 + sa2) * (z2 * z2 + z3 * z3) - 2.0 * su2 * z2 * z3) / det_rt
+						(nu + 5.0) / (nu + compile_dist2 + rt_dist2 + gauss_prec * z4 * z4)
+					}
+					prior_prec = tail * gauss_prec
 					p_off = x * d * d
 					$prec = Math.set_f64($prec, p_off + 0 * d + 0, prior_prec)
 					$prec = Math.set_f64($prec, p_off + 1 * d + 1, prior_prec)
@@ -350,15 +399,8 @@ Estimator := {
 						$prec = Math.set_f64($prec, p_off + 3 * d + 3, pin_prec)
 						$prec = Math.set_f64($prec, p_off + 4 * d + 4, pin_prec)
 					} else {
-						# Hierarchical 2x2 runtime block inverse:
-						# Sigma_rt = [[su2 + sa2, su2], [su2, su2 + sa2]]
-						# Lambda_rt = (1 / (sa2 * (2*su2 + sa2))) * [[su2 + sa2, -su2], [-su2, su2 + sa2]]
-						su2 = 0.22 * 0.22
-						sa = if regime == 1 { 0.03 } else { 0.16 }
-						sa2 = sa * sa
-						det_rt = sa2 * (2.0 * su2 + sa2)
-						rt_diag = (su2 + sa2) / det_rt
-						rt_off = -su2 / det_rt
+						rt_diag = tail * (su2 + sa2) / det_rt
+						rt_off = -tail * su2 / det_rt
 						$prec = Math.set_f64($prec, p_off + 2 * d + 2, rt_diag)
 						$prec = Math.set_f64($prec, p_off + 3 * d + 3, rt_diag)
 						$prec = Math.set_f64($prec, p_off + 2 * d + 3, rt_off)
@@ -396,11 +438,14 @@ Estimator := {
 						pred_x = Math.dot($w_est, w_off, $z_mean, obs.x * d, d)
 						pred_ref = Math.dot($w_est, w_off, $z_mean, obs.x_ref * d, d)
 						err = y - r_diff - (pred_x - pred_ref)
-						# On outer == 0 (before per-repo residuals r_{x,p,k} are fit), use a broad
-						# scale floor so large repeatable per-repo wins (e.g. -1.50 on binary_trees)
-						# inform the corpus mean Z instead of being clipped as noise glitches.
-						s2_eff = if outer == 0 { s2.max(0.04) } else { s2 }
-						wt = (nu + 1.0) / (nu * s2_eff + err * err)
+						# The first pass is least squares, so that the factors start from what the repos
+						# show on average. Student-t weights measured from main would call a large effect
+						# an outlier in every repo and never let the factors reach it.
+						wt = if outer == 0 {
+							1.0 / s2
+						} else {
+							(nu + 1.0) / (nu * s2 + err * err)
+						}
 
 						# Contribution to obs.x (if not anchor main)
 						if obs.x > 0 {
@@ -465,9 +510,13 @@ Estimator := {
 					new_v = Math.get_f64(sol, i)
 					blended = if outer == 0 { new_v } else { 0.75 * new_v + 0.25 * old_v }
 					$z_mean = Math.set_f64($z_mean, b_off + i, blended)
+					step = (blended - old_v).abs()
+					if step > $max_step {
+						$max_step = step
+					}
 				}
 
-				if outer + 1 == num_outer {
+				if last_pass {
 					cov = Math.cholesky_invert(chol_prec, d)
 					chol_cov = Math.cholesky(cov, d)
 					for idx in 0.U64..<(d * d) {
@@ -478,59 +527,66 @@ Estimator := {
 			}
 
 			# --- Step 2b: Update sparse canary residuals r_{x, p, k} (Empirical Bayes shrinkage) ---
-			# Use calibrated measurement precision (1/s2) on outer == 0 so a large true per-repo
-			# shift (e.g. -1.50 on binary_trees) is never trapped at cur_r = 0 by Student-t self-clipping;
-			# on outer >= 1, Student-t4 IRLS rejects one-off noise glitches within multi-run cells.
-			var $r_sum = Math.zeros(n * p_cnt * k_cnt)
-			var $r_wt = Math.zeros(n * p_cnt * k_cnt)
-			var $r_prec = Math.zeros(n * p_cnt * k_cnt)
-			for obs in obs_list {
-				if obs.x != obs.x_ref and obs.x > 0 {
-					for k in 0.U64..<k_cnt {
-						c = World.coord(obs.p, obs.m, k, m_cnt, k_cnt)
-						w_off = c * d
-						s = Math.get_f64($sigma_mk, obs.m * k_cnt + k)
-						s2 = obs_var(obs, k, s)
-						y = obs_y(obs, k)
-						sys_diff = Math.dot($w_est, w_off, $z_mean, obs.x * d, d)
-							- Math.dot($w_est, w_off, $z_mean, obs.x_ref * d, d)
-						r_ref = Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
-						raw_res = y - sys_diff + r_ref
-						cur_r = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
-						err = raw_res - cur_r
-						wt = if outer == 0 {
-							1.0 / s2
-						} else {
-							(nu + 1.0) / (nu * s2 + err * err)
+			# Use calibrated measurement precision (1/s2) on the first residual pass so a large true
+			# per-repo shift (e.g. -1.50 on binary_trees) is never trapped at cur_r = 0 by Student-t
+			# self-clipping; on later passes, Student-t4 IRLS rejects one-off noise glitches within
+			# multi-run cells.
+			if outer >= $open_at {
+				var $r_sum = Math.zeros(n * p_cnt * k_cnt)
+				var $r_wt = Math.zeros(n * p_cnt * k_cnt)
+				var $r_prec = Math.zeros(n * p_cnt * k_cnt)
+				var $r_pred = Math.zeros(n * p_cnt * k_cnt)
+				for obs in obs_list {
+					if obs.x != obs.x_ref and obs.x > 0 {
+						for k in 0.U64..<k_cnt {
+							c = World.coord(obs.p, obs.m, k, m_cnt, k_cnt)
+							w_off = c * d
+							s = Math.get_f64($sigma_mk, obs.m * k_cnt + k)
+							s2 = obs_var(obs, k, s)
+							y = obs_y(obs, k)
+							sys_diff = Math.dot($w_est, w_off, $z_mean, obs.x * d, d)
+								- Math.dot($w_est, w_off, $z_mean, obs.x_ref * d, d)
+							r_ref = Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
+							raw_res = y - sys_diff + r_ref
+							cur_r = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
+							err = raw_res - cur_r
+							wt = if outer == $open_at {
+								1.0 / s2
+							} else {
+								(nu + 1.0) / (nu * s2 + err * err)
+							}
+							ridx = (obs.x * p_cnt + obs.p) * k_cnt + k
+							$r_sum = Math.add_at($r_sum, ridx, wt * raw_res)
+							$r_wt = Math.add_at($r_wt, ridx, wt)
+							$r_prec = Math.add_at($r_prec, ridx, 1.0 / s2)
+							$r_pred = Math.add_at($r_pred, ridx, wt * Math.dot($w_est, w_off, $z_mean, obs.x * d, d))
 						}
-						ridx = (obs.x * p_cnt + obs.p) * k_cnt + k
-						$r_sum = Math.add_at($r_sum, ridx, wt * raw_res)
-						$r_wt = Math.add_at($r_wt, ridx, wt)
-						$r_prec = Math.add_at($r_prec, ridx, 1.0 / s2)
 					}
 				}
-			}
-			for ridx in 0.U64..<(n * p_cnt * k_cnt) {
-				sw = Math.get_f64($r_wt, ridx)
-				sp = Math.get_f64($r_prec, ridx)
-				if sw > 1.0e-6 and sp > 1.0e-6 {
-					v_obs = 1.0 / sp
-					u_bar = Math.get_f64($r_sum, ridx) / sw
-					# Empirical-Bayes adaptive variance: stays tiny unless evidence exceeds ~3 sigma
-					excess = u_bar * u_bar - 9.0 * v_obs
-					tau2 = if excess > 0.0001 { excess } else { 0.0001 }
-					shrink = tau2 / (tau2 + v_obs)
-					$res_mean = Math.set_f64($res_mean, ridx, shrink * u_bar)
-					$res_var = Math.set_f64($res_var, ridx, (tau2 * v_obs) / (tau2 + v_obs))
-				} else {
-					$res_mean = Math.set_f64($res_mean, ridx, 0.0)
-					$res_var = Math.set_f64($res_var, ridx, 0.0025)
+				for ridx in 0.U64..<(n * p_cnt * k_cnt) {
+					sw = Math.get_f64($r_wt, ridx)
+					sp = Math.get_f64($r_prec, ridx)
+					if sw > 1.0e-6 and sp > 1.0e-6 {
+						v_obs = 1.0 / sp
+						u_bar = Math.get_f64($r_sum, ridx) / sw
+						# Empirical-Bayes adaptive variance: stays tiny unless evidence exceeds ~3 sigma
+						excess = u_bar * u_bar - 9.0 * v_obs
+						tau2 = if excess > 0.0001 { excess } else { 0.0001 }
+						shrink = tau2 / (tau2 + v_obs)
+						$res_mean = Math.set_f64($res_mean, ridx, shrink * u_bar)
+						$res_var = Math.set_f64($res_var, ridx, (tau2 * v_obs) / (tau2 + v_obs))
+						$res_pred = Math.set_f64($res_pred, ridx, Math.get_f64($r_pred, ridx) / sw)
+					} else {
+						$res_mean = Math.set_f64($res_mean, ridx, 0.0)
+						$res_var = Math.set_f64($res_var, ridx, 0.0025)
+						$res_pred = Math.set_f64($res_pred, ridx, 0.0)
+					}
 				}
 			}
 
 			# --- Step 2c: Update conic loadings W_{p, arch, k} on simplex Delta^{d-1} ---
 			# Pool across machines of the same architecture for statistical efficiency.
-			if outer >= 1 and outer + 1 < num_outer {
+			if outer > $open_at and !last_pass {
 				pak_count = p_cnt * a_cnt * k_cnt
 				var $w_grad_num = Math.zeros(pak_count * d)
 				var $w_grad_den = Math.zeros(pak_count)
@@ -615,6 +671,14 @@ Estimator := {
 					}
 				}
 			}
+
+			if last_pass {
+				break
+			}
+			# The least-squares pass always moves the factors, so it does not count as settled.
+			if outer > 0 and outer < $open_at and $max_step < settled {
+				$open_at = outer + 1
+			}
 		}
 
 		{
@@ -633,6 +697,7 @@ Estimator := {
 			z_chol: $z_chol,
 			res_mean: $res_mean,
 			res_var: $res_var,
+			res_pred: $res_pred,
 			obs_count_xp: $obs_cnt,
 		}
 	}

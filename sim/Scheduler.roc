@@ -196,6 +196,7 @@ Scheduler :: [].{
 				z_chol: est.z_chol,
 				res_mean: est.res_mean,
 				res_var: est.res_var,
+				res_pred: est.res_pred,
 				obs_count_xp: new_cnt,
 			}
 		}

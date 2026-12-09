@@ -67,7 +67,7 @@ $$f_{p,m,k}(x) = \sum_{j=1}^{d} W_{p,m,k,j}\, z_j(x) + r_{x, p, k}, \qquad W_{p,
 2. **Tradeoffs require no negative loadings:** Anti-correlated objectives (e.g., slower codegen for faster runtime) live in the distribution of $z(x)$ across variants—not in negative entries of $W$.
 3. **Hierarchical loading regularization:** Loadings $W_{p, m, k}$ pool/shrink toward architecture-level repo loadings $W_{p, a(m), k}$ and metric-architecture structural priors, enabling immediate generalization across machines of the same architecture.
 4. **Composition prior on $z(x)$:**
-   - Atomic PRs / `try` commits carry a weakly informative prior $z(x) \sim \mathcal{N}(\mathbf{0}, \tau_{\text{atom}}^2 I_d)$.
+   - Atomic PRs / `try` commits carry a weakly informative, heavy-tailed prior $z(x) \sim \text{Student-}t_4(\mathbf{0}, \tau_{\text{atom}}^2 I_d)$ on their free factors. Most changes move a factor by a few percent and a few (another opt level, another backend) by a multiple; a Gaussian of scale $\tau_{\text{atom}} = 0.2$ holds an effect of $e^{-2.5}$ back by an eighth even when every repo shows it. It is applied as a scale mixture: the Gaussian precision times $(\nu + d_{\text{free}}) / (\nu + \delta^2)$, with $\delta^2$ the variant's squared distance from main in prior units.
    - PR compositions $v_i \oplus v_j$ carry an additive-interaction prior:
      $$z(v_i \oplus v_j) \sim \mathcal{N}\!\big(z(v_i) + z(v_j),\; \tau_{\text{int}}^2 I_d\big)$$
      so compositions share statistical strength immediately while letting real data capture diminishing returns, synergies, or conflicts.
@@ -77,7 +77,11 @@ $$f_{p,m,k}(x) = \sum_{j=1}^{d} W_{p,m,k,j}\, z_j(x) + r_{x, p, k}, \qquad W_{p,
 6. **Dynamic intrinsic dimension $d$:** Monitor cross-repo/cross-machine residual correlation; if unexplained residuals organize along a coherent new axis, increment $d \leftarrow d + 1$.
 
 ### 3.3 Inference Procedure
-Alternating Student-$t_4$ IRLS over $(Z, R, W)$:
+Alternating Student-$t_4$ IRLS over $(Z, R, W)$, in an order that decides what is a factor and what is a residual:
+- **$Z$ alone first, with $R = 0$.** One least-squares pass starts the factors from what the repos show on average; Student-$t_4$ weights measured from main would call a large effect an outlier in every repo and never let the factors reach it. Student-$t_4$ passes then pull the factors to the robust centre of the repos, until a pass moves no factor by more than $10^{-4}$.
+- **Then $R$ opens**, and six alternating passes over $(Z, R, W)$ follow. A residual so holds what the corpus does not share. Opened earlier, it takes whatever the factors have not reached yet, the factors are then fitted to the remainder, and the split stays at its first guess.
+
+The steps of a pass:
 1. **Update $\hat{\sigma}_{m,k}$** via Student-$t_4$ EM on A/A null runs.
 2. **Update $(Z, \Sigma_z)$:** Exact $d \times d$ SPD block Cholesky solve per variant $x$ yielding posterior mean $\hat{\mu}_z(x)$, posterior covariance $\widehat{\Sigma}_z(x) = \Lambda_x^{-1}$, and Cholesky factor $L_x$ for joint sampling.
 3. **Update $(R, \text{Var}(R))$:** Student-$t_4$ weighted Empirical-Bayes shrinkage per `(x, p, k)`.
@@ -110,9 +114,11 @@ Per-draw classification (mitigating the high-dimensional minimum winner's curse)
 3. `DOMINATED` if $\delta^{(s)} > +\epsilon_{\text{dom}}$ (default `+0.010`).
 4. `SLIDE` otherwise (sits on the existing frontier, matched by witness $b^*$).
 
-Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_{x, p, k} > \tau_{\text{canary}}$ (default `+0.12`) with $z\text{-score} > 3.5$.
+Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_{x, p, k} > \tau_{\text{canary}}$ (default `+0.12`) with $z\text{-score} > 3.5$, and the cell's fitted change against main, $W_{p,m,k}\, \hat{z}(x) + \hat{r}_{x,p,k}$ on the machines that measured it, also exceeds $\tau_{\text{canary}}$. The second condition keeps a repo that merely gained less than the rest of the corpus from being reported as a regression.
 
-Symmetrically, list a **Targeted Win** for every `(p, k)` with $\hat{r}_{x, p, k} < -\tau_{\text{canary}}$ and $z\text{-score} < -3.5$. The class describes the corpus: the fit sets a repo that departs from the factors aside as a residual precisely so that it cannot move them, so a change aimed at one benchmark leaves $z(x)$, and with it the class, where it was. Without the list such a change reads as `NO-OP`. A targeted win changes neither the class nor the exit code.
+Symmetrically, list a **Targeted Win** for every `(p, k)` with $\hat{r}_{x, p, k} < -\tau_{\text{canary}}$, $z\text{-score} < -3.5$ and a fitted change against main below $-\tau_{\text{canary}}$. The class describes the corpus: the fit sets a repo that departs from the factors aside as a residual precisely so that it cannot move them, so a change aimed at one benchmark leaves $z(x)$, and with it the class, where it was. Without the list such a change reads as `NO-OP`. A targeted win changes neither the class nor the exit code.
+
+**Factors are not metrics.** Every metric loads on several factors, so a large move in one factor is offset in the others to match metrics that did not move: a tenfold codegen speed-up with unchanged memory shows as a large positive `mem_arc`. The factors serve the geometry. The number to hold against a measurement is the **predicted change per metric**, $\bar{W}_{k}\, \hat{z}(x)$ with $\bar{W}_k$ the mean loading of metric $k$ over the repos, which `pr status` prints beside the factors.
 
 A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`.
 

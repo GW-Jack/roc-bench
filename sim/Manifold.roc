@@ -58,7 +58,7 @@ Manifold :: [].{
 	}
 
 	## A (repo, metric) cell where a candidate's measurements stand apart from what its
-	## factors predict for that repo.
+	## factors predict for that repo. `delta` is the cell's fitted change against main.
 	ResidualCell : {
 		repo : U64,
 		metric : U64,
@@ -66,36 +66,59 @@ Manifold :: [].{
 		zscore : F64,
 	}
 
-	## The size a residual must reach, and the z-score it must reach it with, before it is
-	## reported: as a canary alert when it is a regression, as a targeted win when it is an
-	## improvement.
+	## One (repo, metric) cell of a candidate: how far its measurements stand from what the
+	## factors predict (`beyond`, with its z-score), and its fitted change against main on
+	## the machines that measured it (`total`).
+	##
+	## A cell is reported when both pass the threshold in the same direction: the repo
+	## changed against main, and the factors do not account for it. A repo that gained less
+	## than the rest of the corpus stands apart on the slow side, but it did not regress, so
+	## it is no canary; the mirror holds for a win.
+	cell : Estimator, U64, U64, U64 -> { beyond : F64, zscore : F64, total : F64 }
+	cell = |est, cand, p, k| {
+		ridx = (cand * est.num_repos + p) * est.num_metrics + k
+		rm = Math.get_f64(est.res_mean, ridx)
+		rv = Math.get_f64(est.res_var, ridx)
+		{ beyond: rm, zscore: rm / (rv.sqrt().max(1.0e-4)), total: rm + Math.get_f64(est.res_pred, ridx) }
+	}
+
+	is_canary : { beyond : F64, zscore : F64, total : F64 } -> Bool
+	is_canary = |c| c.beyond > residual_tau and c.zscore > residual_z and c.total > residual_tau
+
+	is_targeted_win : { beyond : F64, zscore : F64, total : F64 } -> Bool
+	is_targeted_win = |c| c.beyond < -residual_tau and c.zscore < -residual_z and c.total < -residual_tau
+
+	## The size a cell's change against main and its residual must both reach, and the z-score
+	## the residual must reach it with, before the cell is reported: as a canary alert when it
+	## is a regression, as a targeted win when it is an improvement.
 	residual_tau : F64
 	residual_tau = 0.12
 
 	residual_z : F64
 	residual_z = 3.5
 
-	## The cells where the candidate improved one repo beyond what its factors predict.
+	## The cells of a candidate that are reported on their own: the repos it made worse and
+	## the repos it made better, where the factors do not account for the change.
 	##
 	## The factors describe what a change does across the corpus, and the fit sets a repo
 	## that departs from them aside as a residual so that it cannot move them. A change
 	## aimed at one benchmark therefore leaves the factors, and so the class, where they
-	## were: without this list it reads as NO-OP.
-	targeted_wins : Estimator, U64 -> List(ResidualCell)
-	targeted_wins = |est, cand| {
+	## were: without the list of wins it reads as NO-OP.
+	standouts : Estimator, U64 -> { canaries : List(ResidualCell), wins : List(ResidualCell) }
+	standouts = |est, cand| {
+		var $canaries = []
 		var $wins = []
 		for p in 0.U64..<est.num_repos {
 			for k in 0.U64..<est.num_metrics {
-				ridx = (cand * est.num_repos + p) * est.num_metrics + k
-				rm = Math.get_f64(est.res_mean, ridx)
-				rv = Math.get_f64(est.res_var, ridx)
-				zsc = rm / (rv.sqrt().max(1.0e-4))
-				if rm < -residual_tau and zsc < -residual_z {
-					$wins = $wins.append({ repo: p, metric: k, delta: rm, zscore: zsc })
+				c = cell(est, cand, p, k)
+				if is_canary(c) {
+					$canaries = $canaries.append({ repo: p, metric: k, delta: c.total, zscore: c.zscore })
+				} else if is_targeted_win(c) {
+					$wins = $wins.append({ repo: p, metric: k, delta: c.total, zscore: c.zscore })
 				}
 			}
 		}
-		$wins
+		{ canaries: $canaries, wins: $wins }
 	}
 
 	PrReport : {
@@ -629,20 +652,18 @@ Manifold :: [].{
 			ManifoldSlide
 		}
 
-		# Canary residual scan across all (repo, metric) for this candidate PR
+		# Canary scan across all (repo, metric) for this candidate PR: the worst regression among
+		# the cells that qualify.
 		var $max_z = 0.0
 		var $max_delta = 0.0
 		var $max_p = 0.U64
 		var $max_k = 0.U64
 		for p in 0.U64..<p_cnt {
 			for k in 0.U64..<k_cnt {
-				ridx = (cand * p_cnt + p) * k_cnt + k
-				rm = Math.get_f64(est.res_mean, ridx)
-				rv = Math.get_f64(est.res_var, ridx)
-				zsc = rm / (rv.sqrt().max(1.0e-4))
-				if rm > $max_delta and zsc > 2.0 {
-					$max_delta = rm
-					$max_z = zsc
+				c = cell(est, cand, p, k)
+				if is_canary(c) and c.total > $max_delta {
+					$max_delta = c.total
+					$max_z = c.zscore
 					$max_p = p
 					$max_k = k
 				}
@@ -661,7 +682,7 @@ Manifold :: [].{
 			std_signed_dist: var_d.sqrt(),
 			witness_variant: $top_witness,
 			top_direction: $top_dir,
-			canary_alert: $max_delta > residual_tau and $max_z > residual_z,
+			canary_alert: $max_delta > 0.0,
 			canary_repo: $max_p,
 			canary_metric: $max_k,
 			canary_delta: $max_delta,

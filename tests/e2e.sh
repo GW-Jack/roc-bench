@@ -203,7 +203,7 @@ echo "PASS: round measured candidate vs base locally and pinned its store to the
 echo "=== 15. A change to one benchmark among many is reported as a targeted win, its mirror as a canary ==="
 # A hand-written store: eight benchmarks with identical code, and three candidates whose compile
 # times differ from main only by noise, except that codegen on bench_3 is 45% faster for the first
-# and 82% slower for the second.
+# and 82% slower for the second. A fourth candidate is about 60% faster at codegen on every benchmark.
 WINS_DIR="$DATA_DIR/wins"
 mkdir -p "$WINS_DIR"
 {
@@ -211,6 +211,7 @@ mkdir -p "$WINS_DIR"
     echo "VARIANT|1|one-win|try|tier1|-|e2e|roc|-|-|auto|speed"
     echo "VARIANT|2|one-loss|try|tier1|-|e2e|roc|-|-|auto|speed"
     echo "VARIANT|3|no-change|try|tier1|-|e2e|roc|-|-|auto|speed"
+    echo "VARIANT|4|all-win|try|tier1|-|e2e|roc|-|-|auto|speed"
 } > "$WINS_DIR/variants.log"
 echo "WORKER|0|local|0|all-cloud-sandbox|e2e|-" > "$WINS_DIR/workers.log"
 : > "$WINS_DIR/repos.log"
@@ -223,6 +224,7 @@ for p in 0 1 2 3 4 5 6 7; do
     echo "REPO|$p|bench_$p|general|public|1.000|0||benchmarks/none" >> "$WINS_DIR/repos.log"
     noise="0.00$p"
     obs 3 "$p" "$noise" "-0.002"
+    obs 4 "$p" "$noise" "-0.9$p"
     if [ "$p" -eq 3 ]; then
         obs 1 "$p" "0.002" "-0.600"
         obs 2 "$p" "-0.001" "0.600"
@@ -241,12 +243,17 @@ WIN_EXIT=$?
 LOSS_OUT="$("$RB" --data-dir "$WINS_DIR" pr status 2)"
 LOSS_EXIT=$?
 SAME_OUT="$("$RB" --data-dir "$WINS_DIR" pr status 3)"
+ALL_OUT="$("$RB" --data-dir "$WINS_DIR" pr status 4)"
 set -e
 echo "$WIN_OUT"
 echo "$WIN_OUT" | grep -q "^VERDICT: .*  +  TARGETED WIN$"
 echo "$WIN_OUT" | grep -q "^  + repo=bench_3  metric=codegen_ct  -"
 echo "$WIN_OUT" | grep -q "^CANARY ALERTS: none$"
 echo "$WIN_OUT" | grep -q "^  roc-bench repro 1 --repo bench_3$"
+# The estimate for the corpus stays at no change in the units of the measurement, and identical
+# code is not given a predicted runtime.
+echo "$WIN_OUT" | grep -q "^PREDICTED CHANGE PER METRIC"
+echo "$WIN_OUT" | grep -q "^  runtime       0.0%  (identical code)$"
 if [ "$(echo "$WIN_OUT" | grep -c "^  + repo=")" -ne 1 ]; then
     echo "FAIL: exactly one targeted win was expected"
     exit 1
@@ -263,7 +270,12 @@ if [ "$LOSS_EXIT" -ne 3 ]; then
 fi
 echo "$SAME_OUT" | grep -q "^TARGETED WINS: none$"
 echo "$SAME_OUT" | grep -q "^CANARY ALERTS: none$"
-echo "PASS: a one-benchmark win is listed, a one-benchmark loss alerts, and noise does neither"
+# A change every benchmark shares belongs to the factors: the predicted codegen change is the
+# measured one (log ratios -0.90 to -0.97, so -59% to -62%), and no benchmark stands apart.
+echo "$ALL_OUT" | grep -q "^  codegen_ct   -6[0-2]\.[0-9]% "
+echo "$ALL_OUT" | grep -q "^TARGETED WINS: none$"
+echo "$ALL_OUT" | grep -q "^CANARY ALERTS: none$"
+echo "PASS: a one-benchmark win is listed, a one-benchmark loss alerts, noise does neither, and a shared win stays in the factors"
 
 echo ""
 echo "ALL END-TO-END TESTS PASSED!"

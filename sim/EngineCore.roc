@@ -80,6 +80,32 @@ EngineCore :: [].{
 		}
 	}
 
+	## The change that the factors of variant `x` imply for metric `k` on machine `m`, averaged
+	## over the repos, with its posterior standard deviation.
+	##
+	## A factor is a latent bottleneck and not a metric. Every metric loads on several factors,
+	## so a large move in one factor is offset in the others to match metrics that did not
+	## move. The factors serve the geometry; this is the number to hold against a measurement.
+	metric_effect : Estimator, U64, U64, U64 -> { mean : F64, std : F64 }
+	metric_effect = |est, x, m, k| {
+		d = est.latent_dim
+		repos = est.num_repos.to_f64()
+		var $w = Math.zeros(d)
+		for p in 0.U64..<est.num_repos {
+			c = World.coord(p, m, k, est.num_machines, est.num_metrics)
+			for j in 0.U64..<d {
+				$w = Math.add_at($w, j, Math.get_f64(est.w_est, c * d + j) / repos)
+			}
+		}
+		var $variance = 0.0
+		for i in 0.U64..<d {
+			for j in 0.U64..<d {
+				$variance = $variance + Math.get_f64($w, i) * Math.get_f64(est.z_cov, x * d * d + i * d + j) * Math.get_f64($w, j)
+			}
+		}
+		{ mean: Math.dot($w, 0, est.z_mean, x * d, d), std: $variance.max(0.0).sqrt() }
+	}
+
 	RegimeInfo : {
 		code : U64, # 0=BOUNDARY, 1=MONOTONE, 2=COMPILE_ONLY
 		label : Str,
@@ -784,13 +810,10 @@ EngineCore :: [].{
 				var $cinfo = "none"
 				for cx in $cand_set {
 					for k in 0.U64..<k_cnt {
-						ridx = (cx * p_cnt + r.id) * k_cnt + k
-						rm = Math.get_f64(est.res_mean, ridx)
-						rv = Math.get_f64(est.res_var, ridx)
-						zsc = rm / (rv.sqrt().max(1.0e-4))
-						if rm > Manifold.residual_tau and zsc > Manifold.residual_z {
+						cl = Manifold.cell(est, cx, r.id, k)
+						if Manifold.is_canary(cl) {
 							$caught = True
-							$cinfo = "caught ${Math.fmt_pct(rm)} on ${vname($variants, cx)} (z=${Math.fmt3(zsc)})"
+							$cinfo = "caught ${Math.fmt_pct(cl.total)} on ${vname($variants, cx)} (z=${Math.fmt3(cl.zscore)})"
 						}
 					}
 				}
@@ -947,7 +970,8 @@ EngineCore :: [].{
 					free_factors = if ri.code == 2 { 2.U64 } else { d }
 					vs_main = Manifold.distance_from_main(est, cid)
 					vs_main_need = Manifold.differs_above(free_factors)
-					wins = Manifold.targeted_wins(est, cid)
+					apart = Manifold.standouts(est, cid)
+					wins = apart.wins
 					unproven_change = rep.classification != NoOp and vs_main <= vs_main_need
 					under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
 					collecting_why = if $max_factor_std > 0.09 {
@@ -996,6 +1020,40 @@ EngineCore :: [].{
 						zm = Math.get_f64(est.z_mean, cid * d + j)
 						zs = Math.get_f64(est.z_cov, cid * d * d + j * d + j).max(0.0).sqrt()
 						$lines = $lines.append("  ${Format.factor_name(j)}  ${Math.fmt_pct(zm)} +/- ${Format.fmt1_pct_unsigned(zs)}")
+					}
+					# The same estimate in the units of the measurements: runtime once per architecture
+					# that has a worker, the other metrics on the first worker. Identical code leaves
+					# runtime and memory unchanged whatever the loadings say.
+					$lines = $lines.append("")
+					$lines = $lines.append("PREDICTED CHANGE PER METRIC (what the factors imply across the repos, vs main):")
+					for k in 0.U64..<k_cnt {
+						if k == 2 {
+							for a in 0.U64..<a_cnt {
+								var $first_m = m_cnt
+								for m in 0.U64..<m_cnt {
+									ma = match $machine_arch.get(m) {
+										Ok(v) => v
+										Err(_) => a_cnt
+									}
+									if ma == a and $first_m == m_cnt {
+										$first_m = m
+									}
+								}
+								if ri.code == 2 {
+									if a == 0 {
+										$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}   0.0%  (identical code)")
+									}
+								} else if $first_m < m_cnt {
+									eff = metric_effect(est, cid, $first_m, k)
+									$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}  ${Math.fmt_pct(eff.mean)} +/- ${Format.fmt1_pct_unsigned(eff.std)}  (${Format.arch_name(a)})")
+								}
+							}
+						} else if k == 3 and ri.code == 2 {
+							$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}   0.0%  (identical code)")
+						} else {
+							eff = metric_effect(est, cid, 0, k)
+							$lines = $lines.append("  ${pad_right(Format.metric_name(k), 11)}  ${Math.fmt_pct(eff.mean)} +/- ${Format.fmt1_pct_unsigned(eff.std)}")
+						}
 					}
 					# Per-repo measured breakdown for compiler engineers
 					var $has_repo_obs = False
@@ -1054,8 +1112,10 @@ EngineCore :: [].{
 					}
 					$lines = $lines.append("")
 					if rep.canary_alert {
-						$lines = $lines.append("CANARY ALERTS:")
-						$lines = $lines.append("  ! repo=${rname($repos, rep.canary_repo)}  metric=${Format.metric_name(rep.canary_metric)}  ${Math.fmt_pct(rep.canary_delta)}  (z=${Math.fmt3(rep.canary_zscore)})")
+						$lines = $lines.append("CANARY ALERTS (change vs main; each stands apart from what the factors predict for its repo):")
+						for canary in apart.canaries {
+							$lines = $lines.append("  ! repo=${rname($repos, canary.repo)}  metric=${Format.metric_name(canary.metric)}  ${Math.fmt_pct(canary.delta)}  (z=${Math.fmt3(canary.zscore)})")
+						}
 					} else {
 						$lines = $lines.append("CANARY ALERTS: none")
 					}
@@ -1064,7 +1124,7 @@ EngineCore :: [].{
 					if wins.len() == 0 {
 						$lines = $lines.append("TARGETED WINS: none")
 					} else {
-						$lines = $lines.append("TARGETED WINS (beyond what the factors above predict for the repo):")
+						$lines = $lines.append("TARGETED WINS (change vs main; each stands apart from what the factors predict for its repo):")
 						for win in wins {
 							$lines = $lines.append("  + repo=${rname($repos, win.repo)}  metric=${Format.metric_name(win.metric)}  ${Math.fmt_pct(win.delta)}  (z=${Math.fmt3(win.zscore)})")
 						}

@@ -81,7 +81,9 @@ next:
 ```
 Exit code: `3` (canary alert).
 
-`pr status` also prints a `TARGETED WINS` block: every repo and metric the candidate improved beyond what its factors predict, with the same thresholds as a canary alert in the other direction. The verdict line gains `+ TARGETED WIN`; the class and the exit code are unchanged. A change aimed at one benchmark shows up here and not in the class.
+`pr status` prints, under the factors, a `PREDICTED CHANGE PER METRIC` block: what the factors imply for frontend time, codegen time, runtime and peak RSS across the repos. This is the estimate to compare with measurements; the factors themselves are latent and offset one another.
+
+It also prints a `TARGETED WINS` block: every repo and metric the candidate improved beyond what its factors predict, with the same thresholds as a canary alert in the other direction. `CANARY ALERTS` lists every regression of that kind, not only the worst. Both show the cell's change against main. The verdict line gains `+ TARGETED WIN`; the class and the exit code are unchanged. A change aimed at one benchmark shows up here and not in the class.
 
 #### `roc-bench pr eval <pr#> [--wait] [--confidence 0.90]`
 Queues an open GitHub PR into the fleet (once approved by a maintainer label or allowlist, fans out across the full volunteer + cloud fleet).
