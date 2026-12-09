@@ -36,8 +36,6 @@ Estimator := {
 	## the machines that measured the cell, flat N * P * K. With res_mean it gives the cell's
 	## fitted change against main.
 	res_pred : List(F64),
-	## Observation count per (variant, repo), flat N * P
-	obs_count_xp : List(U64),
 }.{
 	Obs : {
 		x : U64,
@@ -204,11 +202,6 @@ Estimator := {
 			$res_var = $res_var.append(0.0025)
 		}
 
-		var $obs_cnt = List.with_capacity(n * p_cnt)
-		for _ in 0.U64..<(n * p_cnt) {
-			$obs_cnt = $obs_cnt.append(0)
-		}
-
 		{
 			num_variants: n,
 			num_repos: p_cnt,
@@ -225,7 +218,6 @@ Estimator := {
 			res_mean: res_mean,
 			res_var: $res_var,
 			res_pred: Math.zeros(n * p_cnt * k_cnt),
-			obs_count_xp: $obs_cnt,
 		}
 	}
 
@@ -284,36 +276,6 @@ Estimator := {
 			for idx in 0.U64..<(m_cnt * k_cnt) {
 				s2 = (Math.get_f64($num, idx) / Math.get_f64($den, idx)).max(1.0e-6)
 				$sigma_mk = Math.set_f64($sigma_mk, idx, s2.sqrt())
-			}
-		}
-
-		# Count observations per (x, p)
-		var $obs_cnt = List.with_capacity(n * p_cnt)
-		for _ in 0.U64..<(n * p_cnt) {
-			$obs_cnt = $obs_cnt.append(0)
-		}
-		for obs in obs_list {
-			if obs.x != obs.x_ref {
-				idx1 = obs.x * p_cnt + obs.p
-				c1 = match $obs_cnt.get(idx1) {
-					Ok(v) => v
-					Err(_) => 0
-				}
-				$obs_cnt = match $obs_cnt.set(idx1, c1 + 1) {
-					Ok(u) => u
-					Err(_) => $obs_cnt
-				}
-				if obs.x_ref > 0 {
-					idx2 = obs.x_ref * p_cnt + obs.p
-					c2 = match $obs_cnt.get(idx2) {
-						Ok(v) => v
-						Err(_) => 0
-					}
-					$obs_cnt = match $obs_cnt.set(idx2, c2 + 1) {
-						Ok(u) => u
-						Err(_) => $obs_cnt
-					}
-				}
 			}
 		}
 
@@ -596,7 +558,6 @@ Estimator := {
 			res_mean: $res_mean,
 			res_var: $res_var,
 			res_pred: $res_pred,
-			obs_count_xp: $obs_cnt,
 		}
 	}
 }

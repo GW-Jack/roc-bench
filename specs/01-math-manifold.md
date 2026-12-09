@@ -117,7 +117,7 @@ Independently, flag a **Canary Alert** whenever any `(p, k)` satisfies $\hat{r}_
 
 Symmetrically, list a **Targeted Win** for every `(p, k)` with $\hat{r}_{x, p, k} < -\tau_{\text{canary}}$, $z\text{-score} < -3.5$ and a fitted change against main below $-\tau_{\text{canary}}$. The class describes the corpus: the fit sets a repo that departs from the factors aside as a residual precisely so that it cannot move them, so a change aimed at one benchmark leaves $z(x)$, and with it the class, where it was. Without the list such a change reads as `NO-OP`. A targeted win changes neither the class nor the exit code.
 
-A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`.
+A verdict becomes **confident** when the dominant class posterior probability crosses the requested threshold (default `0.90`) the candidate has a run on every repo in the corpus, and minimum architecture coverage is met; otherwise the PR remains `COLLECTING`. A repo the candidate never ran on could be the one it breaks.
 
 **Coverage is judged against the instruction sets the store has workers for.** A store whose workers are all arm64 leaves `x86_rt` out of the fit, pinned at main, and its verdict says it is about arm64 only; the mirror holds for x86. A `BOUNDARY` variant, whose x86 effect cannot be inferred from arm64, would otherwise wait for a measurement that such a store can never supply. That is the common case for a developer's round on one machine, and it is where most backend work lands. Once the store has a worker of the other instruction set, the verdict waits for it as before.
 
@@ -131,17 +131,19 @@ Every class but `NO-OP` also requires that the candidate **differs from main**: 
 
 ## 5. Decoupled Active Acquisition (Fleet Scheduler)
 
-When an idle worker on machine $m$ polls for work, the coordinator selects the `(x, x_ref, p)` job maximizing expected manifold uncertainty reduction plus canary confirmation value per unit repo cost $C_m(p)$:
+When an idle worker on machine $m$ polls for work, the coordinator selects the `(x, x_ref, p)` job that removes the most expected variance per unit repo cost $C_m(p)$:
 
-$$\alpha_m(x, p) = \frac{q(x) \cdot \sum_{k=0}^{K-1} \dfrac{\mathbf{w}_{p,m,k}^\top \widehat{\Sigma}_z(x)^2 \mathbf{w}_{p,m,k}}{\hat{\sigma}_{m,k}^2 + \mathbf{w}_{p,m,k}^\top \widehat{\Sigma}_z(x) \mathbf{w}_{p,m,k}} + \beta \cdot \text{CanaryBonus}(x, p)}{C_m(p)}$$
+$$\alpha_m(x, p) = \frac{q(x)}{C_m(p)} \left[ \sum_{k=0}^{K-1} \dfrac{\mathbf{w}_{p,m,k}^\top \widehat{\Sigma}_z(x)^2 \mathbf{w}_{p,m,k}}{\hat{\sigma}_{m,k}^2 + \mathbf{w}_{p,m,k}^\top \widehat{\Sigma}_z(x) \mathbf{w}_{p,m,k}} + \beta \sum_{k=0}^{K-1} \dfrac{b_{x,p,k}^2}{\hat{\sigma}_{m,k}^2 + b_{x,p,k}} \right]$$
 
 where:
-- The first term is the exact Sherman-Morrison expected reduction in $\text{tr}(\widehat{\Sigma}_z(x))$ from running repo $p$ on machine $m$. $\mathbf{w}_{p,m,k}$ is the unit vector of the factor that metric $k$ is measured on by machine $m$.
+- The first sum is the exact Sherman-Morrison expected reduction in $\text{tr}(\widehat{\Sigma}_z(x))$ from running repo $p$ on machine $m$. $\mathbf{w}_{p,m,k}$ is the unit vector of the factor that metric $k$ is measured on by machine $m$. It is the same for every repo, so alone it would always pick the cheapest one.
+- The second sum is the expected reduction in the variance $b_{x,p,k}$ of the residual $r_{x,p,k}$, what the variant does to this repo in particular. It is what distinguishes repos: one the variant has not run on, or whose residual is still uncertain, removes the most, so a candidate's runs spread over the corpus and return to a repo only while it remains uncertain. $\beta$ is 1 for candidates and 0 for variants already on the frontier.
 - $q(x)$ is variant $x$'s **frontier relevance** across posterior draws (highest for uncertain boundary variants and pending PRs/tries; near zero for confidently dominated interior variants).
-- $\text{CanaryBonus}(x, p)$ ensures pending PRs sweep across unprobed repos and immediately confirm suspicious residuals.
+
+A worker is only offered variants whose compiler it can obtain (see `worker/README.md`).
 
 ### In-Flight Covariance Updates (Critical for Concurrent Workers)
-Because the Gaussian covariance update $\Sigma_z(x) \leftarrow \Sigma_z(x) - \frac{(\Sigma_z \mathbf{w})(\Sigma_z \mathbf{w})^\top}{\sigma^2 + \mathbf{w}^\top \Sigma_z \mathbf{w}}$ **does not depend on the unseen measurement $y$**, the coordinator applies this rank-1 update immediately upon dispatching a job to a worker (reverting it only if the job times out). This prevents concurrent workers from redundantly piling onto the same `(variant, repo)` cell.
+Because the Gaussian covariance update $\Sigma_z(x) \leftarrow \Sigma_z(x) - \frac{(\Sigma_z \mathbf{w})(\Sigma_z \mathbf{w})^\top}{\sigma^2 + \mathbf{w}^\top \Sigma_z \mathbf{w}}$ **does not depend on the unseen measurement $y$**, the coordinator applies this rank-1 update, and the matching one to the residual variances $b_{x,p,k}$, immediately upon dispatching a job to a worker (reverting it only if the job times out). This prevents concurrent workers from redundantly piling onto the same `(variant, repo)` cell.
 
 ### Cold-Start Onboarding (`d + 2` D-Optimal Probes)
 When a new repo $p_{\text{new}}$ is submitted, the coordinator selects $d + 2$ distinct frontier variants maximizing $\log\det(\lambda I + \sum z_x z_x^\top)$ (greedy D-optimal design without replacement), so that its first runs cover variants that differ from one another.

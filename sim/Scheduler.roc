@@ -11,15 +11,23 @@ Scheduler :: [].{
 		p : U64,
 	}
 
-	## Given an idle worker on machine m, select the (x, x_ref, repo p) job maximizing
-	## expected manifold variance reduction + canary confirmation value per unit repo cost.
+	## Given an idle worker on machine m, select the (x, x_ref, repo p) job maximizing the
+	## variance a run is expected to remove, per unit repo cost.
+	##
+	## A run tells two things. It tells about the variant's factors, and that is the same
+	## whichever repo is run. It also tells about what the variant does to that repo in
+	## particular, its residual, and that is what makes one repo worth more than another:
+	## a repo the variant has never run on, or one whose residual is still uncertain,
+	## removes the most. Scoring by the factors alone always picks the cheapest repo.
+	## `residual_weight` says how much the residuals of candidates matter beside the
+	## factors; the residuals of variants before `cand_start` are not scheduled for.
 	select_job : Estimator, World, List(U64), List(F64), U64, U64, F64, Rng -> (Job, Rng)
-	select_job = |est, w, active_variants, frontier_rel, m, cand_start, canary_beta, rng| {
-		select_job_with_costs(est, w.repo_cost, active_variants, frontier_rel, m, cand_start, canary_beta, rng)
+	select_job = |est, w, active_variants, frontier_rel, m, cand_start, residual_weight, rng| {
+		select_job_with_costs(est, w.repo_cost, active_variants, frontier_rel, m, cand_start, residual_weight, rng)
 	}
 
 	select_job_with_costs : Estimator, List(F64), List(U64), List(F64), U64, U64, F64, Rng -> (Job, Rng)
-	select_job_with_costs = |est, repo_cost, active_variants, frontier_rel, m, cand_start, canary_beta, rng| {
+	select_job_with_costs = |est, repo_cost, active_variants, frontier_rel, m, cand_start, residual_weight, rng| {
 		d = est.latent_dim
 		p_cnt = est.num_repos
 		k_cnt = est.num_metrics
@@ -40,8 +48,10 @@ Scheduler :: [].{
 
 					# Exact Sherman-Morrison trace(Delta Sigma_z(x)) across all K metrics observed in one run.
 					# A metric observes one factor, so its loading is that factor's unit vector and
-					# Sigma_z(x) * w is a column of Sigma_z(x).
+					# Sigma_z(x) * w is a column of Sigma_z(x). The residual of each (x, p, k) is one
+					# number observed directly, so its variance b falls by b^2 / (s2 + b).
 					var $trace_red = 0.0
+					var $residual_red = 0.0
 					for k in 0.U64..<k_cnt {
 						f = Estimator.machine_factor(est.machine_arch, m, k)
 						s = Math.get_f64(est.sigma_mk, m * k_cnt + k)
@@ -52,37 +62,12 @@ Scheduler :: [].{
 							$v_norm2 = $v_norm2 + vi * vi
 						}
 						$trace_red = $trace_red + $v_norm2 / (s2 + Math.get_f64(est.z_cov, cov_off + f * d + f))
+						b = Math.get_f64(est.res_var, (x * p_cnt + p) * k_cnt + k)
+						$residual_red = $residual_red + b * b / (s2 + b)
 					}
+					residual_part = if x >= cand_start { residual_weight * $residual_red } else { 0.0 }
 
-					# Broad suite coverage first, then canary regression confirmation:
-					# 1. Every unprobed (candidate PR, repo) gets first priority so no repo in the
-					#    corpus is starved while repeating already-measured repos.
-					# 2. Only positive regression residuals (rm > +0.07) trigger canary confirmation
-					#    re-runs (never waste re-runs re-confirming a huge speedup before covering
-					#    the rest of the suite).
-					var $canary_bonus = 0.0
-					if x >= cand_start and canary_beta > 0.0 {
-						cnt = match est.obs_count_xp.get(x * p_cnt + p) {
-							Ok(v) => v
-							Err(_) => 0
-						}
-						if cnt == 0 {
-							$canary_bonus = canary_beta * 0.030
-						} else if cnt < 3 {
-							var $max_pos_r = 0.0
-							for k in 0.U64..<k_cnt {
-								rm = Math.get_f64(est.res_mean, (x * p_cnt + p) * k_cnt + k)
-								if rm > $max_pos_r {
-									$max_pos_r = rm
-								}
-							}
-							if $max_pos_r > 0.07 {
-								$canary_bonus = canary_beta * 0.015
-							}
-						}
-					}
-
-					score = (q_x * $trace_red + $canary_bonus) / cost
+					score = q_x * ($trace_red + residual_part) / cost
 					if score > $best_score {
 						$best_score = score
 						$best_x = x
@@ -119,7 +104,8 @@ Scheduler :: [].{
 		({ x: $best_x, x_ref: x_ref, p: $best_p }, r1)
 	}
 
-	## Apply exact rank-1 Sherman-Morrison update to Sigma_z(x) for an in-flight job on (x, p, m).
+	## Apply exact rank-1 Sherman-Morrison update to Sigma_z(x), and the matching update to the
+	## residual variances of (x, p), for an in-flight job on (x, p, m).
 	## Because Gaussian covariance updates do not depend on observed y, this prevents batch/concurrent
 	## workers from redundantly hammering the same (variant, repo) pair!
 	update_inflight_cov : Estimator, U64, U64, U64 -> Estimator
@@ -130,7 +116,9 @@ Scheduler :: [].{
 			d = est.latent_dim
 			k_cnt = est.num_metrics
 			cov_off = x * d * d
+			p_cnt = est.num_repos
 			var $z_cov = est.z_cov
+			var $res_var = est.res_var
 
 			for k in 0.U64..<k_cnt {
 				f = Estimator.machine_factor(est.machine_arch, m, k)
@@ -151,18 +139,9 @@ Scheduler :: [].{
 						$z_cov = Math.add_at($z_cov, idx, -(vi * vj) / denom)
 					}
 				}
-			}
-
-			# Also bump in-flight obs_count_xp so concurrent canary sweeps spread across repos
-			p_cnt = est.num_repos
-			xp_idx = x * p_cnt + p
-			old_cnt = match est.obs_count_xp.get(xp_idx) {
-				Ok(v) => v
-				Err(_) => 0
-			}
-			new_cnt = match est.obs_count_xp.set(xp_idx, old_cnt + 1) {
-				Ok(u) => u
-				Err(_) => est.obs_count_xp
+				ridx = (x * p_cnt + p) * k_cnt + k
+				b = Math.get_f64($res_var, ridx)
+				$res_var = Math.set_f64($res_var, ridx, b * s2 / (s2 + b))
 			}
 
 			{
@@ -179,9 +158,8 @@ Scheduler :: [].{
 				z_cov: $z_cov,
 				z_chol: est.z_chol,
 				res_mean: est.res_mean,
-				res_var: est.res_var,
+				res_var: $res_var,
 				res_pred: est.res_pred,
-				obs_count_xp: new_cnt,
 			}
 		}
 	}

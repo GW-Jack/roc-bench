@@ -269,6 +269,9 @@ EngineCore :: [].{
 		var $obs_meta = []
 		var $c_obs = []
 		var $events = []
+		# Variants whose compiler the worker asking for a job cannot obtain: they have published
+		# binaries, and none is for that worker's target.
+		var $unobtainable = []
 
 		for raw_chunk in payload.split_on("\n") {
 			chunk = raw_chunk.trim()
@@ -368,6 +371,8 @@ EngineCore :: [].{
 									se_rt: s2,
 								})
 							}
+						} else if tag == "UNOBTAINABLE" {
+							$unobtainable = $unobtainable.append(parse_u64(field_at(parts, 1, "0"), 0))
 						} else if tag == "EVENT" {
 							$events = $events.append({
 								ts: field_at(parts, 1, ""),
@@ -557,7 +562,10 @@ EngineCore :: [].{
 				Ok(v) => v
 				Err(_) => 0
 			}
-			if aa_done < 3 or (tot_done > 0 and tot_done % 15 == 0) {
+			# Every job runs main, as the subject or as the reference.
+			if $unobtainable.contains(0) {
+				{ lines: ["IDLE|no_binary_of_main_for_this_worker"], exit_code: 0 }
+			} else if aa_done < 3 or (tot_done > 0 and tot_done % 15 == 0) {
 				# Pick first eligible public repo for A/A calibration
 				var $aa_p = 0.U64
 				for r in $repos {
@@ -604,9 +612,10 @@ EngineCore :: [].{
 					# Tier 1 (`try` / untrusted) -> ONLY `all-cloud-sandbox` or `self-only` matching author!
 					# Tier 2 (`main`, `atomic`, `comp`, vetted `pr`) -> all workers!
 					var $elig = []
+					var $trusted_without_binary = 0.U64
 					for v in $variants {
 						if v.id > 0 {
-							allowed = if v.trust == "tier2" {
+							trusted = if v.trust == "tier2" {
 								True
 							} else if wk.trust == "all-cloud-sandbox" {
 								True
@@ -615,13 +624,17 @@ EngineCore :: [].{
 							} else {
 								False
 							}
-							if allowed {
+							if trusted and $unobtainable.contains(v.id) {
+								$trusted_without_binary = $trusted_without_binary + 1
+							} else if trusted {
 								$elig = $elig.append(v.id)
 							}
 						}
 					}
 
-					if $elig.len() == 0 {
+					if $elig.len() == 0 and $trusted_without_binary > 0 {
+						{ lines: ["IDLE|no_binary_for_this_worker_of_${$trusted_without_binary.to_str()}_variants"], exit_code: 0 }
+					} else if $elig.len() == 0 {
 						{ lines: ["IDLE|no_eligible_variants_for_trust_${wk.trust}"], exit_code: 0 }
 					} else {
 						# Apply exact in-flight Sherman-Morrison covariance updates for all active leases!
@@ -905,13 +918,32 @@ EngineCore :: [].{
 						Dominated => rep.p_dominated
 						NoOp => rep.p_noop
 					}
-					# Count observations touching cid
+					# Count observations touching cid, and the repos it has been measured on. A verdict
+					# speaks for the corpus, and a repo the candidate never ran on could be the one it
+					# breaks, so there is no verdict until every repo has a run.
 					var $cid_runs = 0.U64
+					var $repo_seen = List.with_capacity(p_cnt)
+					for _ in 0.U64..<p_cnt {
+						$repo_seen = $repo_seen.append(False)
+					}
 					for o in $obs {
 						if o.x == cid or o.x_ref == cid {
 							$cid_runs = $cid_runs + 1
 						}
+						if o.x == cid and o.x_ref != cid {
+							$repo_seen = match $repo_seen.set(o.p, True) {
+								Ok(u) => u
+								Err(_) => $repo_seen
+							}
+						}
 					}
+					var $repos_covered = 0.U64
+					for seen in $repo_seen {
+						if seen {
+							$repos_covered = $repos_covered + 1
+						}
+					}
+					uncovered = $repos_covered < p_cnt
 					# Check posterior uncertainty across all 5 intrinsic factors:
 					# if an axis is still unobserved (near prior std ~0.20), never declare confident EXPANSION!
 					var $max_factor_std = 0.0
@@ -938,8 +970,10 @@ EngineCore :: [].{
 					apart = Manifold.standouts(est, cid)
 					wins = apart.wins
 					unproven_change = rep.classification != NoOp and vs_main <= vs_main_need
-					under_sampled = $cid_runs == 0 or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
-					collecting_why = if $max_factor_std > 0.09 {
+					under_sampled = $cid_runs == 0 or uncovered or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
+					collecting_why = if uncovered {
+						"measured on ${$repos_covered.to_str()} of ${p_cnt.to_str()} benchmarks"
+					} else if $max_factor_std > 0.09 {
 						"a factor is still unobserved, std +/-${Format.fmt1_pct_unsigned($max_factor_std)}"
 					} else if unproven_change {
 						"not distinguishable from main"
@@ -982,7 +1016,7 @@ EngineCore :: [].{
 						"VARIANT:      ${vr.name} (id=${vr.id.to_str()}, kind=${vr.kind}, scope=${vr.scope}, author=${vr.author})",
 						"ROUTING:      ${routing}",
 						"REGIME:       ${ri.label} (${ri.detail})",
-						"RUNS:         ${$cid_runs.to_str()} paired observations",
+						"RUNS:         ${$cid_runs.to_str()} paired observations on ${$repos_covered.to_str()} of ${p_cnt.to_str()} benchmarks",
 						"SCOPE:        ${scope_line}",
 						"VERDICT:      ${verdict_line}",
 						"PROBS:        exp=${Math.fmt3(rep.p_expands)}  slide=${Math.fmt3(rep.p_slides)}  dom=${Math.fmt3(rep.p_dominated)}  noop=${Math.fmt3(rep.p_noop)}",
