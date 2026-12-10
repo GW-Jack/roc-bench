@@ -369,7 +369,7 @@ pub fn buildTimedEnv(gpa: Allocator) !std.process.Environ.Map {
 /// are compiled for the current host target (`targets/<target>/libhost.a`).
 pub fn ensurePlatformHosts(gpa: Allocator, io: Io) !void {
     const target_name = detectRocTargetName();
-    const plat_dirs = [_][]const u8{ "benchmarks/platform", "benchmarks/platform_alloc" };
+    const plat_dirs = [_][]const u8{ "benchmarks/platform", "benchmarks/platform_alloc", "benchmarks/platform_hosted" };
 
     for (plat_dirs) |pdir| {
         const host_c = try std.fs.path.join(gpa, &.{ pdir, "host.c" });
