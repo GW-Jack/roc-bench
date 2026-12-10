@@ -73,6 +73,7 @@ fn printHelp(io: Io) void {
         \\  repo verify [--dir .] [--pairs 3]        Verify determinism, BLAKE3, phase timings & A/A jitter
         \\  repo submit [--dir .] [--public | --private-local] [--worker NAME]
         \\  repo list                                List submitted repos with C-ratios & novelty
+        \\  suite summary [--root benchmarks]
         \\  suite list [--root benchmarks] [--suite S] [--filter Q]
         \\  suite verify [--root benchmarks] [--suite S] [--filter Q] [--pairs 2]
         \\  suite submit [--root benchmarks] [--suite S] [--filter Q]
@@ -205,37 +206,61 @@ fn discoverBenchDirs(gpa: Allocator, io: Io, root: []const u8) ![]const []const 
     return slice;
 }
 
-/// Curated LLVM CTMark-style slice of real multi-module apps and high-leverage
-/// compile-time targets tracked across rounds without duplicating manifests.
-const ct_mark_members = [_][]const u8{
-    "mini_lisp_vm",
-    "mini_sql_btree",
-    "fhourstones_c4",
-    "jpeg_dct_codec",
-    "multi_mod_orderbook",
-    "rocboy_dmg",
-    "roc_ngb_emu_dmg",
-    "concave_analytics",
-    "concave_auth",
-    "concave_monitor",
-    "json_roundtrip",
-    "derived_codecs_ct",
-    "dag_modules_50",
+const VirtualSuiteDesc = struct {
+    name: []const u8,
+    desc: []const u8,
 };
 
-fn suiteMatches(suite: []const u8, name: []const u8, suite_filter: []const u8) bool {
+const virtual_suites = [_]VirtualSuiteDesc{
+    .{ .name = "core", .desc = "All suites except exercism-full (default coordinator set)" },
+    .{ .name = "c-baseline", .desc = "All native apps paired with IdiomaticC + TunedC baselines" },
+    .{ .name = "ct-mark", .desc = "Curated CTMark-style real multi-module apps + key CT stress" },
+    .{ .name = "fe-ct", .desc = "Frontend/checker compile-time stress (compile-time check mode)" },
+    .{ .name = "backend-ct", .desc = "Backend/codegen compile-time stress (compile-time app mode)" },
+    .{ .name = "gameboy", .desc = "Headless Game Boy DMG emulators (rocboy_dmg, roc_ngb_emu_dmg)" },
+    .{ .name = "concave", .desc = "Real-world Concave packages (analytics, auth, monitor)" },
+    .{ .name = "all", .desc = "Every benchmark manifest on disk" },
+};
+
+fn suiteMatches(
+    suite: []const u8,
+    name: []const u8,
+    mode: []const u8,
+    has_c_baseline: bool,
+    suite_filter: []const u8,
+) bool {
     if (std.mem.eql(u8, suite, suite_filter)) return true;
+    if (std.mem.eql(u8, suite_filter, "all")) return true;
+    if (std.mem.eql(u8, suite_filter, "core")) {
+        return !std.mem.eql(u8, suite, "exercism-full");
+    }
+    if (std.mem.eql(u8, suite_filter, "c-baseline")) {
+        return has_c_baseline;
+    }
     if (std.mem.eql(u8, suite_filter, "ct-mark")) {
-        for (ct_mark_members) |member| {
-            if (std.mem.eql(u8, name, member)) return true;
-        }
+        return std.mem.eql(u8, suite, "apps") or
+            std.mem.eql(u8, name, "json_roundtrip") or
+            std.mem.eql(u8, name, "derived_codecs_ct") or
+            std.mem.eql(u8, name, "dag_modules_50");
+    }
+    if (std.mem.eql(u8, suite_filter, "fe-ct")) {
+        return std.mem.eql(u8, suite, "compile-time") and std.mem.eql(u8, mode, "check");
+    }
+    if (std.mem.eql(u8, suite_filter, "backend-ct")) {
+        return std.mem.eql(u8, suite, "compile-time") and std.mem.eql(u8, mode, "app");
+    }
+    if (std.mem.eql(u8, suite_filter, "gameboy")) {
+        return std.mem.eql(u8, name, "rocboy_dmg") or std.mem.eql(u8, name, "roc_ngb_emu_dmg");
+    }
+    if (std.mem.eql(u8, suite_filter, "concave")) {
+        return std.mem.startsWith(u8, name, "concave_");
     }
     return false;
 }
 
 fn manifestMatchesFilter(m: manifest_mod.Manifest, suite_filter: ?[]const u8, substr_filter: ?[]const u8) bool {
     if (suite_filter) |sf| {
-        if (!suiteMatches(m.suite, m.name, sf)) return false;
+        if (!suiteMatches(m.suite, m.name, m.mode, m.c_baseline != null, sf)) return false;
     }
     if (substr_filter) |qf| {
         if (std.mem.indexOf(u8, m.name, qf) == null and
@@ -1618,7 +1643,90 @@ pub fn main(init: std.process.Init) !u8 {
             gpa.free(dirs);
         }
 
-        if (std.mem.eql(u8, sub, "list")) {
+        if (std.mem.eql(u8, sub, "summary")) {
+            const SuiteStats = struct {
+                name: []const u8,
+                total: usize = 0,
+                app: usize = 0,
+                test_cnt: usize = 0,
+                check: usize = 0,
+                c_base: usize = 0,
+            };
+            var primary: std.ArrayList(SuiteStats) = .empty;
+            defer {
+                for (primary.items) |s| gpa.free(s.name);
+                primary.deinit(gpa);
+            }
+            var v_counts: [virtual_suites.len]usize = @splat(0);
+            var v_c: [virtual_suites.len]usize = @splat(0);
+            var grand_total: usize = 0;
+            var grand_c: usize = 0;
+
+            for (dirs) |d| {
+                var m = manifest_mod.loadFromDir(gpa, io, d) catch continue;
+                defer m.deinit(gpa);
+                grand_total += 1;
+                const has_c = m.c_baseline != null;
+                if (has_c) grand_c += 1;
+
+                var idx: ?usize = null;
+                for (primary.items, 0..) |s, pi| {
+                    if (std.mem.eql(u8, s.name, m.suite)) {
+                        idx = pi;
+                        break;
+                    }
+                }
+                if (idx == null) {
+                    try primary.append(gpa, .{ .name = try gpa.dupe(u8, m.suite) });
+                    idx = primary.items.len - 1;
+                }
+                var st = &primary.items[idx.?];
+                st.total += 1;
+                if (std.mem.eql(u8, m.mode, "app")) st.app += 1 else if (std.mem.eql(u8, m.mode, "test")) st.test_cnt += 1 else if (std.mem.eql(u8, m.mode, "check")) st.check += 1;
+                if (has_c) st.c_base += 1;
+
+                for (virtual_suites, 0..) |vs, vi| {
+                    if (suiteMatches(m.suite, m.name, m.mode, has_c, vs.name)) {
+                        v_counts[vi] += 1;
+                        if (has_c) v_c[vi] += 1;
+                    }
+                }
+            }
+
+            std.mem.sort(SuiteStats, primary.items, {}, struct {
+                fn lessThan(_: void, a: SuiteStats, b: SuiteStats) bool {
+                    return std.mem.order(u8, a.name, b.name) == .lt;
+                }
+            }.lessThan);
+
+            writeStdout(io, "PRIMARY SUITES:\n");
+            writeStdout(io, "SUITE           TOTAL  APP  TEST  CHECK  C_BASE\n");
+            for (primary.items) |s| {
+                const line = try std.fmt.allocPrint(
+                    gpa,
+                    "{s:<15} {d:>5}  {d:>3}  {d:>4}  {d:>5}  {d:>6}\n",
+                    .{ s.name, s.total, s.app, s.test_cnt, s.check, s.c_base },
+                );
+                defer gpa.free(line);
+                writeStdout(io, line);
+            }
+            const pfoot = try std.fmt.allocPrint(gpa, "TOTAL           {d:>5}  (C-baselined: {d})\n\n", .{ grand_total, grand_c });
+            defer gpa.free(pfoot);
+            writeStdout(io, pfoot);
+
+            writeStdout(io, "VIRTUAL SLICES (--suite <name>):\n");
+            writeStdout(io, "SLICE           TOTAL  C_BASE  DESCRIPTION\n");
+            for (virtual_suites, 0..) |vs, vi| {
+                const line = try std.fmt.allocPrint(
+                    gpa,
+                    "{s:<15} {d:>5}  {d:>6}  {s}\n",
+                    .{ vs.name, v_counts[vi], v_c[vi], vs.desc },
+                );
+                defer gpa.free(line);
+                writeStdout(io, line);
+            }
+            return 0;
+        } else if (std.mem.eql(u8, sub, "list")) {
             writeStdout(io, "NAME                  SUITE         MODE   ARCHETYPE      C_BASE     DIR\n");
             var count: usize = 0;
             for (dirs) |d| {
@@ -2015,12 +2123,21 @@ test "collectFlagValues gathers repeated and comma-separated values" {
     try testing.expectEqualStrings("exercism", values.items[2]);
 }
 
-test "suiteMatches resolves exact suites and virtual ct-mark slice" {
+test "suiteMatches resolves primary suites and virtual slices" {
     const testing = std.testing;
-    try testing.expect(suiteMatches("llvm-apps", "mini_lisp_vm", "llvm-apps"));
-    try testing.expect(suiteMatches("llvm-apps", "mini_lisp_vm", "ct-mark"));
-    try testing.expect(suiteMatches("gameboy", "rocboy_dmg", "ct-mark"));
-    try testing.expect(suiteMatches("compile-time", "dag_modules_50", "ct-mark"));
-    try testing.expect(!suiteMatches("beat-c", "nbody_f64", "ct-mark"));
-    try testing.expect(!suiteMatches("llvm-apps", "mini_lisp_vm", "llvm-kernels"));
+    try testing.expect(suiteMatches("apps", "mini_lisp_vm", "app", true, "apps"));
+    try testing.expect(suiteMatches("apps", "mini_lisp_vm", "app", true, "ct-mark"));
+    try testing.expect(suiteMatches("apps", "rocboy_dmg", "app", false, "ct-mark"));
+    try testing.expect(suiteMatches("apps", "rocboy_dmg", "app", false, "gameboy"));
+    try testing.expect(suiteMatches("apps", "concave_analytics", "test", false, "concave"));
+    try testing.expect(suiteMatches("compile-time", "dag_modules_50", "check", false, "ct-mark"));
+    try testing.expect(suiteMatches("compile-time", "dag_modules_50", "check", false, "fe-ct"));
+    try testing.expect(!suiteMatches("compile-time", "dag_modules_50", "check", false, "backend-ct"));
+    try testing.expect(suiteMatches("compile-time", "mono_fanout", "app", false, "backend-ct"));
+    try testing.expect(suiteMatches("kernels", "tsvc_vec_loops", "app", true, "c-baseline"));
+    try testing.expect(!suiteMatches("apps", "rocboy_dmg", "app", false, "c-baseline"));
+    try testing.expect(suiteMatches("exercism", "ex_grep", "test", false, "core"));
+    try testing.expect(!suiteMatches("exercism-full", "ex_acronym", "test", false, "core"));
+    try testing.expect(suiteMatches("exercism-full", "ex_acronym", "test", false, "all"));
+    try testing.expect(!suiteMatches("beat-c", "nbody_f64", "app", true, "ct-mark"));
 }

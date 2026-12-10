@@ -814,7 +814,7 @@ pub fn buildRocBinary(
         .argv = argv.items,
         .stdout_limit = .limited(4 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
-        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(60), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(300), .clock = .awake } },
     });
     const t1 = Io.Clock.awake.now(io);
     defer gpa.free(res.stdout);
@@ -902,7 +902,7 @@ pub fn runSandboxedOnce(
         .environ_map = &timed_env,
         .stdout_limit = .limited(16 * 1024 * 1024),
         .stderr_limit = .limited(2 * 1024 * 1024),
-        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(60), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(300), .clock = .awake } },
     });
     const t1 = Io.Clock.awake.now(io);
     defer gpa.free(res.stderr);

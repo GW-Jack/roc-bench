@@ -1,4 +1,4 @@
-# roc-bench manifest — frontend compile-time workload (wide_row_poly); regenerate with ../gen_ct.py
+# roc-bench manifest — frontend compile-time workload (wide_row_poly); regenerate with ../gen_fe.py
 manifest = {
     name: "wide_row_poly",
     suite: "compile-time",

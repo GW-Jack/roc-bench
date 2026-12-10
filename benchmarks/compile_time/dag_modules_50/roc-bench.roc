@@ -1,4 +1,4 @@
-# roc-bench manifest — frontend compile-time workload (dag_modules_50); regenerate with ../gen_ct.py
+# roc-bench manifest — frontend compile-time workload (dag_modules_50); regenerate with ../gen_fe.py
 manifest = {
     name: "dag_modules_50",
     suite: "compile-time",
