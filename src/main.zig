@@ -205,9 +205,37 @@ fn discoverBenchDirs(gpa: Allocator, io: Io, root: []const u8) ![]const []const 
     return slice;
 }
 
+/// Curated LLVM CTMark-style slice of real multi-module apps and high-leverage
+/// compile-time targets tracked across rounds without duplicating manifests.
+const ct_mark_members = [_][]const u8{
+    "mini_lisp_vm",
+    "mini_sql_btree",
+    "fhourstones_c4",
+    "jpeg_dct_codec",
+    "multi_mod_orderbook",
+    "rocboy_dmg",
+    "roc_ngb_emu_dmg",
+    "concave_analytics",
+    "concave_auth",
+    "concave_monitor",
+    "json_roundtrip",
+    "derived_codecs_ct",
+    "dag_modules_50",
+};
+
+fn suiteMatches(suite: []const u8, name: []const u8, suite_filter: []const u8) bool {
+    if (std.mem.eql(u8, suite, suite_filter)) return true;
+    if (std.mem.eql(u8, suite_filter, "ct-mark")) {
+        for (ct_mark_members) |member| {
+            if (std.mem.eql(u8, name, member)) return true;
+        }
+    }
+    return false;
+}
+
 fn manifestMatchesFilter(m: manifest_mod.Manifest, suite_filter: ?[]const u8, substr_filter: ?[]const u8) bool {
     if (suite_filter) |sf| {
-        if (!std.mem.eql(u8, m.suite, sf)) return false;
+        if (!suiteMatches(m.suite, m.name, sf)) return false;
     }
     if (substr_filter) |qf| {
         if (std.mem.indexOf(u8, m.name, qf) == null and
@@ -1985,4 +2013,14 @@ test "collectFlagValues gathers repeated and comma-separated values" {
     try testing.expectEqual(@as(usize, 3), values.items.len);
     try testing.expectEqualStrings("gameboy", values.items[1]);
     try testing.expectEqualStrings("exercism", values.items[2]);
+}
+
+test "suiteMatches resolves exact suites and virtual ct-mark slice" {
+    const testing = std.testing;
+    try testing.expect(suiteMatches("llvm-apps", "mini_lisp_vm", "llvm-apps"));
+    try testing.expect(suiteMatches("llvm-apps", "mini_lisp_vm", "ct-mark"));
+    try testing.expect(suiteMatches("gameboy", "rocboy_dmg", "ct-mark"));
+    try testing.expect(suiteMatches("compile-time", "dag_modules_50", "ct-mark"));
+    try testing.expect(!suiteMatches("beat-c", "nbody_f64", "ct-mark"));
+    try testing.expect(!suiteMatches("llvm-apps", "mini_lisp_vm", "llvm-kernels"));
 }
