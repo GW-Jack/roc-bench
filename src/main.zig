@@ -585,10 +585,10 @@ pub fn main(init: std.process.Init) !u8 {
         const substr_filter = findFlagValue(rest, "--filter");
         const pairs = std.fmt.parseInt(u64, findFlagValue(rest, "--pairs") orelse "2", 10) catch 2;
 
-        if (!std.mem.eql(u8, opts.opt, runner.default_opt)) {
-            // An audit record does not say which opt level it was measured at,
-            // and its verdicts are about what LLVM makes of a pass's output.
-            writeStderr(io, "error: pass-audit measures --opt=speed only.\n");
+        // Coordinator pass-audit records do not carry an opt level, so only
+        // default (--opt=speed) audits are uploaded to a remote coordinator.
+        if (opts.url != null and !hasFlag(rest, "--local-only") and !std.mem.eql(u8, opts.opt, runner.default_opt)) {
+            writeStderr(io, "error: coordinator pass-audit upload supports --opt=speed only; pass --local-only (or omit --url) for other --opt levels.\n");
             return 1;
         }
 
@@ -665,6 +665,10 @@ pub fn main(init: std.process.Init) !u8 {
         var wire_batch: Io.Writer.Allocating = .init(gpa);
         defer wire_batch.deinit();
 
+        try Io.Dir.cwd().createDirPath(io, opts.data_dir);
+        const local_path = try std.fs.path.join(gpa, &.{ opts.data_dir, "pass_audits.log" });
+        defer gpa.free(local_path);
+
         for (target_dirs.items, 0..) |dir, idx| {
             var m = try manifest_mod.loadFromDir(gpa, io, dir);
             defer m.deinit(gpa);
@@ -676,7 +680,7 @@ pub fn main(init: std.process.Init) !u8 {
             const scratch = try std.fmt.allocPrint(gpa, "/tmp/roc-bench-pass-audit-{s}", .{m.name});
             defer gpa.free(scratch);
 
-            var recs = pass_audit.auditBenchmark(gpa, io, compiler, dir, m, pass_filter, pairs, scratch, git_sha, target) catch |err| {
+            var recs = pass_audit.auditBenchmark(gpa, io, compiler, opts.opt, dir, m, pass_filter, pairs, scratch, git_sha, target) catch |err| {
                 if (err == error.PassStatsNotSupported) {
                     writeStderr(io, "error: compiler did not emit PASS| lines for ROC_PASS_STATS=1.\nBuild a diagnostic ReleaseFast compiler with:\n  zig build roc -Doptimize=ReleaseFast -Ddev-diagnostics\n");
                     return 1;
@@ -691,13 +695,10 @@ pub fn main(init: std.process.Init) !u8 {
                 try wire_batch.writer.writeAll(wline);
                 try all_records.append(gpa, rec);
             }
-        }
 
-        // Persist locally in <data-dir>/pass_audits.log
-        try Io.Dir.cwd().createDirPath(io, opts.data_dir);
-        const local_path = try std.fs.path.join(gpa, &.{ opts.data_dir, "pass_audits.log" });
-        defer gpa.free(local_path);
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = local_path, .data = wire_batch.writer.buffered() });
+            // Persist incrementally after each repo so partial runs are preserved.
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = local_path, .data = wire_batch.writer.buffered() });
+        }
 
         // Upload to coordinator if URL configured (unless --local-only)
         if (opts.url) |url| {

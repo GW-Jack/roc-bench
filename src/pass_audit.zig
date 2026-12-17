@@ -22,7 +22,7 @@ pub const AuditRecord = struct {
     target: []u8,
     repo: []u8,
     pass_name: []u8,
-    status: []u8, // NO_FIRE | SUBSUMED_BY_LLVM | MEASURED | MISCOMPILE | DISABLED
+    status: []u8, // NO_FIRE | SUBSUMED_BY_LLVM | MEASURED | MISCOMPILE | CRASH | DISABLED
     visited: u64,
     changed: u64,
     wall_ns: u64,
@@ -123,6 +123,7 @@ fn buildWithPassEnv(
     gpa: Allocator,
     io: Io,
     roc_bin: []const u8,
+    opt: []const u8,
     repo_dir: []const u8,
     m: manifest_mod.Manifest,
     out_bin: []const u8,
@@ -132,6 +133,8 @@ fn buildWithPassEnv(
     defer gpa.free(entry_path);
     const out_flag = try std.fmt.allocPrint(gpa, "--output={s}", .{out_bin});
     defer gpa.free(out_flag);
+    const opt_flag = try std.fmt.allocPrint(gpa, "--opt={s}", .{opt});
+    defer gpa.free(opt_flag);
 
     var env = try runner.buildTimedEnv(gpa);
     defer env.deinit();
@@ -143,7 +146,7 @@ fn buildWithPassEnv(
 
     const t0 = Io.Clock.awake.now(io).nanoseconds;
     const res = try std.process.run(gpa, io, .{
-        .argv = &.{ roc_bin, "build", "--no-cache", "--opt=speed", runner.roc_target_flag, out_flag, entry_path },
+        .argv = &.{ roc_bin, "build", "--no-cache", opt_flag, runner.roc_target_flag, out_flag, entry_path },
         .environ_map = &env,
         .stdout_limit = .limited(2 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
@@ -153,7 +156,8 @@ fn buildWithPassEnv(
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
 
-    if (res.term != .exited or res.term.exited != 0) {
+    // Exit code 2 means roc build succeeded with warnings (no errors).
+    if (res.term != .exited or (res.term.exited != 0 and res.term.exited != 2)) {
         std.debug.print("roc build failed during pass-audit (disable={s}):\n{s}\n{s}\n", .{
             disable_pass orelse "none",
             res.stdout,
@@ -221,6 +225,7 @@ pub fn auditBenchmark(
     gpa: Allocator,
     io: Io,
     roc_bin: []const u8,
+    opt: []const u8,
     repo_dir: []const u8,
     m: manifest_mod.Manifest,
     pass_filter: ?[]const u8,
@@ -240,11 +245,11 @@ pub fn auditBenchmark(
 
     // 1 untimed warmup build to avoid cold APFS cache skew
     {
-        var warm = try buildWithPassEnv(gpa, io, roc_bin, repo_dir, m, base_bin, null);
+        var warm = try buildWithPassEnv(gpa, io, roc_bin, opt, repo_dir, m, base_bin, null);
         warm.deinit(gpa);
     }
 
-    var base = try buildWithPassEnv(gpa, io, roc_bin, repo_dir, m, base_bin, null);
+    var base = try buildWithPassEnv(gpa, io, roc_bin, opt, repo_dir, m, base_bin, null);
     defer base.deinit(gpa);
 
     // Warmup execution & capture reference stdout
@@ -307,7 +312,7 @@ pub fn auditBenchmark(
         }
 
         // Pass fired -> compile with ROC_DISABLE_PASS=<ps.name>
-        var dis = try buildWithPassEnv(gpa, io, roc_bin, repo_dir, m, dis_bin, ps.name);
+        var dis = try buildWithPassEnv(gpa, io, roc_bin, opt, repo_dir, m, dis_bin, ps.name);
         defer dis.deinit(gpa);
 
         const enables = try computeEnables(gpa, ps.name, base.stats.items, dis.stats.items);
@@ -340,8 +345,26 @@ pub fn auditBenchmark(
         }
 
         // Tier C: .text differs -> interleaved paired A/B measurement (full vs disabled)
-        // Warmup disabled binary once
-        const dis_warm = try runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, scratch_dir, false);
+        // Warmup disabled binary once; record CRASH instead of aborting the suite if
+        // disabling a pass causes the compiled binary to crash or fail execution.
+        const dis_warm = runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, scratch_dir, false) catch {
+            try results.append(gpa, .{
+                .git_sha = try gpa.dupe(u8, git_sha),
+                .target = try gpa.dupe(u8, target),
+                .repo = try gpa.dupe(u8, m.name),
+                .pass_name = try gpa.dupe(u8, ps.name),
+                .status = try gpa.dupe(u8, "CRASH"),
+                .visited = ps.visited,
+                .changed = ps.changed,
+                .wall_ns = ps.wall_ns,
+                .delta_rt = 0.0,
+                .delta_rss = 0.0,
+                .delta_text = delta_text,
+                .delta_ct = delta_ct,
+                .enables = enables,
+            });
+            continue;
+        };
         defer dis_warm.deinit(gpa);
 
         if (runner.compareOutputs(base_exec0.stdout_text, dis_warm.stdout_text, m.float_rel_tol) == .diff) {
