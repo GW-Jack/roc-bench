@@ -33,13 +33,38 @@ pub const DownloadInfo = struct {
     }
 };
 
-fn buildAuthHeader(gpa: Allocator, token: ?[]const u8) !?[]u8 {
+fn isLocalHttp(base_url: []const u8) bool {
+    return std.mem.startsWith(u8, base_url, "https://") or
+        std.mem.startsWith(u8, base_url, "http://127.0.0.1") or
+        std.mem.startsWith(u8, base_url, "http://localhost") or
+        std.mem.startsWith(u8, base_url, "http://[::1]");
+}
+
+fn buildAuthHeader(gpa: Allocator, base_url: []const u8, token: ?[]const u8) !?[]u8 {
     if (token) |tok| {
         if (tok.len > 0) {
+            if (!isLocalHttp(base_url)) return error.InsecureTokenTransport;
             return try std.fmt.allocPrint(gpa, "Bearer {s}", .{tok});
         }
     }
     return null;
+}
+
+/// RFC 3986 percent-encoding for URL query parameter values.
+pub fn urlEncode(gpa: Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const hex = "0123456789ABCDEF";
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
+            try out.append(gpa, c);
+        } else {
+            try out.append(gpa, '%');
+            try out.append(gpa, hex[c >> 4]);
+            try out.append(gpa, hex[c & 0x0f]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn postText(gpa: Allocator, io: Io, base_url: []const u8, path: []const u8, payload: []const u8) !HttpResponse {
@@ -60,7 +85,7 @@ pub fn postTextAuth(
     const full_url = try std.fmt.allocPrint(gpa, "{s}{s}", .{ std.mem.trimEnd(u8, base_url, "/"), path });
     defer gpa.free(full_url);
 
-    const auth_hdr = try buildAuthHeader(gpa, auth_token);
+    const auth_hdr = try buildAuthHeader(gpa, base_url, auth_token);
     defer if (auth_hdr) |h| gpa.free(h);
 
     const uri = try std.Uri.parse(full_url);
@@ -98,7 +123,7 @@ pub fn postTextAuth(
     var dbuf: [std.compress.flate.max_window_len]u8 = undefined;
     var decomp: http.Decompress = undefined;
     const reader = resp.readerDecompressing(&tbuf, &decomp, &dbuf);
-    _ = reader.streamRemaining(&out.writer) catch {};
+    _ = try reader.streamRemaining(&out.writer);
 
     return .{
         .status = resp.head.status,
@@ -121,7 +146,7 @@ pub fn putBytesAuth(
     const full_url = try std.fmt.allocPrint(gpa, "{s}{s}", .{ std.mem.trimEnd(u8, base_url, "/"), path });
     defer gpa.free(full_url);
 
-    const auth_hdr = try buildAuthHeader(gpa, auth_token);
+    const auth_hdr = try buildAuthHeader(gpa, base_url, auth_token);
     defer if (auth_hdr) |h| gpa.free(h);
 
     const uri = try std.Uri.parse(full_url);
@@ -152,7 +177,7 @@ pub fn putBytesAuth(
     var dbuf: [std.compress.flate.max_window_len]u8 = undefined;
     var decomp: http.Decompress = undefined;
     const reader = resp.readerDecompressing(&tbuf, &decomp, &dbuf);
-    _ = reader.streamRemaining(&out.writer) catch {};
+    _ = try reader.streamRemaining(&out.writer);
 
     return .{
         .status = resp.head.status,
@@ -216,7 +241,7 @@ pub fn downloadToFile(gpa: Allocator, io: Io, base_url: []const u8, path: []cons
     try req.sendBodiless();
 
     var resp = try req.receiveHead(&.{});
-    var enc: []const u8 = "zstd";
+    var enc: []const u8 = "";
     var hit = resp.head.iterateHeaders();
     while (hit.next()) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "x-encoding")) {

@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t cycles = 10ULL + extra;
+    const uint64_t cycles = 50ULL + extra * 4ULL;
     const size_t n = 33;
     const double h = 1.0 / (double)(n - 1);
 

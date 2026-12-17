@@ -60,7 +60,7 @@ sum_invoice = |inv| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	n_docs = 2400.U64 + extra * 100
+	n_docs = 12000.U64 + extra * 500
 
 	# Pre-encode deterministic JSON payloads via Json.to_str, then parse via Json.parse
 	var $ok_docs = 0.U64

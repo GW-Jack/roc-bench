@@ -24,7 +24,7 @@ run! = |input| {
 	extra = Str.count_utf8_bytes(input)
 	n_blocks = 16384.U64 # 512x512 = 262,144 bytes = 16,384 * 16
 	n_bytes = n_blocks * 16
-	reps = 14.U64 + extra
+	reps = 80.U64 + extra * 2
 
 	frame_a = gen_frame(n_bytes, 0x123456789abcdef0.U64.bitwise_xor(extra))
 	frame_b = gen_frame(n_bytes, 0xfedcba9876543211.U64.plus_wrap(extra))

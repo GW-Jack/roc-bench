@@ -31,7 +31,7 @@ run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
 	bw = 48.U64
-	bh = 48.U64 + extra
+	bh = 240.U64 + extra * 5
 	total_blocks = bw * bh
 
 	# Encode full image into a bit-packed stream

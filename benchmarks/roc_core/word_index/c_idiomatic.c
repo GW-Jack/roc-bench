@@ -81,7 +81,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t docs = 2500 + extra * 80;
+    const uint64_t docs = 12500 + extra * 400;
     const size_t vocab_sz = 600;
     const size_t tokens_per_doc = 36;
 

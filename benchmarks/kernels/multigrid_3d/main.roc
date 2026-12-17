@@ -189,7 +189,7 @@ run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
 	n = 33.U64
-	cycles = 10.U64 + extra
+	cycles = 50.U64 + extra * 4
 	total = n * n * n
 	h = 1.0.F64 / (n - 1).to_f64()
 

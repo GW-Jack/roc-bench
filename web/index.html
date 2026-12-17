@@ -678,12 +678,9 @@
       </div>
     </header>
 
-    <!-- Swappable Milestone Tabs -->
+    <!-- Active Milestone Banner (live from pure-Roc snapshot, zero fabricated tabs) -->
     <div class="milestone-strip" id="milestone-strip">
-      <button class="ms-tab" data-ms="m1">M1: Beat Baseline <span class="badge-done">100% &#10003;</span></button>
-      <button class="ms-tab" data-ms="m2">M2: Phase-Split Parity <span class="badge-done">100% &#10003;</span></button>
-      <button class="ms-tab active" data-ms="m3">M3: Beat Idiomatic C (Active)</button>
-      <button class="ms-tab" data-ms="m4">M4: Beat C by 15% (Next)</button>
+      <button class="ms-tab active" id="active-ms-tab">Active Milestone</button>
     </div>
 
     <!-- HERO: Fill Up The Bar -->
@@ -756,9 +753,7 @@
         <h3>Compute Fleet</h3>
         <div class="pillar-sub">Ranked by Information Gain (runs weighted by calibrated precision)</div>
         <div id="pillar-workers"></div>
-        <div class="wanted-banner">
-          <strong>Most Wanted Right Now:</strong> x86_64-linux &times; alloc-heavy repos (<strong>3.1&times; Info Multiplier</strong>)
-        </div>
+        <div class="wanted-banner" id="wanted-banner"></div>
       </div>
     </section>
 
@@ -788,20 +783,20 @@
       <p>Submit unmerged local commits, inspect optimization gaps, onboard a benchmark repo, or donate idle CPU cycles via <code>roc-bench</code>.</p>
       <div class="cmd-grid">
         <div class="cmd-box">
-          <div class="cmd-label">Find Optimization Gaps <button class="copy-btn" data-copy="./roc-bench gaps">Copy</button></div>
-          <div class="cmd-code">./roc-bench gaps</div>
+          <div class="cmd-label">Find Optimization Gaps <button class="copy-btn" data-copy="roc-bench gaps">Copy</button></div>
+          <div class="cmd-code">roc-bench gaps</div>
         </div>
         <div class="cmd-box">
-          <div class="cmd-label">Test Unmerged Local Commit <button class="copy-btn" data-copy="./roc-bench try --wait --confidence 0.90">Copy</button></div>
-          <div class="cmd-code">./roc-bench try --wait --confidence 0.90</div>
+          <div class="cmd-label">Local Optimization Round <button class="copy-btn" data-copy="roc-bench round my-change --compiler ./roc --base $(roc-bench bin path main)">Copy</button></div>
+          <div class="cmd-code">roc-bench round my-change --compiler ./roc --base $(roc-bench bin path main)</div>
         </div>
         <div class="cmd-box">
-          <div class="cmd-label">Submit Benchmark Repo <button class="copy-btn" data-copy="./roc-bench repo submit --name my-roc-app">Copy</button></div>
-          <div class="cmd-code">./roc-bench repo submit --name my-roc-app</div>
+          <div class="cmd-label">Test Unmerged Local Commit <button class="copy-btn" data-copy="roc-bench try --wait">Copy</button></div>
+          <div class="cmd-code">roc-bench try --wait</div>
         </div>
         <div class="cmd-box">
-          <div class="cmd-label">Donate Compute (Idle Only) <button class="copy-btn" data-copy="./roc-bench worker start --idle-only --on-ac">Copy</button></div>
-          <div class="cmd-code">./roc-bench worker start --idle-only --on-ac</div>
+          <div class="cmd-label">Donate Compute (Worker) <button class="copy-btn" data-copy="roc-bench worker start --once">Copy</button></div>
+          <div class="cmd-code">roc-bench worker start --once</div>
         </div>
       </div>
     </section>
@@ -810,6 +805,15 @@
   <!-- Live snapshot emitted by `./roc-bench update-site` (bespoke plain-text line records, zero JSON) -->
   <script src="./snapshot_data.js"></script>
   <script>
+    function escHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function parseSnapshot(text) {
       const data = { milestone: null, regret: null, axes: [], prs: [], repos: [], workers: [], profiles: [], events: [] };
       const lines = (text || "").trim().split(/\r?\n/);
@@ -831,6 +835,7 @@
           data.axes.push({
             name: p[1], launch: parseFloat(p[2]), main: parseFloat(p[3]), preview: parseFloat(p[4]),
             solidPct: parseFloat(p[5]), ghostPct: parseFloat(p[6]),
+            measured: p[7] === undefined ? true : p[7] === "1",
           });
         } else if (tag === "PR") {
           data.prs.push({
@@ -844,6 +849,7 @@
             id: parseInt(p[1], 10), name: p[2], archetype: p[3], vis: p[4],
             mainVsC: parseFloat(p[5]), frontierVsC: parseFloat(p[6]), beatsProb: parseFloat(p[7]),
             beatsC: p[8] === "1", novelty: parseFloat(p[9]), canary: p[10] === "1", canaryInfo: p[11],
+            hasC: p[12] === undefined ? true : p[12] === "1",
           });
         } else if (tag === "WORKER") {
           data.workers.push({
@@ -860,7 +866,7 @@
     }
 
     let snap = parseSnapshot(window.ROC_BENCH_SNAPSHOT || "");
-    let activeMs = "m3";
+    let userTouchedPrSelection = false;
     let selectedPrIds = new Set(snap.prs.filter(p => p.verdict === "EXPANSION" && !p.canary).map(p => p.id));
     let repoFilter = "all";
     let repoSearch = "";
@@ -888,45 +894,13 @@
       const controls = document.getElementById("preview-controls");
       const axesGrid = document.getElementById("axes-grid");
 
-      if (activeMs === "m1" || activeMs === "m2") {
-        eyebrow.textContent = "Completed Historical Milestone";
-        title.textContent = activeMs === "m1" ? "M1: Beat Initial Baseline by 10%" : "M2: Phase-Split Compile + Runtime Parity";
-        desc.textContent = activeMs === "m1"
-          ? "Conquered! Initial ARC reuse and aggressive inlining unlocked the first frontier leap."
-          : "Conquered! Split frontend vs codegen phase tracking and aligned Apple Silicon + x86-64 baselines.";
-        pctEl.textContent = "100.0%";
-        pctEl.className = "pct-num conquered";
-        pctSub.textContent = "Certified at 98.4% fleet confidence";
-        barSolid.style.width = "100%";
-        barGhost.style.width = "100%";
-        leftLbl.textContent = "CONQUERED";
-        rightLbl.textContent = "100% COMPLETE";
-        controls.style.display = "none";
-        axesGrid.innerHTML = "";
-        return;
-      }
+      const tab = document.getElementById("active-ms-tab");
+      if (tab) tab.textContent = `${ms.title} (Active)`;
 
-      if (activeMs === "m4") {
-        eyebrow.textContent = "Upcoming Milestone (Queued Next)";
-        title.textContent = "M4: Beat Idiomatic C by 15% Across the Board";
-        desc.textContent = "Unlocks automatically once Milestone 3 hits 100% certified completion.";
-        pctEl.textContent = "12.4%";
-        pctEl.className = "pct-num";
-        pctSub.textContent = "Early momentum from ARM64 + ARC frontier";
-        barSolid.style.width = "12.4%";
-        barGhost.style.width = "24.0%";
-        leftLbl.textContent = "early progress";
-        rightLbl.textContent = "target: 0.85x C";
-        controls.style.display = "none";
-        axesGrid.innerHTML = "";
-        return;
-      }
-
-      // Active Milestone M3 (live from pure-Roc snapshot!)
       eyebrow.textContent = "Active Community Milestone · Live Roc Manifold";
       title.textContent = ms.title;
       desc.innerHTML = `Computed directly from the pure-Roc conic Pareto manifold estimator (<code>&Mcirc;</code>) anchored against <code>clang -O3</code> C baselines. Toggle open PRs below to preview landing them.`;
-      controls.style.display = "flex";
+      controls.style.display = snap.prs.length > 0 ? "flex" : "none";
 
       let previewAdd = 0;
       for (const pr of snap.prs) {
@@ -937,8 +911,8 @@
       pctEl.textContent = pctStr(ms.solidFill);
       pctEl.className = "pct-num" + (ms.solidFill >= 0.999 ? " conquered" : "");
       pctSub.textContent = previewAdd > 0.001
-        ? `${pctStr(effectiveGhost)} if selected open PRs land (${ms.beatsMain}/${ms.totalRepos} repos beating C today)`
-        : `${ms.beatsMain}/${ms.totalRepos} repos beating C on main today`;
+        ? `${pctStr(effectiveGhost)} if selected open PRs land (${ms.beatsMain}/${ms.totalRepos} C-baselined repos beating C today)`
+        : `${ms.beatsMain}/${ms.totalRepos} C-baselined repos beating C on main today`;
 
       barSolid.style.width = pctStr(ms.solidFill);
       barGhost.style.width = pctStr(effectiveGhost);
@@ -946,16 +920,17 @@
       rightLbl.textContent = effectiveGhost >= 0.999 ? "OPEN PRS REACH 100%!" : `w/ open PRs: ${pctStr(effectiveGhost)}`;
 
       document.getElementById("guardrail-status").textContent =
-        `Compile Guardrail: ${ms.guardrail === "ok" ? "OK" : "WARN"} (${(ms.compileDelta * 100).toFixed(1)}% vs launch)`;
+        `Compile Guardrail: ${ms.guardrail === "ok" ? "OK" : "WARN"} (${(ms.compileDelta * 100).toFixed(1)}% vs main)`;
 
       // PR preview toggles
       controls.innerHTML = `<span class="lbl">Preview Open PRs:</span>`;
       for (const pr of snap.prs) {
         const btn = document.createElement("button");
         btn.className = "pr-toggle" + (selectedPrIds.has(pr.id) ? " on" : "") + (pr.canary ? " canary" : "");
-        const tag = pr.canary ? " [CANARY!]" : ` +${(pr.mDelta * 100).toFixed(1)}%`;
+        const tag = pr.canary ? " [CANARY!]" : pr.verdict === "COLLECTING" ? " [COLLECTING]" : ` +${(pr.mDelta * 100).toFixed(1)}%`;
         btn.textContent = `${pr.name.replace(/^CAND-\d+:/, "")}${tag}`;
         btn.onclick = () => {
+          userTouchedPrSelection = true;
           if (selectedPrIds.has(pr.id)) selectedPrIds.delete(pr.id);
           else selectedPrIds.add(pr.id);
           renderHero();
@@ -963,16 +938,30 @@
         controls.appendChild(btn);
       }
 
-      // Axis sub-bars (dynamically reflect any selected open PRs!)
-      const hasAnySelected = selectedPrIds.size > 0;
+      // Axis sub-bars (honest "not measured" for architectures with 0 C-baseline workers!)
+      const hasPreviewGain = previewAdd > 0.001;
       axesGrid.innerHTML = snap.axes.map(ax => {
-        const gPct = hasAnySelected ? ax.ghostPct : ax.solidPct;
-        const pRatio = hasAnySelected ? ax.preview : ax.main;
+        if (!ax.measured) {
+          return `
+            <div class="axis-box">
+              <div class="axis-head">
+                <span class="axis-name">${escHtml(ax.name)}</span>
+                <span class="ratio-pill">not measured</span>
+              </div>
+              <div class="mini-track"></div>
+              <div class="axis-foot">
+                <span>no worker on this arch yet</span>
+                <span>--</span>
+              </div>
+            </div>`;
+        }
+        const gPct = hasPreviewGain ? ax.ghostPct : ax.solidPct;
+        const pRatio = hasPreviewGain ? ax.preview : ax.main;
         const beats = ax.main <= 1.00;
         return `
           <div class="axis-box">
             <div class="axis-head">
-              <span class="axis-name">${ax.name}</span>
+              <span class="axis-name">${escHtml(ax.name)}</span>
               <span class="ratio-pill ${beats ? "beats" : ""}">${ax.main.toFixed(2)}x C ${beats ? "&#10003;" : ""}</span>
             </div>
             <div class="mini-track">
@@ -987,26 +976,26 @@
       }).join("");
 
       document.getElementById("cert-fill").style.width = pctStr(ms.certPct);
-      document.getElementById("cert-label").textContent = `${pctStr(ms.certPct)} certified across corpus`;
+      document.getElementById("cert-label").textContent = `${pctStr(ms.certPct)} C-baseline coverage (${ms.totalRepos} C-baselined repos)`;
     }
 
     function renderTicker() {
       const items = [];
       const topExp = snap.prs.filter(p => p.verdict === "EXPANSION").sort((a, b) => b.dHV - a.dHV)[0];
       if (topExp) {
-        items.push(`<div class="tick-item win"><strong>EXPANSION</strong> ${topExp.name} adds <strong>+${(topExp.mDelta * 100).toFixed(1)}%</strong> to Beat Idiomatic C (&Delta;HV +${topExp.dHV.toFixed(3)})</div>`);
+        items.push(`<div class="tick-item win"><strong>EXPANSION</strong> ${escHtml(topExp.name)} adds <strong>+${(topExp.mDelta * 100).toFixed(1)}%</strong> (&Delta;HV +${topExp.dHV.toFixed(3)})</div>`);
       }
       const canPr = snap.prs.find(p => p.canary);
       if (canPr) {
-        items.push(`<div class="tick-item canary"><strong>CANARY CAUGHT</strong> ${canPr.canaryDesc} on ${canPr.name}</div>`);
+        items.push(`<div class="tick-item canary"><strong>CANARY CAUGHT</strong> ${escHtml(canPr.canaryDesc)} on ${escHtml(canPr.name)}</div>`);
       }
       const bestWorker = [...snap.workers].sort((a, b) => b.infoGain - a.infoGain)[0];
       if (bestWorker) {
-        items.push(`<div class="tick-item"><strong>TOP FLEET NODE</strong> ${bestWorker.name} (${bestWorker.arch}, Grade ${bestWorker.grade}) delivered ${bestWorker.infoGain.toFixed(1)} info gain</div>`);
+        items.push(`<div class="tick-item"><strong>TOP FLEET NODE</strong> ${escHtml(bestWorker.name)} (${escHtml(bestWorker.arch)}, Grade ${escHtml(bestWorker.grade)}) delivered ${bestWorker.infoGain.toFixed(1)} info gain</div>`);
       }
       for (const ev of snap.events.slice(-3).reverse()) {
         const cls = ev.kind === "MISCOMPILE" ? "canary" : ev.kind === "APPROVE" ? "win" : "";
-        items.push(`<div class="tick-item ${cls}"><strong>${ev.kind}</strong> ${ev.msg}</div>`);
+        items.push(`<div class="tick-item ${cls}"><strong>${escHtml(ev.kind)}</strong> ${escHtml(ev.msg)}</div>`);
       }
       document.getElementById("live-ticker").innerHTML = items.slice(0, 4).join("");
     }
@@ -1014,62 +1003,81 @@
     function renderPillars() {
       // 1. PR Improvements
       const sortedPrs = [...snap.prs].sort((a, b) => (b.mDelta + b.dHV) - (a.mDelta + a.dHV));
-      document.getElementById("pillar-prs").innerHTML = sortedPrs.map(pr => {
-        const chipCls = pr.verdict === "EXPANSION" ? "chip-exp" : pr.verdict === "SLIDE" ? "chip-sld" : "chip-dom";
-        const can = pr.canary ? ` <span class="chip chip-can">CANARY</span>` : "";
-        return `
-          <div class="rank-row">
-            <div style="min-width:0">
-              <div class="rank-name">${pr.name}</div>
-              <div class="rank-meta">dHV +${pr.dHV.toFixed(3)} &middot; witness ${pr.witness}${can}</div>
-            </div>
-            <div style="text-align:right">
-              <span class="chip ${chipCls}">${pr.verdict}</span>
-              <div class="rank-meta">+${(pr.mDelta * 100).toFixed(1)}% bar</div>
-            </div>
-          </div>`;
-      }).join("");
+      document.getElementById("pillar-prs").innerHTML = sortedPrs.length === 0
+        ? `<div class="rank-meta">No open candidate PRs yet.</div>`
+        : sortedPrs.map(pr => {
+            const chipCls = pr.verdict === "EXPANSION" ? "chip-exp" : pr.verdict === "SLIDE" ? "chip-sld" : "chip-dom";
+            const can = pr.canary ? ` <span class="chip chip-can">CANARY</span>` : "";
+            return `
+              <div class="rank-row">
+                <div style="min-width:0">
+                  <div class="rank-name">${escHtml(pr.name)}</div>
+                  <div class="rank-meta">dHV +${pr.dHV.toFixed(3)} &middot; witness ${escHtml(pr.witness)}${can}</div>
+                </div>
+                <div style="text-align:right">
+                  <span class="chip ${chipCls}">${escHtml(pr.verdict)}</span>
+                  <div class="rank-meta">+${(pr.mDelta * 100).toFixed(1)}% bar</div>
+                </div>
+              </div>`;
+          }).join("");
 
       // 2. Informative Benchmarks
       const topRepos = [...snap.repos].sort((a, b) => b.novelty - a.novelty).slice(0, 6);
       document.getElementById("pillar-repos").innerHTML = topRepos.map(r => `
-        <div class="rank-row" style="cursor:pointer" onclick="selectRepo(${r.id})">
+        <div class="rank-row" style="cursor:pointer" data-repo-id="${r.id}">
           <div style="min-width:0">
-            <div class="rank-name">${r.name}</div>
-            <div class="rank-meta">${r.archetype} &middot; ${r.vis}${r.canary ? " &middot; " + r.canaryInfo : ""}</div>
+            <div class="rank-name">${escHtml(r.name)}</div>
+            <div class="rank-meta">${escHtml(r.archetype)} &middot; ${escHtml(r.vis)}${r.canary ? " &middot; " + escHtml(r.canaryInfo) : ""}</div>
           </div>
           <div style="text-align:right">
             <span class="chip ${r.canary ? "chip-can" : "chip-exp"}">nov ${r.novelty.toFixed(2)}</span>
-            <div class="rank-meta">${r.mainVsC.toFixed(2)}x C</div>
+            <div class="rank-meta">${r.hasC ? r.mainVsC.toFixed(2) + "x C" : "n/a"}</div>
           </div>
         </div>`).join("");
+      document.querySelectorAll("#pillar-repos .rank-row").forEach(el => {
+        el.onclick = () => selectRepo(parseInt(el.dataset.repoId, 10));
+      });
 
       // 3. Compute Fleet
       const topWorkers = [...snap.workers].sort((a, b) => b.infoGain - a.infoGain);
-      document.getElementById("pillar-workers").innerHTML = topWorkers.map(w => `
-        <div class="rank-row">
-          <div style="min-width:0">
-            <div class="rank-name">${w.name}</div>
-            <div class="rank-meta">${w.arch} &middot; &sigma;=${w.sigma.toFixed(3)} &middot; ${w.runs} runs</div>
-          </div>
-          <div style="text-align:right">
-            <span class="chip chip-grade-${w.grade.toLowerCase()}">Grade ${w.grade}</span>
-            <div class="rank-meta">info ${w.infoGain.toFixed(1)}</div>
-          </div>
-        </div>`).join("");
+      document.getElementById("pillar-workers").innerHTML = topWorkers.length === 0
+        ? `<div class="rank-meta">No workers registered yet.</div>`
+        : topWorkers.map(w => {
+            const safeGrade = /^[ABCD]$/i.test(w.grade) ? w.grade.toLowerCase() : "b";
+            return `
+              <div class="rank-row">
+                <div style="min-width:0">
+                  <div class="rank-name">${escHtml(w.name)}</div>
+                  <div class="rank-meta">${escHtml(w.arch)} &middot; &sigma;=${w.sigma.toFixed(3)} &middot; ${w.runs} runs</div>
+                </div>
+                <div style="text-align:right">
+                  <span class="chip chip-grade-${safeGrade}">Grade ${escHtml(w.grade)}</span>
+                  <div class="rank-meta">info ${w.infoGain.toFixed(1)}</div>
+                </div>
+              </div>`;
+          }).join("");
+
+      const missingAxes = snap.axes.filter(a => !a.measured).map(a => a.name);
+      const wanted = document.getElementById("wanted-banner");
+      if (missingAxes.length > 0) {
+        wanted.style.display = "block";
+        wanted.innerHTML = `<strong>Unmeasured Architectures:</strong> ${escHtml(missingAxes.join(", "))} — connect a worker on these targets to measure C parity.`;
+      } else {
+        wanted.style.display = "none";
+      }
     }
 
-    window.selectRepo = function(id) {
+    function selectRepo(id) {
       selectedRepoId = id;
       renderRepos();
-    };
+    }
 
     function renderRepos() {
       const q = repoSearch.trim().toLowerCase();
       const filtered = snap.repos.filter(r => {
         if (q && !r.name.toLowerCase().includes(q) && !r.archetype.toLowerCase().includes(q)) return false;
-        if (repoFilter === "beats") return r.beatsC;
-        if (repoFilter === "close") return !r.beatsC && r.mainVsC <= 1.10;
+        if (repoFilter === "beats") return r.hasC && r.beatsC;
+        if (repoFilter === "close") return r.hasC && !r.beatsC && r.mainVsC <= 1.10;
         if (repoFilter === "private") return r.vis === "private";
         if (repoFilter === "canary") return r.canary;
         return true;
@@ -1079,19 +1087,21 @@
       const detail = document.getElementById("repo-detail");
       if (sel) {
         detail.className = "detail-panel open";
+        const ratioBadge = !sel.hasC
+          ? `<span class="chip chip-dom" style="margin-left:8px">Roc-only (no C baseline)</span>`
+          : `<span class="chip ${sel.beatsC ? "chip-exp" : "chip-sld"}" style="margin-left:8px">${sel.beatsC ? "BEATS IDIOMATIC C" : sel.mainVsC.toFixed(2) + "x C on main"}</span>`;
         detail.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
             <div>
-              <strong style="font-family:var(--mono);font-size:16px">${sel.name}</strong>
-              <span class="chip ${sel.beatsC ? "chip-exp" : "chip-sld"}" style="margin-left:8px">
-                ${sel.beatsC ? "BEATS IDIOMATIC C" : sel.mainVsC.toFixed(2) + "x C on main"}
-              </span>
-              ${sel.canary ? `<span class="chip chip-can" style="margin-left:6px">CANARY: ${sel.canaryInfo}</span>` : ""}
+              <strong style="font-family:var(--mono);font-size:16px">${escHtml(sel.name)}</strong>
+              ${ratioBadge}
+              ${sel.canary ? `<span class="chip chip-can" style="margin-left:6px">CANARY: ${escHtml(sel.canaryInfo)}</span>` : ""}
             </div>
             <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">
-              ${sel.archetype} &middot; ${sel.vis} &middot; novelty ${sel.novelty.toFixed(2)} &middot; P(beats C)=${(sel.beatsProb * 100).toFixed(0)}%
+              ${escHtml(sel.archetype)} &middot; ${escHtml(sel.vis)} &middot; novelty ${sel.novelty.toFixed(2)}${sel.hasC ? ` &middot; P(beats C)=${(sel.beatsProb * 100).toFixed(0)}%` : ""}
             </span>
           </div>
+          ${sel.hasC ? `
           <div class="detail-grid">
             <div>
               <div style="font-size:12px;font-weight:700;margin-bottom:6px">Roc vs Idiomatic C (1.00x target)</div>
@@ -1099,36 +1109,30 @@
                 main: <strong>${sel.mainVsC.toFixed(2)}x C</strong> &rarr; open frontier: <strong>${sel.frontierVsC.toFixed(2)}x C</strong>
               </div>
             </div>
-          </div>`;
+          </div>` : ""}`;
       } else {
         detail.className = "detail-panel";
       }
 
       document.getElementById("repo-grid").innerHTML = filtered.map(r => `
-        <div class="repo-card ${r.id === selectedRepoId ? "selected" : ""} ${r.canary ? "canary-hit" : ""}" onclick="selectRepo(${r.id})">
+        <div class="repo-card ${r.id === selectedRepoId ? "selected" : ""} ${r.canary ? "canary-hit" : ""}" data-repo-id="${r.id}">
           <div class="repo-top">
-            <span class="repo-title">${r.name}</span>
-            <span class="ratio-pill ${r.beatsC ? "beats" : ""}">${r.mainVsC.toFixed(2)}x C</span>
+            <span class="repo-title">${escHtml(r.name)}</span>
+            <span class="ratio-pill ${r.hasC && r.beatsC ? "beats" : ""}">${r.hasC ? r.mainVsC.toFixed(2) + "x C" : "n/a"}</span>
           </div>
           <div class="repo-tags">
-            <span>${r.archetype}</span>
+            <span>${escHtml(r.archetype)}</span>
             <span>&middot;</span>
-            <span>${r.vis}</span>
+            <span>${escHtml(r.vis)}</span>
             <span>&middot;</span>
             <span>nov ${r.novelty.toFixed(2)}</span>
           </div>
         </div>`).join("");
+      document.querySelectorAll("#repo-grid .repo-card").forEach(el => {
+        el.onclick = () => selectRepo(parseInt(el.dataset.repoId, 10));
+      });
     }
 
-    // Event bindings
-    document.querySelectorAll(".ms-tab").forEach(btn => {
-      btn.onclick = () => {
-        document.querySelectorAll(".ms-tab").forEach(b => b.classList.remove("active"));
-        btn.classList.add("active");
-        activeMs = btn.dataset.ms;
-        renderHero();
-      };
-    });
     document.querySelectorAll(".f-pill").forEach(btn => {
       btn.onclick = () => {
         document.querySelectorAll(".f-pill").forEach(b => b.classList.remove("active"));
@@ -1151,7 +1155,10 @@
     });
 
     function renderAll() {
-      if (!snap.milestone) return;
+      if (!snap.milestone) {
+        document.getElementById("fleet-header-text").textContent = "Waiting for live coordinator snapshot...";
+        return;
+      }
       renderHeader();
       renderHero();
       renderTicker();
@@ -1161,7 +1168,7 @@
 
     renderAll();
 
-    // When served over HTTP by `roc-bench coordinator start`, auto-refresh from live `/snapshot.txt`
+    // When served over HTTP by `roc-bench coordinator start` or Cloudflare Worker, auto-refresh from live `/snapshot.txt`
     if (window.location.protocol.startsWith("http")) {
       const refreshLive = async () => {
         try {
@@ -1170,8 +1177,11 @@
           const txt = await r.text();
           if (!txt.includes("FORMAT|roc-bench-snapshot-v1")) return;
           snap = parseSnapshot(txt);
-          if (selectedPrIds.size === 0) {
+          if (!userTouchedPrSelection) {
             selectedPrIds = new Set(snap.prs.filter(p => p.verdict === "EXPANSION" && !p.canary).map(p => p.id));
+          }
+          if (selectedRepoId === null || !snap.repos.some(r => r.id === selectedRepoId)) {
+            selectedRepoId = snap.repos.find(r => r.canary)?.id ?? (snap.repos[0]?.id ?? null);
           }
           renderAll();
         } catch (_) {}

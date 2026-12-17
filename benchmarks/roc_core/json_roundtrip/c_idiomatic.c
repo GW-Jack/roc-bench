@@ -129,11 +129,24 @@ static bool parse_invoice(const char *buf, size_t len, Invoice *inv) {
     }
 }
 
+static inline char *put_str(char *p, const char *s, size_t n) {
+    memcpy(p, s, n);
+    return p + n;
+}
+
+static inline char *put_u64(char *p, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0);
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t n_docs = 2400ULL + extra * 100ULL;
+    const uint64_t n_docs = 12000ULL + extra * 500ULL;
 
     char buf[1024];
     uint64_t ok_docs = 0, qty_total = 0;
@@ -141,26 +154,37 @@ int main(int argc, char **argv) {
 
     for (uint64_t i = 0; i < n_docs; i++) {
         size_t n_items = (size_t)(3 + (i % 4));
-        int pos = snprintf(buf, sizeof(buf),
-                           "{\"customer\":\"cust_%llu\",\"id\":%llu,\"items\":[",
-                           (unsigned long long)(i % 251), (unsigned long long)i);
+        char *p = buf;
+        p = put_str(p, "{\"customer\":\"cust_", 18);
+        p = put_u64(p, i % 251);
+        p = put_str(p, "\",\"id\":", 7);
+        p = put_u64(p, i);
+        p = put_str(p, ",\"items\":[", 10);
         for (size_t k = 0; k < n_items; k++) {
-            if (k > 0) buf[pos++] = ',';
+            if (k > 0) *p++ = ',';
             uint64_t qty = 1 + ((i + k * 3) % 12);
             int64_t cents = 150 + (int64_t)((i * 17 + k * 31) % 9500);
             bool tax = ((k + i) % 2) == 0;
-            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
-                            "{\"cents\":%lld,\"qty\":%llu,\"sku\":\"SKU-%llu\",\"taxable\":%s}",
-                            (long long)cents, (unsigned long long)qty,
-                            (unsigned long long)((i + k) % 997), tax ? "true" : "false");
+            p = put_str(p, "{\"cents\":", 9);
+            p = put_u64(p, (uint64_t)cents);
+            p = put_str(p, ",\"qty\":", 7);
+            p = put_u64(p, qty);
+            p = put_str(p, ",\"sku\":\"SKU-", 12);
+            p = put_u64(p, (i + k) % 997);
+            p = put_str(p, "\",\"taxable\":", 12);
+            if (tax) p = put_str(p, "true}", 5);
+            else p = put_str(p, "false}", 6);
         }
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
-                        "],\"note\":\"%s\",\"paid\":%s}",
-                        (i % 3) == 0 ? "rush \\\"priority\\\"\\\\lane" : "standard_delivery",
-                        (i % 2) == 0 ? "true" : "false");
+        if ((i % 3) == 0) {
+            p = put_str(p, "],\"note\":\"rush \\\"priority\\\"\\\\lane\",\"paid\":", 42);
+        } else {
+            p = put_str(p, "],\"note\":\"standard_delivery\",\"paid\":", 36);
+        }
+        if ((i % 2) == 0) p = put_str(p, "true}", 5);
+        else p = put_str(p, "false}", 6);
 
         Invoice inv;
-        if (parse_invoice(buf, (size_t)pos, &inv)) {
+        if (parse_invoice(buf, (size_t)(p - buf), &inv)) {
             ok_docs++;
             for (size_t k = 0; k < inv.n_items; k++) {
                 qty_total += inv.items[k].qty;

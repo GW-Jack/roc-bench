@@ -82,7 +82,9 @@ int main(int argc, char **argv) {
     uint64_t *adj_w = (uint64_t *)malloc(n * deg * sizeof(uint64_t));
     if (!adj_to || !adj_w) return 1;
 
-    uint64_t state = 987654321ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t state = 987654321ULL + (uint64_t)_extra;
     for (size_t i = 0; i < n * deg; i++) {
         state = (state * 1103515245ULL + 12345ULL) % 2147483648ULL;
         adj_to[i] = state % n;

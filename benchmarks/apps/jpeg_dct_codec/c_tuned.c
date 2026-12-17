@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t bw = 48, bh = 48 + extra;
+    const uint64_t bw = 48, bh = 240 + extra * 5;
     const size_t total_blocks = (size_t)(bw * bh);
 
     int32_t (*orig)[64] = (int32_t (*)[64])malloc(total_blocks * 64 * sizeof(int32_t));

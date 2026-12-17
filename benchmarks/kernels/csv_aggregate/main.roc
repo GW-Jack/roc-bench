@@ -45,7 +45,7 @@ append_u64_ascii = |buf_in, val_in| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	rows = 120000.U64 + extra * 2000
+	rows = 600000.U64 + extra * 10000
 
 	# Synthesize deterministic CSV byte stream: id,region,cat,qty,price\n
 	var $csv = List.with_capacity(rows * 24)

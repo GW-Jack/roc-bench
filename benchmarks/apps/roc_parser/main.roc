@@ -89,33 +89,45 @@ run! = |input| {
 	md_doc = build_markdown(90 + extra * 4)
 	html_doc = build_html(120 + extra * 4)
 
-	var $csv_fields = 0.U64
-	var $json_ok = 0.U64
+	var $csv_chk = 0.U64
+	var $json_items = 0.U64
 	var $md_blocks = 0.U64
 	var $html_ok = 0.U64
 
 	var $rep = 0.U64
 	while $rep < 4 {
-		match CSV.parse_string_records(csv_doc, {}) {
-			Ok(rows) => {
-				for row in rows {
-					$csv_fields = $csv_fields + List.len(row)
-				}
+		rows = match CSV.parse_string_records(csv_doc, {}) {
+			Ok(r) => r
+			Err(_) => crash "CSV.parse_string_records failed"
+		}
+		for row in rows {
+			for field in row {
+				$csv_chk = $csv_chk.times_wrap(131).plus_wrap(Str.count_utf8_bytes(field))
 			}
-			Err(_) => {}
 		}
-		match JsonValue.parse_str(json_doc, {}) {
-			Ok(_) => { $json_ok = $json_ok + 1 }
-			Err(_) => {}
+
+		jval = match JsonValue.parse_str(json_doc, {}) {
+			Ok(v) => v
+			Err(_) => crash "JsonValue.parse_str failed"
 		}
+		jlist = match JsonValue.get(jval, "items") {
+			Ok(items_v) => match JsonValue.as_list(items_v) {
+				Ok(xs) => xs
+				Err(_) => crash "items not a list"
+			}
+			Err(_) => crash "missing items"
+		}
+		$json_items = $json_items + List.len(jlist) + List.len(JsonValue.keys(jval))
+
 		md_nodes = Markdown.parse_str(md_doc, {})
 		$md_blocks = $md_blocks + List.len(md_nodes)
+
 		match Html.parse_str(html_doc, {}) {
 			Ok(_) => { $html_ok = $html_ok + 1 }
-			Err(_) => {}
+			Err(_) => crash "Html.parse_str failed"
 		}
 		$rep = $rep + 1
 	}
 
-	"roc_parser=${$csv_fields.to_str()}:${$json_ok.to_str()}:${$md_blocks.to_str()}:${$html_ok.to_str()}"
+	"roc_parser=${$csv_chk.to_str()}:${$json_items.to_str()}:${$md_blocks.to_str()}:${$html_ok.to_str()}"
 }

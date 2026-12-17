@@ -143,7 +143,7 @@ append_node = |acc, id, val| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	poly_steps = 80000.U64 + extra * 2000
+	poly_steps = 400000.U64 + extra * 10000
 
 	(_, s_ctr) = run_model(Counter.new(11, 5), poly_steps, extra)
 	(_, s_dec) = run_model(Decay.new(100, -50), poly_steps, extra + 1)
@@ -158,7 +158,7 @@ run! = |input| {
 		$k = $k + 1
 	}
 
-	erased_iters = 25000.U64 + extra * 500
+	erased_iters = 125000.U64 + extra * 2500
 	var $erased_acc = (s_ctr.plus_wrap(s_dec)).bitwise_xor(s_xor.plus_wrap(s_rol))
 	var $j = 0.U64
 	while $j < erased_iters {
@@ -167,8 +167,8 @@ run! = |input| {
 	}
 
 	# Build log via non-inlined Str producer fused into accumulator (str_append)
-	log_iters = 6000.U64 + extra * 100
-	var $log = Str.with_capacity(131072)
+	log_iters = 30000.U64 + extra * 500
+	var $log = Str.with_capacity(524288)
 	var $m = 0.U64
 	while $m < log_iters {
 		$log = append_node($log, $m, $erased_acc.plus_wrap($m.to_i64_wrap()))

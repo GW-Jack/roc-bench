@@ -21,7 +21,9 @@ int main(int argc, char **argv) {
     uint32_t h4 = 0x510e527fu, h5 = 0x9b05688cu, h6 = 0x1f83d9abu, h7 = 0x5be0cd19u;
 
     uint32_t w[64];
-    uint64_t blocks = 65536ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t blocks = 65536ULL + (uint64_t)_extra;
     for (uint64_t blk = 0; blk < blocks; blk++) {
         uint32_t base = (uint32_t)blk * 2654435761u;
         for (size_t i = 0; i < 16; i++) {

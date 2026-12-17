@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const size_t w = 384, h = 384 + (size_t)extra * 8;
+    const size_t w = 384, h = 1536 + (size_t)extra * 32;
     const size_t total = w * h;
 
     float *restrict img = (float *)malloc(total * sizeof(float));
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     for (size_t y = 0; y < h; y++) {
         for (size_t x = 0; x < w; x++) {
             size_t c1 = ((x / 24) + (y / 24)) & 1;
-            size_t c2 = (((x + y) >> 5) + ((x + 512 - y) >> 5)) & 1;
+            size_t c2 = (((x + y) >> 5) + ((x + 4096 - y) >> 5)) & 1;
             img[y * w + x] = (c1 == 0 ? 0.2f : 0.8f) + (c2 == 0 ? 0.0f : 0.15f);
         }
     }

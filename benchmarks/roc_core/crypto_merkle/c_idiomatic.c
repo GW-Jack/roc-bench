@@ -214,11 +214,11 @@ int main(int argc, char **argv) {
 
     uint8_t f_sha[32], f_b3[32];
     sha256_final(&stream_sha, f_sha);
-    // Note: b3_len is (10+extra)*32 <= 1056; if > 1024, handle 2-chunk BLAKE3 cleanly
+    // b3_len is (20+extra)*32 <= 1376 bytes (fits in b3_roots[2048]); handle 2-chunk BLAKE3 when > 1024
     if (b3_len <= 1024) {
         blake3_hash_le1024(b3_roots, b3_len, f_b3);
     } else {
-        // 2-chunk BLAKE3 parent merge (only reached if extra >= 23, b3_len = 1056)
+        // 2-chunk BLAKE3 parent merge (reached when rounds > 32, i.e., extra > 12)
         uint32_t cv0[8], cv1[8], words[16];
         memcpy(cv0, B3_IV, sizeof(cv0));
         for (size_t p = 0; p < 1024; p += 64) {

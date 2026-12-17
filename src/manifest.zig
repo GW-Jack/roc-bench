@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const crypto = @import("crypto.zig");
 
 /// Declarative `roc-bench.roc` benchmark manifest (Roc syntax, zero JSON).
 pub const CBaseline = struct {
@@ -57,11 +58,58 @@ fn trimSpaces(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n,");
 }
 
-fn extractQuoted(s: []const u8) ?[]const u8 {
+/// Strip `# ...` comments only outside double-quoted string literals.
+fn stripLineComment(line: []const u8) []const u8 {
+    var in_quote = false;
+    var escaped = false;
+    for (line, 0..) |c, i| {
+        if (in_quote) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_quote = false;
+            }
+        } else {
+            if (c == '"') {
+                in_quote = true;
+            } else if (c == '#') {
+                return line[0..i];
+            }
+        }
+    }
+    return line;
+}
+
+/// Decode a single double-quoted string literal (supporting `\"` and `\\`).
+fn extractQuotedAlloc(gpa: Allocator, s: []const u8) !?[]u8 {
     const start = std.mem.indexOfScalar(u8, s, '"') orelse return null;
-    const rest = s[start + 1 ..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
-    return rest[0..end];
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = start + 1;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '\\' and i + 1 < s.len) {
+            i += 1;
+            const esc = s[i];
+            switch (esc) {
+                'n' => try out.append(gpa, '\n'),
+                'r' => try out.append(gpa, '\r'),
+                't' => try out.append(gpa, '\t'),
+                '"', '\\' => try out.append(gpa, esc),
+                else => {
+                    try out.append(gpa, '\\');
+                    try out.append(gpa, esc);
+                },
+            }
+        } else if (c == '"') {
+            return try out.toOwnedSlice(gpa);
+        } else {
+            try out.append(gpa, c);
+        }
+    }
+    return error.UnterminatedStringLiteral;
 }
 
 fn extractStringList(gpa: Allocator, s: []const u8) ![]const []const u8 {
@@ -70,51 +118,103 @@ fn extractStringList(gpa: Allocator, s: []const u8) ![]const []const u8 {
         for (list.items) |it| gpa.free(it);
         list.deinit(gpa);
     }
-    const open = std.mem.indexOfScalar(u8, s, '[') orelse return list.toOwnedSlice(gpa);
-    const close = std.mem.lastIndexOfScalar(u8, s, ']') orelse return list.toOwnedSlice(gpa);
+    const open = std.mem.indexOfScalar(u8, s, '[') orelse return error.InvalidStringList;
+    const close = std.mem.lastIndexOfScalar(u8, s, ']') orelse return error.InvalidStringList;
     if (close <= open + 1) return list.toOwnedSlice(gpa);
-    var cur = s[open + 1 .. close];
-    while (std.mem.indexOfScalar(u8, cur, '"')) |q1| {
-        const after1 = cur[q1 + 1 ..];
-        const q2 = std.mem.indexOfScalar(u8, after1, '"') orelse break;
-        try list.append(gpa, try gpa.dupe(u8, after1[0..q2]));
-        cur = after1[q2 + 1 ..];
+    const body = s[open + 1 .. close];
+    var i: usize = 0;
+    while (i < body.len) {
+        if (body[i] != '"') {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        var item: std.ArrayList(u8) = .empty;
+        errdefer item.deinit(gpa);
+        var closed = false;
+        while (i < body.len) : (i += 1) {
+            const c = body[i];
+            if (c == '\\' and i + 1 < body.len) {
+                i += 1;
+                const esc = body[i];
+                switch (esc) {
+                    'n' => try item.append(gpa, '\n'),
+                    'r' => try item.append(gpa, '\r'),
+                    't' => try item.append(gpa, '\t'),
+                    '"', '\\' => try item.append(gpa, esc),
+                    else => {
+                        try item.append(gpa, '\\');
+                        try item.append(gpa, esc);
+                    },
+                }
+            } else if (c == '"') {
+                closed = true;
+                i += 1;
+                break;
+            } else {
+                try item.append(gpa, c);
+            }
+        }
+        if (!closed) return error.UnterminatedStringLiteral;
+        try list.append(gpa, try item.toOwnedSlice(gpa));
     }
     return list.toOwnedSlice(gpa);
+}
+
+fn freeStringList(gpa: Allocator, items: []const []const u8) void {
+    for (items) |a| gpa.free(a);
+    gpa.free(items);
 }
 
 const CBlock = enum { none, idiomatic, tuned };
 
 pub fn parse(gpa: Allocator, text: []const u8) !Manifest {
-    var name: ?[]const u8 = null;
-    var suite: ?[]const u8 = null;
-    var mode: ?[]const u8 = null;
-    var archetype: ?[]const u8 = null;
-    var roc_entry: ?[]const u8 = null;
+    var name: ?[]u8 = null;
+    errdefer if (name) |v| gpa.free(v);
+    var suite: ?[]u8 = null;
+    errdefer if (suite) |v| gpa.free(v);
+    var mode: ?[]u8 = null;
+    errdefer if (mode) |v| gpa.free(v);
+    var archetype: ?[]u8 = null;
+    errdefer if (archetype) |v| gpa.free(v);
+    var roc_entry: ?[]u8 = null;
+    errdefer if (roc_entry) |v| gpa.free(v);
     var run_args: []const []const u8 = try gpa.alloc([]const u8, 0);
+    errdefer freeStringList(gpa, run_args);
     var perturbed_args: []const []const u8 = try gpa.alloc([]const u8, 0);
-    var expected_hash: ?[]const u8 = null;
+    errdefer freeStringList(gpa, perturbed_args);
+    var expected_hash: ?[]u8 = null;
+    errdefer if (expected_hash) |v| gpa.free(v);
     var float_rel_tol: f64 = 0.0;
     var warmup_runs: u64 = 2;
-    var source_git: ?[]const u8 = null;
-    var source_rev: ?[]const u8 = null;
-    var source_patch: ?[]const u8 = null;
+    var source_git: ?[]u8 = null;
+    errdefer if (source_git) |v| gpa.free(v);
+    var source_rev: ?[]u8 = null;
+    errdefer if (source_rev) |v| gpa.free(v);
+    var source_patch: ?[]u8 = null;
+    errdefer if (source_patch) |v| gpa.free(v);
 
     var block: CBlock = .none;
 
     var has_c_baseline = false;
     var c_build_cmd: []const []const u8 = try gpa.alloc([]const u8, 0);
-    var c_bin_path: ?[]const u8 = null;
+    errdefer freeStringList(gpa, c_build_cmd);
+    var c_bin_path: ?[]u8 = null;
+    errdefer if (c_bin_path) |v| gpa.free(v);
     var c_run_args: []const []const u8 = try gpa.alloc([]const u8, 0);
+    errdefer freeStringList(gpa, c_run_args);
 
     var has_c_tuned = false;
     var ct_build_cmd: []const []const u8 = try gpa.alloc([]const u8, 0);
-    var ct_bin_path: ?[]const u8 = null;
+    errdefer freeStringList(gpa, ct_build_cmd);
+    var ct_bin_path: ?[]u8 = null;
+    errdefer if (ct_bin_path) |v| gpa.free(v);
     var ct_run_args: []const []const u8 = try gpa.alloc([]const u8, 0);
+    errdefer freeStringList(gpa, ct_run_args);
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
-        const no_comment = if (std.mem.indexOfScalar(u8, raw_line, '#')) |ci| raw_line[0..ci] else raw_line;
+        const no_comment = stripLineComment(raw_line);
         const line = trimSpaces(no_comment);
         if (line.len == 0) continue;
 
@@ -122,6 +222,9 @@ pub fn parse(gpa: Allocator, text: []const u8) !Manifest {
             if (std.mem.indexOf(u8, line, "IdiomaticC") != null) {
                 block = .idiomatic;
                 has_c_baseline = true;
+                if (std.mem.indexOf(u8, line, "})") != null) {
+                    block = .none;
+                }
             } else if (std.mem.indexOf(u8, line, "None") != null) {
                 block = .none;
                 has_c_baseline = false;
@@ -132,6 +235,9 @@ pub fn parse(gpa: Allocator, text: []const u8) !Manifest {
             if (std.mem.indexOf(u8, line, "TunedC") != null) {
                 block = .tuned;
                 has_c_tuned = true;
+                if (std.mem.indexOf(u8, line, "})") != null) {
+                    block = .none;
+                }
             } else if (std.mem.indexOf(u8, line, "None") != null) {
                 block = .none;
                 has_c_tuned = false;
@@ -145,114 +251,149 @@ pub fn parse(gpa: Allocator, text: []const u8) !Manifest {
 
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const key = trimSpaces(line[0..colon]);
-        const val = trimSpaces(line[colon + 1 ..]);
+        var val_buf: std.ArrayList(u8) = .empty;
+        defer val_buf.deinit(gpa);
+        try val_buf.appendSlice(gpa, trimSpaces(line[colon + 1 ..]));
+
+        // Join multi-line `[ ... ]` string lists cleanly
+        if (std.mem.indexOfScalar(u8, val_buf.items, '[') != null and std.mem.indexOfScalar(u8, val_buf.items, ']') == null) {
+            while (lines.next()) |cont_raw| {
+                const cont = trimSpaces(stripLineComment(cont_raw));
+                if (cont.len == 0) continue;
+                try val_buf.append(gpa, ' ');
+                try val_buf.appendSlice(gpa, cont);
+                if (std.mem.indexOfScalar(u8, cont, ']') != null) break;
+            }
+        }
+        const val = val_buf.items;
 
         switch (block) {
             .none => {
                 if (std.mem.eql(u8, key, "name")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (name) |old| gpa.free(old);
-                        name = try gpa.dupe(u8, q);
+                        name = q;
                     }
                 } else if (std.mem.eql(u8, key, "suite")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (suite) |old| gpa.free(old);
-                        suite = try gpa.dupe(u8, q);
+                        suite = q;
                     }
                 } else if (std.mem.eql(u8, key, "mode")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (mode) |old| gpa.free(old);
-                        mode = try gpa.dupe(u8, q);
+                        mode = q;
                     }
                 } else if (std.mem.eql(u8, key, "archetype")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (archetype) |old| gpa.free(old);
-                        archetype = try gpa.dupe(u8, q);
+                        archetype = q;
                     }
                 } else if (std.mem.eql(u8, key, "roc_entry")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (roc_entry) |old| gpa.free(old);
-                        roc_entry = try gpa.dupe(u8, q);
+                        roc_entry = q;
                     }
                 } else if (std.mem.eql(u8, key, "expected_stdout_blake3")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (expected_hash) |old| gpa.free(old);
-                        expected_hash = try gpa.dupe(u8, q);
+                        expected_hash = q;
                     }
                 } else if (std.mem.eql(u8, key, "float_rel_tol")) {
-                    float_rel_tol = std.fmt.parseFloat(f64, val) catch float_rel_tol;
+                    const parsed = std.fmt.parseFloat(f64, val) catch return error.InvalidManifestNumber;
+                    if (!std.math.isFinite(parsed) or parsed < 0.0) return error.InvalidManifestNumber;
+                    float_rel_tol = parsed;
                 } else if (std.mem.eql(u8, key, "warmup_runs")) {
-                    warmup_runs = std.fmt.parseInt(u64, val, 10) catch warmup_runs;
+                    warmup_runs = std.fmt.parseInt(u64, val, 10) catch return error.InvalidManifestNumber;
                 } else if (std.mem.eql(u8, key, "run_args")) {
-                    for (run_args) |a| gpa.free(a);
-                    gpa.free(run_args);
-                    run_args = try extractStringList(gpa, val);
+                    const next_list = try extractStringList(gpa, val);
+                    freeStringList(gpa, run_args);
+                    run_args = next_list;
                 } else if (std.mem.eql(u8, key, "perturbed_args")) {
-                    for (perturbed_args) |a| gpa.free(a);
-                    gpa.free(perturbed_args);
-                    perturbed_args = try extractStringList(gpa, val);
+                    const next_list = try extractStringList(gpa, val);
+                    freeStringList(gpa, perturbed_args);
+                    perturbed_args = next_list;
                 } else if (std.mem.eql(u8, key, "source_git")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (source_git) |old| gpa.free(old);
-                        source_git = try gpa.dupe(u8, q);
+                        source_git = q;
                     }
                 } else if (std.mem.eql(u8, key, "source_rev")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (source_rev) |old| gpa.free(old);
-                        source_rev = try gpa.dupe(u8, q);
+                        source_rev = q;
                     }
                 } else if (std.mem.eql(u8, key, "source_patch")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (source_patch) |old| gpa.free(old);
-                        source_patch = try gpa.dupe(u8, q);
+                        source_patch = q;
                     }
                 }
             },
             .idiomatic => {
                 if (std.mem.eql(u8, key, "build_cmd")) {
-                    for (c_build_cmd) |a| gpa.free(a);
-                    gpa.free(c_build_cmd);
-                    c_build_cmd = try extractStringList(gpa, val);
+                    const next_list = try extractStringList(gpa, val);
+                    freeStringList(gpa, c_build_cmd);
+                    c_build_cmd = next_list;
                 } else if (std.mem.eql(u8, key, "bin_path")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (c_bin_path) |old| gpa.free(old);
-                        c_bin_path = try gpa.dupe(u8, q);
+                        c_bin_path = q;
                     }
                 } else if (std.mem.eql(u8, key, "run_args")) {
-                    for (c_run_args) |a| gpa.free(a);
-                    gpa.free(c_run_args);
-                    c_run_args = try extractStringList(gpa, val);
+                    const next_list = try extractStringList(gpa, val);
+                    freeStringList(gpa, c_run_args);
+                    c_run_args = next_list;
                 }
             },
             .tuned => {
                 if (std.mem.eql(u8, key, "build_cmd")) {
-                    for (ct_build_cmd) |a| gpa.free(a);
-                    gpa.free(ct_build_cmd);
-                    ct_build_cmd = try extractStringList(gpa, val);
+                    const next_list = try extractStringList(gpa, val);
+                    freeStringList(gpa, ct_build_cmd);
+                    ct_build_cmd = next_list;
                 } else if (std.mem.eql(u8, key, "bin_path")) {
-                    if (extractQuoted(val)) |q| {
+                    if (try extractQuotedAlloc(gpa, val)) |q| {
                         if (ct_bin_path) |old| gpa.free(old);
-                        ct_bin_path = try gpa.dupe(u8, q);
+                        ct_bin_path = q;
                     }
                 } else if (std.mem.eql(u8, key, "run_args")) {
-                    for (ct_run_args) |a| gpa.free(a);
-                    gpa.free(ct_run_args);
-                    ct_run_args = try extractStringList(gpa, val);
+                    const next_list = try extractStringList(gpa, val);
+                    freeStringList(gpa, ct_run_args);
+                    ct_run_args = next_list;
                 }
             },
         }
     }
+
+    const final_name = name orelse return error.MissingManifestName;
+    if (!crypto.isSafePathComponent(final_name) or !crypto.isSafeWireField(final_name)) {
+        return error.InvalidManifestName;
+    }
+    const final_mode = mode orelse try gpa.dupe(u8, "app");
+    if (!std.mem.eql(u8, final_mode, "app") and !std.mem.eql(u8, final_mode, "test") and !std.mem.eql(u8, final_mode, "check")) {
+        if (mode == null) gpa.free(final_mode);
+        return error.InvalidManifestMode;
+    }
+
+    const final_suite = suite orelse try gpa.dupe(u8, "default");
+    const final_archetype = archetype orelse try gpa.dupe(u8, "general");
+    const final_entry = roc_entry orelse try gpa.dupe(u8, "main.roc");
+    const final_expected = expected_hash orelse try gpa.dupe(u8, "");
+    const final_git = source_git orelse try gpa.dupe(u8, "");
+    const final_rev = source_rev orelse try gpa.dupe(u8, "");
+    const final_patch = source_patch orelse try gpa.dupe(u8, "");
 
     const cb: ?CBaseline = if (has_c_baseline) .{
         .build_cmd = c_build_cmd,
         .bin_path = c_bin_path orelse try gpa.dupe(u8, "bench_c/bench_c"),
         .run_args = c_run_args,
     } else blk: {
-        for (c_build_cmd) |a| gpa.free(a);
-        gpa.free(c_build_cmd);
+        freeStringList(gpa, c_build_cmd);
+        c_build_cmd = &.{};
         if (c_bin_path) |p| gpa.free(p);
-        for (c_run_args) |a| gpa.free(a);
-        gpa.free(c_run_args);
+        c_bin_path = null;
+        freeStringList(gpa, c_run_args);
+        c_run_args = &.{};
         break :blk null;
     };
 
@@ -261,28 +402,29 @@ pub fn parse(gpa: Allocator, text: []const u8) !Manifest {
         .bin_path = ct_bin_path orelse try gpa.dupe(u8, "c_tuned_bin"),
         .run_args = ct_run_args,
     } else blk: {
-        for (ct_build_cmd) |a| gpa.free(a);
-        gpa.free(ct_build_cmd);
+        freeStringList(gpa, ct_build_cmd);
+        ct_build_cmd = &.{};
         if (ct_bin_path) |p| gpa.free(p);
-        for (ct_run_args) |a| gpa.free(a);
-        gpa.free(ct_run_args);
+        ct_bin_path = null;
+        freeStringList(gpa, ct_run_args);
+        ct_run_args = &.{};
         break :blk null;
     };
 
     return .{
-        .name = name orelse try gpa.dupe(u8, "unnamed-bench"),
-        .suite = suite orelse try gpa.dupe(u8, "default"),
-        .mode = mode orelse try gpa.dupe(u8, "app"),
-        .archetype = archetype orelse try gpa.dupe(u8, "general"),
-        .roc_entry = roc_entry orelse try gpa.dupe(u8, "main.roc"),
+        .name = final_name,
+        .suite = final_suite,
+        .mode = final_mode,
+        .archetype = final_archetype,
+        .roc_entry = final_entry,
         .run_args = run_args,
         .perturbed_args = perturbed_args,
-        .expected_stdout_blake3 = expected_hash orelse try gpa.dupe(u8, ""),
+        .expected_stdout_blake3 = final_expected,
         .float_rel_tol = float_rel_tol,
         .warmup_runs = warmup_runs,
-        .source_git = source_git orelse try gpa.dupe(u8, ""),
-        .source_rev = source_rev orelse try gpa.dupe(u8, ""),
-        .source_patch = source_patch orelse try gpa.dupe(u8, ""),
+        .source_git = final_git,
+        .source_rev = final_rev,
+        .source_patch = final_patch,
         .c_baseline = cb,
         .c_tuned = ct,
     };
@@ -406,4 +548,23 @@ test "parse roc-bench.roc manifest with suite, perturbed_args, float_rel_tol, Id
     try testing.expect(m.c_baseline != null);
     try testing.expect(m.c_tuned != null);
     try testing.expectEqualStrings("c_tuned_bin", m.c_tuned.?.bin_path);
+}
+
+test "parse preserves # inside quotes and rejects NaN or missing name" {
+    const testing = std.testing;
+    const with_hash =
+        \\manifest = {
+        \\    name: "hash_test", # trailing comment
+        \\    run_args: ["--tag", "a#b", "say \"hi\""],
+        \\}
+    ;
+    var m = try parse(testing.allocator, with_hash);
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings("hash_test", m.name);
+    try testing.expectEqual(@as(usize, 3), m.run_args.len);
+    try testing.expectEqualStrings("a#b", m.run_args[1]);
+    try testing.expectEqualStrings("say \"hi\"", m.run_args[2]);
+
+    try testing.expectError(error.MissingManifestName, parse(testing.allocator, "manifest = {}\n"));
+    try testing.expectError(error.InvalidManifestNumber, parse(testing.allocator, "manifest = {\n name: \"bad\",\n float_rel_tol: NaN,\n}\n"));
 }

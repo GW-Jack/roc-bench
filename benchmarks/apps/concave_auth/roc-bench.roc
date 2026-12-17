@@ -1,8 +1,8 @@
 # roc-bench manifest — GW-Jack/concave real-world package (auth)
 manifest = {
     name: "concave_auth",
-    suite: "apps",
-    mode: "test",
+    suite: "compile-time",
+    mode: "check",
     archetype: "app/crypto-auth",
     roc_entry: ".upstream/packages/auth/Auth.roc",
     run_args: [],

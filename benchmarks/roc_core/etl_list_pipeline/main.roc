@@ -69,7 +69,7 @@ run_pipeline = |batch_a, batch_b, round| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	rounds = 180.U64 + extra * 6
+	rounds = 900.U64 + extra * 30
 	batch_size = 2048.U64
 
 	var $count_sum = 0.U64

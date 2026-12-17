@@ -24,6 +24,14 @@ static inline void sb_append(StrBuf *sb, const char *s, size_t n) {
     sb->len += n;
 }
 
+static inline void sb_append_u64(StrBuf *sb, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0);
+    sb_reserve(sb, n);
+    for (size_t i = 0; i < n; i++) sb->data[sb->len++] = tmp[n - 1 - i];
+}
+
 static const char *region_name(uint64_t r) {
     static const char *names[5] = {"us-east", "us-west", "eu-central", "ap-south", "sa-east"};
     return names[r];
@@ -46,7 +54,6 @@ int main(int argc, char **argv) {
     sb_append(&sb, "<table>\n", 8);
 
     uint64_t state = 0x4242424212345679ULL + extra * 4099ULL;
-    char tmp[128];
     for (uint64_t i = 0; i < rows; i++) {
         state = state * 6364136223846793005ULL + 1442695040888963407ULL;
         uint64_t reg = (state >> 24) % 5ULL;
@@ -54,14 +61,19 @@ int main(int argc, char **argv) {
         uint64_t qty = ((state >> 8) % 97ULL) + 1;
         uint64_t price = ((state >> 32) % 5000ULL) + 100;
 
-        int n = snprintf(tmp, sizeof(tmp),
-                         "<tr><td>%llu</td><td>%s</td><td>%s</td><td>%llu</td><td>%llu</td></tr>\n",
-                         (unsigned long long)i,
-                         region_name(reg),
-                         status_name(stat),
-                         (unsigned long long)qty,
-                         (unsigned long long)price);
-        sb_append(&sb, tmp, (size_t)n);
+        const char *rn = region_name(reg);
+        const char *sn = status_name(stat);
+        sb_append(&sb, "<tr><td>", 8);
+        sb_append_u64(&sb, i);
+        sb_append(&sb, "</td><td>", 9);
+        sb_append(&sb, rn, strlen(rn));
+        sb_append(&sb, "</td><td>", 9);
+        sb_append(&sb, sn, strlen(sn));
+        sb_append(&sb, "</td><td>", 9);
+        sb_append_u64(&sb, qty);
+        sb_append(&sb, "</td><td>", 9);
+        sb_append_u64(&sb, price);
+        sb_append(&sb, "</td></tr>\n", 11);
     }
     sb_append(&sb, "</table>\n", 9);
 

@@ -1,6 +1,6 @@
 // Minimal deterministic host for hosted-effect ABI boundary benchmarking.
 #if !defined(__APPLE__)
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #endif
 
 #include <stdint.h>
@@ -10,6 +10,8 @@
 
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
+#elif defined(__linux__)
+#include <malloc.h>
 #endif
 
 typedef struct {
@@ -17,6 +19,8 @@ typedef struct {
     size_t capacity_or_alloc_ptr;
     size_t length;
 } RocStr;
+
+_Static_assert(sizeof(RocStr) == 24, "64-bit RocStr layout assumed");
 
 typedef struct {
     uint64_t a;
@@ -27,8 +31,23 @@ typedef struct {
 
 extern RocStr roc_run(RocStr input);
 
+static int g_track_alloc = 0;
 static uint64_t g_alloc_count = 0;
 static uint64_t g_alloc_bytes = 0;
+
+static inline size_t host_usable_size(void *ptr) {
+#if defined(__APPLE__)
+    return malloc_size(ptr);
+#elif defined(__linux__)
+    return malloc_usable_size(ptr);
+#else
+    (void)ptr;
+    abort();
+#endif
+}
+
+__attribute__((visibility("hidden")))
+void roc_dealloc(void *ptr, size_t alignment);
 
 static void roc_str_decref(RocStr s) {
     const uint8_t *raw = (const uint8_t *)&s;
@@ -37,11 +56,13 @@ static void roc_str_decref(RocStr s) {
     uint8_t *base = (s.capacity_or_alloc_ptr & 1u)
         ? (uint8_t *)(s.capacity_or_alloc_ptr & ~(size_t)1u)
         : s.bytes;
+    if (!base) return;
     intptr_t *rc = ((intptr_t *)base) - 1;
     intptr_t cur = __atomic_load_n(rc, __ATOMIC_RELAXED);
     if (cur == 0) return; // REFCOUNT_STATIC_DATA
+    if (cur < 0) abort(); // poisoned / frame / double-free
     if (__atomic_fetch_sub(rc, 1, __ATOMIC_ACQ_REL) == 1) {
-        free(rc);
+        roc_dealloc(rc, sizeof(size_t));
     }
 }
 
@@ -82,8 +103,10 @@ uint64_t roc_host_hash_str(RocStr s, uint64_t seed) {
 
 __attribute__((visibility("hidden")))
 void *roc_alloc(size_t length, size_t alignment) {
-    g_alloc_count += 1;
-    g_alloc_bytes += (uint64_t)length;
+    if (__builtin_expect(g_track_alloc, 0)) {
+        __atomic_fetch_add(&g_alloc_count, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_alloc_bytes, (uint64_t)length, __ATOMIC_RELAXED);
+    }
     if (length == 0) length = 1;
     if (alignment <= 16) {
         void *p = malloc(length);
@@ -103,8 +126,10 @@ void roc_dealloc(void *ptr, size_t alignment) {
 
 __attribute__((visibility("hidden")))
 void *roc_realloc(void *ptr, size_t new_length, size_t alignment) {
-    g_alloc_count += 1;
-    g_alloc_bytes += (uint64_t)new_length;
+    if (__builtin_expect(g_track_alloc, 0)) {
+        __atomic_fetch_add(&g_alloc_count, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_alloc_bytes, (uint64_t)new_length, __ATOMIC_RELAXED);
+    }
     if (new_length == 0) new_length = 1;
     if (alignment <= 16) {
         void *p = realloc(ptr, new_length);
@@ -114,11 +139,9 @@ void *roc_realloc(void *ptr, size_t new_length, size_t alignment) {
     void *p = NULL;
     if (posix_memalign(&p, alignment, new_length) != 0 || !p) abort();
     if (ptr) {
-#if defined(__APPLE__)
-        size_t old_sz = malloc_size(ptr);
+        size_t old_sz = host_usable_size(ptr);
         size_t copy_sz = old_sz < new_length ? old_sz : new_length;
         memcpy(p, ptr, copy_sz);
-#endif
         free(ptr);
     }
     return p;
@@ -147,6 +170,7 @@ void roc_crashed(const uint8_t *bytes, size_t len) {
 
 int main(int argc, char **argv) {
     (void)argv;
+    g_track_alloc = (getenv("ROC_BENCH_ALLOC_STATS") != NULL);
     RocStr input;
     memset(&input, 0, sizeof(input));
     size_t extra = argc > 1 ? (size_t)(argc - 1) : 0;

@@ -51,7 +51,7 @@ intersect_sorted = |a, b| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	docs = 2500.U64 + extra * 80
+	docs = 12500.U64 + extra * 400
 	vocab_sz = 600.U64
 	tokens_per_doc = 36.U64
 

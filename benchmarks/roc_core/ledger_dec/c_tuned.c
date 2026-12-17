@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t n_txs = 250000 + extra * 5000;
+    const uint64_t n_txs = 1250000 + extra * 25000;
     const size_t n_accts = 64;
 
     const i128 D1000 = (i128)1000 * (i128)DEC_SCALE;

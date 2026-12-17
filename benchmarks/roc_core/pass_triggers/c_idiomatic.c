@@ -53,15 +53,36 @@ static void sb_append(StrBuf *sb, const char *s, size_t n) {
     sb->len += n;
 }
 
+static void sb_append_u64(StrBuf *sb, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0);
+    for (size_t i = 0; i < n / 2; i++) {
+        char c = tmp[i];
+        tmp[i] = tmp[n - 1 - i];
+        tmp[n - 1 - i] = c;
+    }
+    sb_append(sb, tmp, n);
+}
+
+static void sb_append_i64(StrBuf *sb, int64_t v) {
+    if (v < 0) {
+        sb_append(sb, "-", 1);
+        sb_append_u64(sb, (uint64_t)(-(v + 1)) + 1ULL);
+    } else {
+        sb_append_u64(sb, (uint64_t)v);
+    }
+}
+
 static void format_trace(StrBuf *sb, uint64_t id, int64_t val, uint64_t depth) {
-    char tmp[64];
     if (depth == 0) {
-        int n = snprintf(tmp, sizeof(tmp), "%llu:%lld", (unsigned long long)id, (long long)val);
-        sb_append(sb, tmp, (size_t)n);
+        sb_append_u64(sb, id);
+        sb_append(sb, ":", 1);
+        sb_append_i64(sb, val);
     } else {
         format_trace(sb, id + 1, (int64_t)((uint64_t)val + 7ULL), depth - 1);
-        int n = snprintf(tmp, sizeof(tmp), "/%llu", (unsigned long long)(id % 97ULL));
-        sb_append(sb, tmp, (size_t)n);
+        sb_append(sb, "/", 1);
+        sb_append_u64(sb, id % 97ULL);
     }
 }
 

@@ -75,14 +75,121 @@ pub fn cacheBinDir(gpa: Allocator, io: Io, env_map: *const std.process.Environ.M
     return dir;
 }
 
-pub fn credentialsPath(gpa: Allocator, io: Io, env_map: *const std.process.Environ.Map) ![]u8 {
+pub fn configDir(gpa: Allocator, io: Io, env_map: *const std.process.Environ.Map) ![]u8 {
     const dir = if (env_map.get("HOME")) |home|
         try std.fs.path.join(gpa, &.{ home, ".config", "roc-bench" })
     else
         try gpa.dupe(u8, ".cache/roc-bench-config");
-    defer gpa.free(dir);
+    errdefer gpa.free(dir);
     try Io.Dir.cwd().createDirPath(io, dir);
+    return dir;
+}
+
+pub fn credentialsPath(gpa: Allocator, io: Io, env_map: *const std.process.Environ.Map) ![]u8 {
+    const dir = try configDir(gpa, io, env_map);
+    defer gpa.free(dir);
     return std.fs.path.join(gpa, &.{ dir, "credentials" });
+}
+
+/// Write a sensitive file atomically with owner-only permissions (0600) so there is
+/// never a world-readable window on disk.
+fn writeSecretFileAtomic(gpa: Allocator, io: Io, path: []const u8, data: []const u8) !void {
+    const ts: u64 = @intCast(@max(@as(i96, 0), Io.Clock.real.now(io).nanoseconds));
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, ts });
+    defer gpa.free(tmp);
+    errdefer Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    var f = try Io.Dir.cwd().createFile(io, tmp, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer f.close(io);
+    try f.writeStreamingAll(io, data);
+    try Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), path, io);
+}
+
+/// Load a persistent Ed25519 keypair from `~/.config/roc-bench/<filename>`, or generate
+/// and save one atomically with mode 0600 on first use.
+pub fn loadOrCreateKeyPair(
+    gpa: Allocator,
+    io: Io,
+    env_map: *const std.process.Environ.Map,
+    filename: []const u8,
+) !crypto.KeyPairHex {
+    const dir = try configDir(gpa, io, env_map);
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, filename });
+    defer gpa.free(path);
+
+    if (Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096))) |bytes| {
+        defer gpa.free(bytes);
+        var pub_opt: ?[]const u8 = null;
+        var sec_opt: ?[]const u8 = null;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \r\n");
+            if (std.mem.startsWith(u8, line, "PUBKEY=")) pub_opt = line["PUBKEY=".len..];
+            if (std.mem.startsWith(u8, line, "SECRET=")) sec_opt = line["SECRET=".len..];
+        }
+        if (pub_opt) |pk| if (sec_opt) |sk| {
+            if (pk.len == 64 and sk.len == 128) {
+                var kp: crypto.KeyPairHex = undefined;
+                @memcpy(&kp.public_hex, pk);
+                @memcpy(&kp.secret_hex, sk);
+                return kp;
+            }
+        };
+    } else |_| {}
+
+    const kp = crypto.generateKeyPair(io);
+    const data = try std.fmt.allocPrint(gpa, "PUBKEY={s}\nSECRET={s}\n", .{ &kp.public_hex, &kp.secret_hex });
+    defer gpa.free(data);
+    try writeSecretFileAtomic(gpa, io, path, data);
+    return kp;
+}
+
+/// Load an existing Ed25519 keypair if present (returns null if not yet created).
+pub fn loadKeyPairOptional(
+    gpa: Allocator,
+    io: Io,
+    env_map: *const std.process.Environ.Map,
+    filename: []const u8,
+) ?crypto.KeyPairHex {
+    const dir = configDir(gpa, io, env_map) catch return null;
+    defer gpa.free(dir);
+    const path = std.fs.path.join(gpa, &.{ dir, filename }) catch return null;
+    defer gpa.free(path);
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch return null;
+    defer gpa.free(bytes);
+    var pub_opt: ?[]const u8 = null;
+    var sec_opt: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\n");
+        if (std.mem.startsWith(u8, line, "PUBKEY=")) pub_opt = line["PUBKEY=".len..];
+        if (std.mem.startsWith(u8, line, "SECRET=")) sec_opt = line["SECRET=".len..];
+    }
+    if (pub_opt) |pk| if (sec_opt) |sk| {
+        if (pk.len == 64 and sk.len == 128) {
+            var kp: crypto.KeyPairHex = undefined;
+            @memcpy(&kp.public_hex, pk);
+            @memcpy(&kp.secret_hex, sk);
+            return kp;
+        }
+    };
+    return null;
+}
+
+pub fn saveKeyPair(
+    gpa: Allocator,
+    io: Io,
+    env_map: *const std.process.Environ.Map,
+    filename: []const u8,
+    kp: crypto.KeyPairHex,
+) !void {
+    const dir = try configDir(gpa, io, env_map);
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, filename });
+    defer gpa.free(path);
+    const data = try std.fmt.allocPrint(gpa, "PUBKEY={s}\nSECRET={s}\n", .{ &kp.public_hex, &kp.secret_hex });
+    defer gpa.free(data);
+    try writeSecretFileAtomic(gpa, io, path, data);
 }
 
 pub fn saveCredentials(
@@ -106,8 +213,10 @@ pub fn saveCredentials(
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \r\n");
             if (std.mem.startsWith(u8, line, "admin=")) {
+                if (cur_admin) |old| gpa.free(old);
                 cur_admin = try gpa.dupe(u8, line["admin=".len..]);
             } else if (std.mem.startsWith(u8, line, "upload=")) {
+                if (cur_upload) |old| gpa.free(old);
                 cur_upload = try gpa.dupe(u8, line["upload=".len..]);
             }
         }
@@ -121,9 +230,7 @@ pub fn saveCredentials(
     if (final_admin.len > 0) try buf.writer.print("admin={s}\n", .{final_admin});
     if (final_upload.len > 0) try buf.writer.print("upload={s}\n", .{final_upload});
 
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.writer.buffered() });
-    // Restrict credentials file permissions to owner-only (0600)
-    _ = std.process.run(gpa, io, .{ .argv = &.{ "chmod", "600", path } }) catch {};
+    try writeSecretFileAtomic(gpa, io, path, buf.writer.buffered());
     return path;
 }
 
@@ -266,10 +373,13 @@ pub fn uploadAndRegister(
     opt: []const u8,
     auth_token: ?[]const u8,
 ) !UploadResult {
+    if (!crypto.isValidTarget(target)) return error.InvalidArtifactTarget;
     const hash_arr = try crypto.blake3FileHex(gpa, io, compiler_path);
     const blake3: []const u8 = &hash_arr;
 
-    const head_path = try std.fmt.allocPrint(gpa, "/api/artifacts/{s}/{s}", .{ target, blake3 });
+    // Tier-aware HEAD: when publishing to `keep`, require an existing object in `keep/`
+    // so an expiring 14-day `try/` object never satisfies a permanent `main` publish.
+    const head_path = try std.fmt.allocPrint(gpa, "/api/artifacts/{s}/{s}?tier={s}", .{ target, blake3, tier });
     defer gpa.free(head_path);
     var head = try client.headInfo(gpa, io, base_url, head_path);
     defer head.deinit(gpa);
@@ -285,7 +395,8 @@ pub fn uploadAndRegister(
     } else {
         const cache_dir = try cacheBinDir(gpa, io, env_map);
         defer gpa.free(cache_dir);
-        const tmp_name = try std.fmt.allocPrint(gpa, ".upload_{s}.tmp", .{blake3[0..16]});
+        const nonce: u64 = @intCast(@max(@as(i96, 0), Io.Clock.real.now(io).nanoseconds));
+        const tmp_name = try std.fmt.allocPrint(gpa, ".upload_{s}_{d}.tmp", .{ blake3[0..16], nonce });
         defer gpa.free(tmp_name);
         const tmp_path = try std.fs.path.join(gpa, &.{ cache_dir, tmp_name });
         defer gpa.free(tmp_path);
@@ -333,6 +444,22 @@ pub fn uploadAndRegister(
             const upload_id = sit.next() orelse return error.ArtifactUploadFailed;
             const r2_key = sit.next() orelse return error.ArtifactUploadFailed;
 
+            var upload_completed = false;
+            defer if (!upload_completed) {
+                if (std.fmt.allocPrint(gpa, "ABORT|{s}|{s}\n", .{ r2_key, upload_id })) |ap| {
+                    defer gpa.free(ap);
+                    if (client.postTextAuth(gpa, io, base_url, "/api/artifacts/upload/abort", ap, auth_token)) |ar| {
+                        var ar_mut = ar;
+                        ar_mut.deinit(gpa);
+                    } else |_| {}
+                } else |_| {}
+            };
+
+            const enc_key = try client.urlEncode(gpa, r2_key);
+            defer gpa.free(enc_key);
+            const enc_uid = try client.urlEncode(gpa, upload_id);
+            defer gpa.free(enc_uid);
+
             const chunk_buf = try gpa.alloc(u8, multipart_chunk_bytes);
             defer gpa.free(chunk_buf);
 
@@ -345,7 +472,10 @@ pub fn uploadAndRegister(
                 const want: usize = @intCast(@min(@as(u64, multipart_chunk_bytes), compressed_bytes - offset));
                 var filled: usize = 0;
                 while (filled < want) {
-                    const n = try comp_file.readStreaming(io, &.{chunk_buf[filled..want]});
+                    const n = comp_file.readStreaming(io, &.{chunk_buf[filled..want]}) catch |err| switch (err) {
+                        error.EndOfStream => break,
+                        else => return err,
+                    };
                     if (n == 0) break;
                     filled += n;
                 }
@@ -354,7 +484,7 @@ pub fn uploadAndRegister(
                 const part_path = try std.fmt.allocPrint(
                     gpa,
                     "/api/artifacts/upload/part?key={s}&uploadId={s}&partNumber={d}",
-                    .{ r2_key, upload_id, part_num },
+                    .{ enc_key, enc_uid, part_num },
                 );
                 defer gpa.free(part_path);
                 var presp = try client.putBytesAuth(gpa, io, base_url, part_path, chunk_buf[0..filled], auth_token);
@@ -387,6 +517,7 @@ pub fn uploadAndRegister(
                 std.debug.print("multipart complete failed ({d}): {s}\n", .{ @intFromEnum(cresp.status), cresp.body });
                 return error.ArtifactUploadFailed;
             }
+            upload_completed = true;
         }
     }
 
@@ -426,6 +557,10 @@ pub fn ensureArtifactByHash(
     expected_blake3: []const u8,
     encoding_hint: []const u8,
 ) !struct { path: []u8, cache_hit: bool } {
+    // Strictly validate hash & target BEFORE constructing any filesystem paths!
+    if (!crypto.isValidHexHash64(expected_blake3)) return error.InvalidArtifactHash;
+    if (!crypto.isValidTarget(target)) return error.InvalidArtifactTarget;
+
     const cache_dir = try cacheBinDir(gpa, io, env_map);
     defer gpa.free(cache_dir);
 
@@ -441,13 +576,14 @@ pub fn ensureArtifactByHash(
         Io.Dir.cwd().deleteFile(io, final_path) catch {};
     } else |_| {}
 
-    const dl_name = try std.fmt.allocPrint(gpa, ".{s}.dl.tmp", .{expected_blake3[0..@min(expected_blake3.len, 16)]});
+    const nonce: u64 = @intCast(@max(@as(i96, 0), Io.Clock.real.now(io).nanoseconds));
+    const dl_name = try std.fmt.allocPrint(gpa, ".{s}_{d}.dl.tmp", .{ expected_blake3[0..16], nonce });
     defer gpa.free(dl_name);
     const dl_path = try std.fs.path.join(gpa, &.{ cache_dir, dl_name });
     defer gpa.free(dl_path);
     defer Io.Dir.cwd().deleteFile(io, dl_path) catch {};
 
-    const bin_name = try std.fmt.allocPrint(gpa, ".{s}.bin.tmp", .{expected_blake3[0..@min(expected_blake3.len, 16)]});
+    const bin_name = try std.fmt.allocPrint(gpa, ".{s}_{d}.bin.tmp", .{ expected_blake3[0..16], nonce });
     defer gpa.free(bin_name);
     const bin_tmp_path = try std.fs.path.join(gpa, &.{ cache_dir, bin_name });
     defer gpa.free(bin_tmp_path);
@@ -488,7 +624,11 @@ pub fn resolveAndFetch(
     target_opt: ?[]const u8,
 ) !ResolvedArtifact {
     const target = target_opt orelse hostTarget();
-    const resolve_path = try std.fmt.allocPrint(gpa, "/api/artifacts/resolve?ref={s}&target={s}", .{ ref, target });
+    const enc_ref = try client.urlEncode(gpa, ref);
+    defer gpa.free(enc_ref);
+    const enc_target = try client.urlEncode(gpa, target);
+    defer gpa.free(enc_target);
+    const resolve_path = try std.fmt.allocPrint(gpa, "/api/artifacts/resolve?ref={s}&target={s}", .{ enc_ref, enc_target });
     defer gpa.free(resolve_path);
 
     var resp = try client.getText(gpa, io, base_url, resolve_path);
@@ -584,7 +724,8 @@ pub fn gcCache(gpa: Allocator, io: Io, env_map: *const std.process.Environ.Map, 
         }
     }.lessThan);
 
-    const budget: u64 = @intFromFloat(@max(0.0, keep_gb) * 1024.0 * 1024.0 * 1024.0);
+    const safe_gb = if (std.math.isFinite(keep_gb) and keep_gb >= 0.0) @min(keep_gb, 1024.0) else return error.InvalidCacheBudget;
+    const budget: u64 = @intFromFloat(safe_gb * 1024.0 * 1024.0 * 1024.0);
     var running: u64 = 0;
     var removed: usize = 0;
     var freed: u64 = 0;

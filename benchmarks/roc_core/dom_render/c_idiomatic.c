@@ -42,6 +42,14 @@ static const char *class_for(uint64_t k) {
     return c[k];
 }
 
+static size_t fmt_u64(char *dst, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0);
+    for (size_t i = 0; i < n; i++) dst[i] = tmp[n - 1 - i];
+    return n;
+}
+
 static Dom *build_dom(unsigned depth, uint64_t *st) {
     uint64_t s1 = (*st) * 6364136223846793005ULL + 1442695040888963407ULL;
     Dom *n = (Dom *)malloc(sizeof(Dom));
@@ -52,7 +60,9 @@ static Dom *build_dom(unsigned depth, uint64_t *st) {
         n->tag = NULL; n->cls = NULL; n->kids = NULL; n->n_kids = 0;
         n->text = (char *)malloc(32);
         if (!n->text) exit(1);
-        snprintf(n->text, 32, "val-%llu", (unsigned long long)((s1 >> 24) % 10000ULL));
+        memcpy(n->text, "val-", 4);
+        size_t len = fmt_u64(n->text + 4, (s1 >> 24) % 10000ULL);
+        n->text[4 + len] = '\0';
         return n;
     }
     n->kind = DOM_ELEM;

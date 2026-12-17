@@ -1,25 +1,40 @@
 Math :: [].{
+	is_finite : F64 -> Bool
+	is_finite = |x| x == x and x > -1.0e300 and x < 1.0e300
+
 	ln : F64 -> F64
 	ln = |x| {
-		if x <= 0.0 {
+		if !(x > 0.0) {
 			-1.0e30
 		} else {
 			bits = x.to_bits()
 			exp_bits = bits.shr_zf_wrap(52).bitwise_and(0x7ff)
-			e_i64 = exp_bits.to_i64_wrap() - 1023
-			mant_bits = bits.bitwise_and(0x000f_ffff_ffff_ffff).bitwise_or(0x3ff0_0000_0000_0000)
-			m = F64.from_bits(mant_bits)
-			t = (m - 1.0) / (m + 1.0)
-			t2 = t * t
-			var $term = t
-			var $sum = t
-			for k in 1.U64..<10 {
-				$term = $term * t2
-				denom = (2 * k + 1).to_f64()
-				$sum = $sum + $term / denom
+			if exp_bits == 0x7ff {
+				700.0
+			} else {
+				# Normalize subnormals (exp_bits == 0) by scaling by 2^52
+				(norm_bits, exp_adj) = if exp_bits == 0 {
+					scaled = x * 4503599627370496.0
+					(scaled.to_bits(), -52.I64)
+				} else {
+					(bits, 0.I64)
+				}
+				n_exp_bits = norm_bits.shr_zf_wrap(52).bitwise_and(0x7ff)
+				e_i64 = n_exp_bits.to_i64_wrap() - 1023 + exp_adj
+				mant_bits = norm_bits.bitwise_and(0x000f_ffff_ffff_ffff).bitwise_or(0x3ff0_0000_0000_0000)
+				m = F64.from_bits(mant_bits)
+				t = (m - 1.0) / (m + 1.0)
+				t2 = t * t
+				var $term = t
+				var $sum = t
+				for k in 1.U64..<10 {
+					$term = $term * t2
+					denom = (2 * k + 1).to_f64()
+					$sum = $sum + $term / denom
+				}
+				ln2 = 0.693147180559945309417
+				2.0 * $sum + e_i64.to_f64() * ln2
 			}
-			ln2 = 0.693147180559945309417
-			2.0 * $sum + e_i64.to_f64() * ln2
 		}
 	}
 
@@ -87,11 +102,12 @@ Math :: [].{
 				}
 				if i == j {
 					diag = get_f64(a, i * n + i) - $sum
-					safe_diag = if diag > 1.0e-10 { diag } else { 1.0e-10 }
+					safe_diag = if !(diag > 1.0e-10) { 1.0e-10 } else { diag }
 					$l = set_f64($l, i * n + j, safe_diag.sqrt())
 				} else {
 					ljj = get_f64($l, j * n + j)
-					val = (get_f64(a, i * n + j) - $sum) / ljj
+					raw_val = (get_f64(a, i * n + j) - $sum) / ljj
+					val = if is_finite(raw_val) { raw_val } else { 0.0 }
 					$l = set_f64($l, i * n + j, val)
 				}
 			}

@@ -25,7 +25,7 @@ build_samples = |n, seed| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	n = 120000.U64 + extra * 4000
+	n = 600000.U64 + extra * 20000
 	samples = build_samples(n, 0x27d4eb2f165667b1.U64.plus_wrap(extra * 997))
 
 	# Query 1: Lazy fused pipeline over List.iter -> keep_if -> map -> with_index -> step_by -> take_first -> fold

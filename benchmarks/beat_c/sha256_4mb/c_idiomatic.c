@@ -23,7 +23,9 @@ int main(int argc, char **argv) {
 
     uint32_t *w = (uint32_t *)calloc(64, sizeof(uint32_t));
     if (!w) return 1;
-    uint64_t blocks = 65536ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t blocks = 65536ULL + (uint64_t)_extra;
     for (uint64_t blk = 0; blk < blocks; blk++) {
         for (size_t i = 0; i < 16; i++) {
             w[i] = (uint32_t)blk * 2654435761u + (uint32_t)i * 40503u;

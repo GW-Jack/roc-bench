@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     if (extra > 23) extra = 23;
     uint64_t n_blocks = 16384ULL;
     uint64_t n_bytes = n_blocks * 16ULL;
-    uint64_t reps = 14ULL + extra;
+    uint64_t reps = 80ULL + extra * 2ULL;
 
     uint8_t *frame_a = gen_frame(n_bytes, 0x123456789abcdef0ULL ^ extra);
     uint8_t *frame_b = gen_frame(n_bytes, 0xfedcba9876543211ULL + extra);

@@ -28,13 +28,33 @@ Scheduler :: [].{
 
 	select_job_with_costs : Estimator, List(F64), List(U64), List(F64), U64, U64, F64, Rng -> (Job, Rng)
 	select_job_with_costs = |est, repo_cost, active_variants, frontier_rel, m, cand_start, residual_weight, rng| {
+		var $elig_repos = List.with_capacity(est.num_repos)
+		for p in 0.U64..<est.num_repos {
+			$elig_repos = $elig_repos.append(p)
+		}
+		var $is_cand = List.with_capacity(est.num_variants)
+		for x in 0.U64..<est.num_variants {
+			$is_cand = $is_cand.append(x >= cand_start)
+		}
+		match select_job_filtered(est, repo_cost, $elig_repos, active_variants, $is_cand, frontier_rel, m, residual_weight, rng) {
+			(Found(j), r1) => (j, r1)
+			(None, r1) => ({ x: 1.U64, x_ref: 0.U64, p: 0.U64 }, r1)
+		}
+	}
+
+	## Hard-filtered variant/repo selector: only evaluates authorized `eligible_repos`
+	## and uses explicit `is_cand` flags (safe for arbitrary interleaved variant IDs).
+	## Returns `None` if no eligible (variant, repo) pair exists.
+	select_job_filtered : Estimator, List(F64), List(U64), List(U64), List(Bool), List(F64), U64, F64, Rng -> ([Found(Job), None], Rng)
+	select_job_filtered = |est, repo_cost, eligible_repos, active_variants, is_cand, frontier_rel, m, residual_weight, rng| {
 		d = est.latent_dim
 		p_cnt = est.num_repos
 		k_cnt = est.num_metrics
 
 		var $best_score = -1.0
-		var $best_x = 1.U64
+		var $best_x = 0.U64
 		var $best_p = 0.U64
+		var $found = False
 
 		for x in active_variants {
 			if x == 0 {
@@ -42,66 +62,76 @@ Scheduler :: [].{
 			} else {
 				q_x = Math.get_f64(frontier_rel, x)
 				cov_off = x * d * d
+				x_is_cand = match is_cand.get(x) {
+					Ok(b) => b
+					Err(_) => False
+				}
 
-				for p in 0.U64..<p_cnt {
-					cost = Math.get_f64(repo_cost, p).max(0.25)
+				for p in eligible_repos {
+					if p < p_cnt {
+						cost = Math.get_f64(repo_cost, p).max(0.25)
 
-					# Exact Sherman-Morrison trace(Delta Sigma_z(x)) across all K metrics observed in one run.
-					# A metric observes one factor, so its loading is that factor's unit vector and
-					# Sigma_z(x) * w is a column of Sigma_z(x). The residual of each (x, p, k) is one
-					# number observed directly, so its variance b falls by b^2 / (s2 + b).
-					var $trace_red = 0.0
-					var $residual_red = 0.0
-					for k in 0.U64..<k_cnt {
-						f = Estimator.machine_factor(est.machine_arch, m, k)
-						s = Math.get_f64(est.sigma_mk, m * k_cnt + k)
-						s2 = (s * s).max(1.0e-6)
-						var $v_norm2 = 0.0
-						for i in 0.U64..<d {
-							vi = Math.get_f64(est.z_cov, cov_off + i * d + f)
-							$v_norm2 = $v_norm2 + vi * vi
+						# Exact Sherman-Morrison trace(Delta Sigma_z(x)) across all K metrics observed in one run.
+						var $trace_red = 0.0
+						var $residual_red = 0.0
+						for k in 0.U64..<k_cnt {
+							f = Estimator.machine_factor(est.machine_arch, m, k)
+							s = Math.get_f64(est.sigma_mk, m * k_cnt + k)
+							s2 = (s * s).max(1.0e-6)
+							var $v_norm2 = 0.0
+							for i in 0.U64..<d {
+								vi = Math.get_f64(est.z_cov, cov_off + i * d + f)
+								$v_norm2 = $v_norm2 + vi * vi
+							}
+							$trace_red = $trace_red + $v_norm2 / (s2 + Math.get_f64(est.z_cov, cov_off + f * d + f))
+							b = Math.get_f64(est.res_var, (x * p_cnt + p) * k_cnt + k)
+							$residual_red = $residual_red + b * b / (s2 + b)
 						}
-						$trace_red = $trace_red + $v_norm2 / (s2 + Math.get_f64(est.z_cov, cov_off + f * d + f))
-						b = Math.get_f64(est.res_var, (x * p_cnt + p) * k_cnt + k)
-						$residual_red = $residual_red + b * b / (s2 + b)
-					}
-					residual_part = if x >= cand_start { residual_weight * $residual_red } else { 0.0 }
+						residual_part = if x_is_cand { residual_weight * $residual_red } else { 0.0 }
 
-					score = q_x * ($trace_red + residual_part) / cost
-					if score > $best_score {
-						$best_score = score
-						$best_x = x
-						$best_p = p
+						score = q_x * ($trace_red + residual_part) / cost
+						if Math.is_finite(score) and score > $best_score {
+							$best_score = score
+							$best_x = x
+							$best_p = p
+							$found = True
+						}
 					}
 				}
 			}
 		}
 
-		# Choose reference anchor: mostly main (0) for clean conditioning, occasionally a nearby frontier variant
-		(u, r1) = Rng.next_f64(rng)
-		x_ref = if u < 0.70 or $best_x >= cand_start {
-			0.U64
+		if !$found {
+			(None, rng)
 		} else {
-			# Nearest other active variant in estimated Z space (helps tighten local boundary differences)
-			var $nearest = 0.U64
-			var $best_d2 = 1.0e30
-			for other in active_variants {
-				if other != $best_x {
-					var $d2 = 0.0
-					for j in 0.U64..<d {
-						diff = Math.get_f64(est.z_mean, $best_x * d + j) - Math.get_f64(est.z_mean, other * d + j)
-						$d2 = $d2 + diff * diff
-					}
-					if $d2 < $best_d2 {
-						$best_d2 = $d2
-						$nearest = other
+			best_is_cand = match is_cand.get($best_x) {
+				Ok(b) => b
+				Err(_) => False
+			}
+			# Choose reference anchor: mostly main (0) for clean conditioning, occasionally a nearby eligible variant
+			(u, r1) = Rng.next_f64(rng)
+			x_ref = if u < 0.70 or best_is_cand {
+				0.U64
+			} else {
+				var $nearest = 0.U64
+				var $best_d2 = 1.0e30
+				for other in active_variants {
+					if other != $best_x {
+						var $d2 = 0.0
+						for j in 0.U64..<d {
+							diff = Math.get_f64(est.z_mean, $best_x * d + j) - Math.get_f64(est.z_mean, other * d + j)
+							$d2 = $d2 + diff * diff
+						}
+						if $d2 < $best_d2 {
+							$best_d2 = $d2
+							$nearest = other
+						}
 					}
 				}
+				$nearest
 			}
-			$nearest
+			(Found({ x: $best_x, x_ref: x_ref, p: $best_p }), r1)
 		}
-
-		({ x: $best_x, x_ref: x_ref, p: $best_p }, r1)
 	}
 
 	## Apply exact rank-1 Sherman-Morrison update to Sigma_z(x), and the matching update to the

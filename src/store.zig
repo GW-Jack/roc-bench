@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const crypto = @import("crypto.zig");
 
 /// Append-only bespoke line-record state store for the roc-bench Coordinator.
 /// Zero JSON: every file is a deterministic pipe-delimited record log.
@@ -192,20 +193,30 @@ pub const Store = struct {
         };
     }
 
+    fn writeAtomic(self: *const Store, io: Io, name: []const u8, data: []const u8) !void {
+        const p = try self.pathFor(name);
+        defer self.gpa.free(p);
+        const ts: u64 = @intCast(@max(@as(i96, 0), Io.Clock.real.now(io).nanoseconds));
+        const tmp = try std.fmt.allocPrint(self.gpa, "{s}.tmp.{d}", .{ p, ts });
+        defer self.gpa.free(tmp);
+        errdefer Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data });
+        try Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), p, io);
+    }
+
     fn appendLine(self: *const Store, io: Io, name: []const u8, line: []const u8) !void {
         const p = try self.pathFor(name);
         defer self.gpa.free(p);
-        const existing = Io.Dir.cwd().readFileAlloc(io, p, self.gpa, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => try self.gpa.alloc(u8, 0),
-            else => return err,
-        };
-        defer self.gpa.free(existing);
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
-        try buf.appendSlice(self.gpa, existing);
-        try buf.appendSlice(self.gpa, line);
-        try buf.append(self.gpa, '\n');
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = buf.items });
+        var file = try Io.Dir.cwd().createFile(io, p, .{ .truncate = false });
+        defer file.close(io);
+        const st = try file.stat(io);
+        const with_nl = try std.fmt.allocPrint(self.gpa, "{s}\n", .{line});
+        defer self.gpa.free(with_nl);
+        try file.writePositionalAll(io, with_nl, st.size);
+    }
+
+    fn requireSafeField(s: []const u8) !void {
+        if (!crypto.isSafeWireField(s)) return error.InvalidWireField;
     }
 
     fn loadAll(self: *Store, io: Io) !void {
@@ -217,12 +228,13 @@ pub const Store = struct {
                     const id = it.next() orelse "beat-idiomatic-c";
                     const title = it.next() orelse "Beat Idiomatic C Across the Board";
                     const ratio_s = it.next() orelse "1.0";
+                    const ratio = std.fmt.parseFloat(f64, ratio_s) catch return error.CorruptStoreLog;
                     self.gpa.free(self.milestone.id);
                     self.gpa.free(self.milestone.title);
                     self.milestone = .{
                         .id = try self.gpa.dupe(u8, id),
                         .title = try self.gpa.dupe(u8, title),
-                        .target_ratio = std.fmt.parseFloat(f64, ratio_s) catch 1.0,
+                        .target_ratio = ratio,
                     };
                 }
             }
@@ -234,16 +246,18 @@ pub const Store = struct {
                 const line = std.mem.trim(u8, raw, " \r\n");
                 if (line.len == 0) continue;
                 var p = std.mem.splitScalar(u8, line, '|');
-                _ = p.next(); // VARIANT
-                const id = std.fmt.parseInt(u64, p.next() orelse continue, 10) catch continue;
+                const tag = p.next() orelse return error.CorruptStoreLog;
+                if (!std.mem.eql(u8, tag, "VARIANT")) return error.CorruptStoreLog;
+                const id = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog;
+                if (id != self.variants.items.len) return error.CorruptStoreLog;
                 try self.variants.append(self.gpa, .{
                     .id = id,
-                    .name = try self.gpa.dupe(u8, p.next() orelse "v"),
-                    .kind = try self.gpa.dupe(u8, p.next() orelse "pr"),
-                    .trust = try self.gpa.dupe(u8, p.next() orelse "tier2"),
-                    .parents = try self.gpa.dupe(u8, p.next() orelse "-"),
-                    .author = try self.gpa.dupe(u8, p.next() orelse "unknown"),
-                    .compiler_path = try self.gpa.dupe(u8, p.next() orelse ""),
+                    .name = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .kind = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .trust = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .parents = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .author = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .compiler_path = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
                     .binary_blake3 = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .maintainer_sig = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .scope = try self.gpa.dupe(u8, p.next() orelse "auto"),
@@ -259,14 +273,16 @@ pub const Store = struct {
                 const line = std.mem.trim(u8, raw, " \r\n");
                 if (line.len == 0) continue;
                 var p = std.mem.splitScalar(u8, line, '|');
-                _ = p.next(); // REPO
-                const id = std.fmt.parseInt(u64, p.next() orelse continue, 10) catch continue;
+                const tag = p.next() orelse return error.CorruptStoreLog;
+                if (!std.mem.eql(u8, tag, "REPO")) return error.CorruptStoreLog;
+                const id = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog;
+                if (id != self.repos.items.len) return error.CorruptStoreLog;
                 try self.repos.append(self.gpa, .{
                     .id = id,
-                    .name = try self.gpa.dupe(u8, p.next() orelse "repo"),
-                    .archetype = try self.gpa.dupe(u8, p.next() orelse "general"),
-                    .vis = try self.gpa.dupe(u8, p.next() orelse "public"),
-                    .cost = std.fmt.parseFloat(f64, p.next() orelse "1.0") catch 1.0,
+                    .name = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .archetype = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .vis = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .cost = std.fmt.parseFloat(f64, p.next() orelse return error.CorruptStoreLog) catch return error.CorruptStoreLog,
                     .has_c = std.mem.eql(u8, p.next() orelse "0", "1"),
                     .owner_worker = try self.gpa.dupe(u8, p.next() orelse ""),
                     .source_path = try self.gpa.dupe(u8, p.next() orelse ""),
@@ -280,13 +296,15 @@ pub const Store = struct {
                 const line = std.mem.trim(u8, raw, " \r\n");
                 if (line.len == 0) continue;
                 var p = std.mem.splitScalar(u8, line, '|');
-                _ = p.next(); // WORKER
-                const id = std.fmt.parseInt(u64, p.next() orelse continue, 10) catch continue;
+                const tag = p.next() orelse return error.CorruptStoreLog;
+                if (!std.mem.eql(u8, tag, "WORKER")) return error.CorruptStoreLog;
+                const id = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog;
+                if (id != self.workers.items.len) return error.CorruptStoreLog;
                 try self.workers.append(self.gpa, .{
                     .id = id,
-                    .name = try self.gpa.dupe(u8, p.next() orelse "worker"),
-                    .arch = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
-                    .trust = try self.gpa.dupe(u8, p.next() orelse "public-signed"),
+                    .name = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
+                    .arch = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog,
+                    .trust = try self.gpa.dupe(u8, p.next() orelse return error.CorruptStoreLog),
                     .owner = try self.gpa.dupe(u8, p.next() orelse ""),
                     .pubkey_hex = try self.gpa.dupe(u8, p.next() orelse "-"),
                 });
@@ -299,17 +317,18 @@ pub const Store = struct {
                 const line = std.mem.trim(u8, raw, " \r\n");
                 if (line.len == 0) continue;
                 var p = std.mem.splitScalar(u8, line, '|');
-                _ = p.next(); // OBS
+                const tag = p.next() orelse return error.CorruptStoreLog;
+                if (!std.mem.eql(u8, tag, "OBS")) return error.CorruptStoreLog;
                 try self.observations.append(self.gpa, .{
-                    .ts = std.fmt.parseInt(i64, p.next() orelse "0", 10) catch 0,
-                    .x = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
-                    .x_ref = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
-                    .p = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
-                    .m = std.fmt.parseInt(u64, p.next() orelse "0", 10) catch 0,
-                    .y_fe = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
-                    .y_cg = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
-                    .y_rt = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
-                    .y_rss = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
+                    .ts = std.fmt.parseInt(i64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog,
+                    .x = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog,
+                    .x_ref = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog,
+                    .p = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog,
+                    .m = std.fmt.parseInt(u64, p.next() orelse return error.CorruptStoreLog, 10) catch return error.CorruptStoreLog,
+                    .y_fe = std.fmt.parseFloat(f64, p.next() orelse return error.CorruptStoreLog) catch return error.CorruptStoreLog,
+                    .y_cg = std.fmt.parseFloat(f64, p.next() orelse return error.CorruptStoreLog) catch return error.CorruptStoreLog,
+                    .y_rt = std.fmt.parseFloat(f64, p.next() orelse return error.CorruptStoreLog) catch return error.CorruptStoreLog,
+                    .y_rss = std.fmt.parseFloat(f64, p.next() orelse return error.CorruptStoreLog) catch return error.CorruptStoreLog,
                     .is_c_ref = std.mem.eql(u8, p.next() orelse "0", "1"),
                     .stdout_blake3 = try self.gpa.dupe(u8, p.next() orelse "-"),
                     .y_text = std.fmt.parseFloat(f64, p.next() orelse "0.0") catch 0.0,
@@ -346,7 +365,8 @@ pub const Store = struct {
                 const line = std.mem.trim(u8, raw, " \r\n");
                 if (line.len == 0) continue;
                 var p = std.mem.splitScalar(u8, line, '|');
-                _ = p.next(); // EVENT
+                const tag = p.next() orelse return error.CorruptStoreLog;
+                if (!std.mem.eql(u8, tag, "EVENT")) return error.CorruptStoreLog;
                 try self.events.append(self.gpa, .{
                     .ts = std.fmt.parseInt(i64, p.next() orelse "0", 10) catch 0,
                     .kind = try self.gpa.dupe(u8, p.next() orelse "INFO"),
@@ -357,18 +377,22 @@ pub const Store = struct {
     }
 
     pub fn setMilestone(self: *Store, io: Io, id: []const u8, title: []const u8, target_ratio: f64) !void {
+        try requireSafeField(id);
+        try requireSafeField(title);
+        if (!std.math.isFinite(target_ratio) or target_ratio <= 0.0) return error.InvalidMilestoneRatio;
+        const line = try std.fmt.allocPrint(self.gpa, "MILESTONE|{s}|{s}|{d:.3}\n", .{ id, title, target_ratio });
+        defer self.gpa.free(line);
+        try self.writeAtomic(io, "milestone.txt", line);
+        const new_id = try self.gpa.dupe(u8, id);
+        errdefer self.gpa.free(new_id);
+        const new_title = try self.gpa.dupe(u8, title);
         self.gpa.free(self.milestone.id);
         self.gpa.free(self.milestone.title);
         self.milestone = .{
-            .id = try self.gpa.dupe(u8, id),
-            .title = try self.gpa.dupe(u8, title),
+            .id = new_id,
+            .title = new_title,
             .target_ratio = target_ratio,
         };
-        const p = try self.pathFor("milestone.txt");
-        defer self.gpa.free(p);
-        const line = try std.fmt.allocPrint(self.gpa, "MILESTONE|{s}|{s}|{d:.3}\n", .{ id, title, target_ratio });
-        defer self.gpa.free(line);
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = line });
     }
 
     pub fn addVariant(
@@ -385,7 +409,26 @@ pub const Store = struct {
         scope: []const u8,
         opt: []const u8,
     ) !u64 {
+        try requireSafeField(name);
+        try requireSafeField(kind);
+        try requireSafeField(trust);
+        try requireSafeField(parents);
+        try requireSafeField(author);
+        try requireSafeField(compiler_path);
+        try requireSafeField(binary_blake3);
+        try requireSafeField(maintainer_sig);
+        try requireSafeField(scope);
+        try requireSafeField(opt);
+
         const id: u64 = self.variants.items.len;
+        const line = try std.fmt.allocPrint(
+            self.gpa,
+            "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
+            .{ id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope, opt },
+        );
+        defer self.gpa.free(line);
+        try self.appendLine(io, "variants.log", line);
+
         try self.variants.append(self.gpa, .{
             .id = id,
             .name = try self.gpa.dupe(u8, name),
@@ -399,38 +442,36 @@ pub const Store = struct {
             .scope = try self.gpa.dupe(u8, scope),
             .opt = try self.gpa.dupe(u8, opt),
         });
-        const line = try std.fmt.allocPrint(
-            self.gpa,
-            "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}",
-            .{ id, name, kind, trust, parents, author, compiler_path, binary_blake3, maintainer_sig, scope, opt },
-        );
-        defer self.gpa.free(line);
-        try self.appendLine(io, "variants.log", line);
         return id;
     }
 
     pub fn approveVariant(self: *Store, io: Io, id: u64, sig: []const u8) !bool {
+        try requireSafeField(sig);
         if (id >= self.variants.items.len) return false;
-        self.gpa.free(self.variants.items[id].trust);
-        self.variants.items[id].trust = try self.gpa.dupe(u8, "tier2");
-        self.gpa.free(self.variants.items[id].maintainer_sig);
-        self.variants.items[id].maintainer_sig = try self.gpa.dupe(u8, sig);
+        const new_trust = try self.gpa.dupe(u8, "tier2");
+        errdefer self.gpa.free(new_trust);
+        const new_sig = try self.gpa.dupe(u8, sig);
+        errdefer self.gpa.free(new_sig);
 
-        // Rewrite variants.log cleanly
-        const p = try self.pathFor("variants.log");
-        defer self.gpa.free(p);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.gpa);
-        for (self.variants.items) |v| {
+        for (self.variants.items, 0..) |v, idx| {
+            const t_str = if (idx == id) new_trust else v.trust;
+            const s_str = if (idx == id) new_sig else v.maintainer_sig;
             const line = try std.fmt.allocPrint(
                 self.gpa,
                 "VARIANT|{d}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}|{s}\n",
-                .{ v.id, v.name, v.kind, v.trust, v.parents, v.author, v.compiler_path, v.binary_blake3, v.maintainer_sig, v.scope, v.opt },
+                .{ v.id, v.name, v.kind, t_str, v.parents, v.author, v.compiler_path, v.binary_blake3, s_str, v.scope, v.opt },
             );
             defer self.gpa.free(line);
             try buf.appendSlice(self.gpa, line);
         }
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = buf.items });
+        try self.writeAtomic(io, "variants.log", buf.items);
+
+        self.gpa.free(self.variants.items[id].trust);
+        self.variants.items[id].trust = new_trust;
+        self.gpa.free(self.variants.items[id].maintainer_sig);
+        self.variants.items[id].maintainer_sig = new_sig;
         return true;
     }
 
@@ -445,10 +486,23 @@ pub const Store = struct {
         owner_worker: []const u8,
         source_path: []const u8,
     ) !u64 {
+        try requireSafeField(name);
+        try requireSafeField(archetype);
+        try requireSafeField(vis);
+        try requireSafeField(owner_worker);
+        try requireSafeField(source_path);
         for (self.repos.items) |r| {
             if (std.mem.eql(u8, r.name, name)) return r.id;
         }
         const id: u64 = self.repos.items.len;
+        const line = try std.fmt.allocPrint(
+            self.gpa,
+            "REPO|{d}|{s}|{s}|{s}|{d:.3}|{d}|{s}|{s}",
+            .{ id, name, archetype, vis, cost, @as(u8, if (has_c) 1 else 0), owner_worker, source_path },
+        );
+        defer self.gpa.free(line);
+        try self.appendLine(io, "repos.log", line);
+
         try self.repos.append(self.gpa, .{
             .id = id,
             .name = try self.gpa.dupe(u8, name),
@@ -459,13 +513,6 @@ pub const Store = struct {
             .owner_worker = try self.gpa.dupe(u8, owner_worker),
             .source_path = try self.gpa.dupe(u8, source_path),
         });
-        const line = try std.fmt.allocPrint(
-            self.gpa,
-            "REPO|{d}|{s}|{s}|{s}|{d:.3}|{d}|{s}|{s}",
-            .{ id, name, archetype, vis, cost, @as(u8, if (has_c) 1 else 0), owner_worker, source_path },
-        );
-        defer self.gpa.free(line);
-        try self.appendLine(io, "repos.log", line);
         return id;
     }
 
@@ -478,10 +525,22 @@ pub const Store = struct {
         owner: []const u8,
         pubkey_hex: []const u8,
     ) !u64 {
+        try requireSafeField(name);
+        try requireSafeField(trust);
+        try requireSafeField(owner);
+        try requireSafeField(pubkey_hex);
         for (self.workers.items) |w| {
             if (std.mem.eql(u8, w.name, name)) return w.id;
         }
         const id: u64 = self.workers.items.len;
+        const line = try std.fmt.allocPrint(
+            self.gpa,
+            "WORKER|{d}|{s}|{d}|{s}|{s}|{s}",
+            .{ id, name, arch, trust, owner, pubkey_hex },
+        );
+        defer self.gpa.free(line);
+        try self.appendLine(io, "workers.log", line);
+
         try self.workers.append(self.gpa, .{
             .id = id,
             .name = try self.gpa.dupe(u8, name),
@@ -490,20 +549,11 @@ pub const Store = struct {
             .owner = try self.gpa.dupe(u8, owner),
             .pubkey_hex = try self.gpa.dupe(u8, pubkey_hex),
         });
-        const line = try std.fmt.allocPrint(
-            self.gpa,
-            "WORKER|{d}|{s}|{d}|{s}|{s}|{s}",
-            .{ id, name, arch, trust, owner, pubkey_hex },
-        );
-        defer self.gpa.free(line);
-        try self.appendLine(io, "workers.log", line);
         return id;
     }
 
     pub fn addObservation(self: *Store, io: Io, obs: Observation) !void {
-        var copy = obs;
-        copy.stdout_blake3 = try self.gpa.dupe(u8, obs.stdout_blake3);
-        try self.observations.append(self.gpa, copy);
+        try requireSafeField(obs.stdout_blake3);
         const line = try std.fmt.allocPrint(
             self.gpa,
             "OBS|{d}|{d}|{d}|{d}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d}|{s}|{d:.6}|{d}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.6}|{d:.3}|{d}|{d:.3}|{d}|{d}|{d}|{d}|{d}|{d}|{d}|{d}",
@@ -526,18 +576,25 @@ pub const Store = struct {
         const full = try std.fmt.allocPrint(self.gpa, "{s}|{d:.6}|{d:.6}|{d:.6}|{d:.6}", .{ line, obs.se_fe, obs.se_cg, obs.se_rt, obs.se_rss });
         defer self.gpa.free(full);
         try self.appendLine(io, "observations.log", full);
+
+        var copy = obs;
+        copy.stdout_blake3 = try self.gpa.dupe(u8, obs.stdout_blake3);
+        try self.observations.append(self.gpa, copy);
     }
 
     pub fn addEvent(self: *Store, io: Io, kind: []const u8, msg: []const u8) !void {
+        try requireSafeField(kind);
+        try requireSafeField(msg);
         const ts: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+        const line = try std.fmt.allocPrint(self.gpa, "EVENT|{d}|{s}|{s}", .{ ts, kind, msg });
+        defer self.gpa.free(line);
+        try self.appendLine(io, "events.log", line);
+
         try self.events.append(self.gpa, .{
             .ts = ts,
             .kind = try self.gpa.dupe(u8, kind),
             .msg = try self.gpa.dupe(u8, msg),
         });
-        const line = try std.fmt.allocPrint(self.gpa, "EVENT|{d}|{s}|{s}", .{ ts, kind, msg });
-        defer self.gpa.free(line);
-        try self.appendLine(io, "events.log", line);
     }
 
     pub fn pruneExpiredLeases(self: *Store, io: Io) void {

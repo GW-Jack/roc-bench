@@ -9,7 +9,7 @@ build_stream : U64 -> List(U8)
 build_stream = |lines| {
 	esc = "\u(001b)"
 	var $s = Str.with_capacity(lines * 96)
-	$s = Str.concat($s, "${esc}]0;termigan-bench\u(0007)")
+	$s = Str.concat($s, "${esc}]0;termigan-bench-${lines.to_str()}\u(0007)")
 	var $i = 0.U64
 	while $i < lines {
 		c = (($i * 19) % 216) + 16
@@ -29,6 +29,15 @@ build_stream = |lines| {
 	Str.to_utf8($s)
 }
 
+hash_bytes : List(U8), U64 -> U64
+hash_bytes = |bs, init| {
+	var $h = init
+	for b in bs {
+		$h = ($h.bitwise_xor(b.to_u64())).times_wrap(1099511628211)
+	}
+	$h
+}
+
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
@@ -39,6 +48,8 @@ run! = |input| {
 
 	sb = $term.scrollback_len()
 	ev = $term.evicted_count().to_u64()
-	gl = $term.grid_len()
-	"termigan=${sb.to_str()}:${ev.to_str()}:${gl.to_str()}"
+	screen = $term.extract_text({ start_row: 0, start_col: 0, end_row: 39, end_col: 119 })
+	title = $term.title_bytes()
+	chk = hash_bytes(title, hash_bytes(screen, 1469598103934665603))
+	"termigan=${sb.to_str()}:${ev.to_str()}:${List.len(screen).to_str()}:${chk.to_str()}"
 }

@@ -22,7 +22,9 @@ static uint64_t run_sieve(uint8_t * restrict is_prime, size_t limit) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t limit = 2000000ULL + (size_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    size_t limit = 2000000ULL + (size_t)_extra;
     uint8_t *is_prime = (uint8_t *)malloc(limit + 1);
     if (!is_prime) return 1;
     uint64_t grand = 0;

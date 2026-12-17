@@ -116,9 +116,9 @@ run_qgemv_i8 = |dim, iters, seed| {
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	samples = 393216.U64 + extra * 8192
+	samples = 1572864.U64 + extra * 32768
 	dim = 384.U64
-	iters = 108.U64 + extra * 4
+	iters = 432.U64 + extra * 16
 
 	(energy, crc) = run_biquad_i16(samples, 0x1122334455667789.U64.plus_wrap(extra * 101))
 	qsum = run_qgemv_i8(dim, iters, 0x9988776655443321.U64.plus_wrap(extra * 211))

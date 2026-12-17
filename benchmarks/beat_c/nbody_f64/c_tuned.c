@@ -60,7 +60,9 @@ int main(int argc, char **argv) {
     vy[0] = -py / solar_mass;
     vz[0] = -pz / solar_mass;
 
-    uint64_t steps = 1000000ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t steps = 1000000ULL + (uint64_t)_extra;
     advance_nbody(x, y, z, vx, vy, vz, mass, steps);
 
     double e = 0.0;

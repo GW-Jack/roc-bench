@@ -16,11 +16,13 @@ fn waitForAck(io: Io, stdout_file: Io.File) !void {
     var buf: [64]u8 = undefined;
     var filled: usize = 0;
     while (filled < buf.len) {
-        const n = try stdout_file.readStreaming(io, &.{buf[filled..filled + 1]});
+        const n = try stdout_file.readStreaming(io, &.{buf[filled .. filled + 1]});
         if (n == 0) return error.UnexpectedEof;
         filled += n;
         if (buf[filled - 1] == '\n') break;
     }
+    const line = std.mem.trimEnd(u8, buf[0..filled], "\r\n");
+    if (!std.mem.eql(u8, line, "__ACK__")) return error.UnexpectedEngineAck;
 }
 
 /// Invoke the compiled pure-Roc `engine.roc` binary, streaming serialized records in
@@ -85,12 +87,23 @@ pub fn runEngine(
         else => return err,
     }
     try multi.checkAnyError();
-    _ = try child.wait(io);
+    const term = try child.wait(io);
 
     const raw_stdout = try multi.toOwnedSlice(0);
     defer gpa.free(raw_stdout);
     const raw_stderr = try multi.toOwnedSlice(1);
     defer gpa.free(raw_stderr);
+
+    switch (term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("engine exited with code {d}:\n{s}\n", .{ code, raw_stderr });
+            return error.EngineProcessFailed;
+        },
+        else => {
+            std.debug.print("engine terminated abnormally:\n{s}\n", .{raw_stderr});
+            return error.EngineProcessFailed;
+        },
+    }
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);

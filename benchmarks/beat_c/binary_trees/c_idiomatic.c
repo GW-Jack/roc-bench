@@ -32,7 +32,8 @@ static void free_tree(Node *t) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    uint64_t extra = (uint64_t)(argc - 1);
+    uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (extra > 23) extra = 23;
     Node *long_lived = make_tree(15, 1 + extra);
     uint64_t total = 0;
     for (uint64_t depth = 4; depth <= 14; depth++) {

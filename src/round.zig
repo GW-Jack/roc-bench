@@ -143,15 +143,16 @@ fn pct(buf: []u8, y: f64) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{d:.1}%", .{ sign, shown }) catch "?";
 }
 
-/// A log ratio with the half-width of its 95% interval, e.g. `-3.1% ±2.7%`,
-/// from the widened standard error of its mean. A standard error of zero
-/// means one pair was measured, which says nothing about spread, so no
-/// interval is shown.
+/// A log ratio with the half-width of its 95% interval on the linear percentage scale,
+/// using exact `exp(y ± h)` half-width (`0.5 * (exp(y+h) - exp(y-h)) * 100`) instead of
+/// small-angle `h * 100`. A standard error of zero means one pair was measured.
 fn pctErr(buf: []u8, y: f64, se: f64) []const u8 {
     var inner: [16]u8 = undefined;
     const value = pct(&inner, y);
     if (se <= 0.0) return std.fmt.bufPrint(buf, "{s}", .{value}) catch "?";
-    return std.fmt.bufPrint(buf, "{s} ±{d:.1}%", .{ value, runner.normal_975 * se * 100.0 }) catch "?";
+    const h = runner.normal_975 * se;
+    const half_pct = 0.5 * (@exp(y + h) - @exp(y - h)) * 100.0;
+    return std.fmt.bufPrint(buf, "{s} ±{d:.1}%", .{ value, half_pct }) catch "?";
 }
 
 const Totals = struct {
@@ -159,6 +160,9 @@ const Totals = struct {
     failed: u64 = 0,
     miscompiled: u64 = 0,
     same_code: u64 = 0,
+    checked: u64 = 0,
+    sum_check: f64 = 0.0,
+    var_check: f64 = 0.0,
     /// Sums over the benchmarks that are built to an executable: log ratios,
     /// and the squared (widened) standard errors that go with them.
     built: u64 = 0,
@@ -209,9 +213,14 @@ fn reportRow(gpa: Allocator, io: Io, m: manifest_mod.Manifest, pr: runner.PairRe
     if (!is_app) {
         // `roc test` and `roc check` benchmarks time the whole command.
         const is_test = std.mem.eql(u8, m.mode, "test");
+        const y_cmd = if (is_test) pr.y_rt else pr.y_fe;
+        const se_cmd = if (is_test) pr.se_rt else pr.se_fe;
+        totals.checked += 1;
+        totals.sum_check += y_cmd;
+        totals.var_check += se_cmd * se_cmd;
         try outFmt(gpa, io, "{s:<22} {s:<5} command {d:>8.1} -> {d:>8.1} ms  {s}\n", .{
-            m.name,                                                                          m.mode, pr.base_runtime_ms, pr.cand_runtime_ms,
-            if (is_test) pctErr(&b1, pr.y_rt, pr.se_rt) else pctErr(&b1, pr.y_fe, pr.se_fe),
+            m.name, m.mode, pr.base_runtime_ms, pr.cand_runtime_ms,
+            pctErr(&b1, y_cmd, se_cmd),
         });
         return;
     }
@@ -302,6 +311,11 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
         };
         defer m.deinit(gpa);
 
+        if (!crypto.isSafePathComponent(m.name)) {
+            try outFmt(gpa, io, "{s:<22} FAIL: unsafe benchmark name in roc-bench.roc\n", .{dir});
+            totals.failed += 1;
+            continue;
+        }
         const p = try store.addRepo(io, m.name, m.archetype, "public", 1.0, m.c_baseline != null, "", dir);
         const scratch = try std.fs.path.join(gpa, &.{ scratch_root, m.name });
         defer gpa.free(scratch);
@@ -387,6 +401,12 @@ pub fn run(gpa: Allocator, io: Io, o: Options) !u8 {
         }
         if (apart > 0) out(io, "\n          These are in the geomeans above and set aside in the engine's typical change below.\n");
         out(io, "          ± is the 95% interval over the pairs. Instruction counts repeat almost exactly; a time that moves while they do not is noise.\n");
+    }
+    if (totals.checked > 0) {
+        const cn: f64 = @floatFromInt(totals.checked);
+        try outFmt(gpa, io, "CHECK/TEST: geomean {s} wall over {d} command benchmark(s)\n", .{
+            pctErr(&b1, totals.sum_check / cn, @sqrt(totals.var_check) / cn), totals.checked,
+        });
     }
     out(io, "\n");
 
@@ -478,6 +498,6 @@ test "pct shows a signed percentage and no negative zero" {
     try testing.expectEqualStrings("+10.0%", pct(&buf, @log(1.1)));
     try testing.expectEqualStrings("-50.0%", pct(&buf, @log(0.5)));
     try testing.expectEqualStrings("0.0%", pct(&buf, -0.0001));
-    try testing.expectEqualStrings("+10.0% ±4.9%", pctErr(&buf, @log(1.1), 0.025));
+    try testing.expectEqualStrings("+10.0% ±5.4%", pctErr(&buf, @log(1.1), 0.025));
     try testing.expectEqualStrings("+10.0%", pctErr(&buf, @log(1.1), 0.0));
 }

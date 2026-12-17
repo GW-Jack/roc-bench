@@ -12,9 +12,9 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const size_t samples = 393216 + (size_t)extra * 8192;
+    const size_t samples = 1572864 + (size_t)extra * 32768;
     const size_t dim = 384;
-    const uint64_t iters = 108ULL + extra * 4ULL;
+    const uint64_t iters = 432ULL + extra * 16ULL;
 
     // Stage 1: I16 biquad filter
     int16_t *pcm = (int16_t *)malloc(samples * sizeof(int16_t));

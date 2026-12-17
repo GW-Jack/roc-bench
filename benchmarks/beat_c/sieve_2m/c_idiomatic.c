@@ -5,7 +5,9 @@
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t limit = 2000000ULL + (size_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    size_t limit = 2000000ULL + (size_t)_extra;
     uint64_t grand = 0;
     for (int rep = 0; rep < 8; rep++) {
         uint8_t *is_prime = (uint8_t *)malloc(limit + 1);

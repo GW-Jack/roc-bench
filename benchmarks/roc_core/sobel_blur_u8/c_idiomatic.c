@@ -9,7 +9,7 @@ int main(int argc, char **argv) {
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
     const size_t w = 1024;
-    const size_t h = 1024 + (size_t)extra * 16;
+    const size_t h = 4096 + (size_t)extra * 64;
     const size_t total = w * h;
 
     uint8_t *img = (uint8_t *)malloc(total);

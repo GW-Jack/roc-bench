@@ -87,7 +87,9 @@ int main(int argc, char **argv) {
     const i128 deposit = (i128)12345000000000000000ULL;
     const i128 two = (i128)2 * DEC_SCALE;
 
-    uint64_t iters = 400000ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t iters = 400000ULL + (uint64_t)_extra;
     for (uint64_t i = 0; i < iters; i++) {
         i128 grown = dec_mul_pos(balance, rate) + deposit;
         i128 fee = dec_mul_pos(grown, fee_rate);

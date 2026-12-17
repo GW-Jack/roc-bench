@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t epochs = 16ULL + extra;
+    const uint64_t epochs = 100ULL + extra * 4ULL;
 
     float *w1 = (float *)malloc(64 * 64 * sizeof(float));
     float *v1 = (float *)calloc(64 * 64, sizeof(float));

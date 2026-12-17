@@ -56,34 +56,40 @@ run! = |input| {
 		$enc_bytes = $enc_bytes + List.len(bytes)
 		parsed : Try(Envelope, [InvalidCbor(U64), MissingRequiredField(Str)])
 		parsed = Cbor.parse(bytes)
-		match parsed {
-			Ok(out) => {
-				$dec_events = $dec_events + List.len(out.events)
-				for e in out.events {
-					$seq_sum = $seq_sum.plus_wrap(e.seq)
-				}
-			}
-			Err(_) => {}
+		out = match parsed {
+			Ok(o) => o
+			Err(_) => crash "Cbor.parse failed"
+		}
+		$dec_events = $dec_events + List.len(out.events)
+		for e in out.events {
+			$seq_sum = $seq_sum.plus_wrap(e.seq)
 		}
 		$rep = $rep + 1
 	}
 
-	# Also exercise streaming writer
-	match Cbor.StreamWriter.new({}).open_array(Indefinite) {
-		Ok(opened) => {
-			var $w = opened.writer
-			$stream_bytes = $stream_bytes + List.len(opened.bytes)
-			for ev in env.events {
-				match $w.item(ev) {
-					Ok(step) => {
-						$stream_bytes = $stream_bytes + List.len(step.bytes)
-						$w = step.writer
-					}
-					Err(_) => {}
-				}
-			}
+	# Exercise streaming writer including close() and finish()
+	opened = match Cbor.StreamWriter.new({}).open_array(Indefinite) {
+		Ok(o) => o
+		Err(_) => crash "StreamWriter.open_array failed"
+	}
+	var $w = opened.writer
+	$stream_bytes = $stream_bytes + List.len(opened.bytes)
+	for ev in env.events {
+		step = match $w.item(ev) {
+			Ok(s) => s
+			Err(_) => crash "StreamWriter.item failed"
 		}
-		Err(_) => {}
+		$stream_bytes = $stream_bytes + List.len(step.bytes)
+		$w = step.writer
+	}
+	closed = match $w.close() {
+		Ok(c) => c
+		Err(_) => crash "StreamWriter.close failed"
+	}
+	$stream_bytes = $stream_bytes + List.len(closed.bytes)
+	match closed.writer.finish() {
+		Ok(_) => {}
+		Err(_) => crash "StreamWriter.finish failed"
 	}
 
 	"roc_cbor=${$enc_bytes.to_str()}:${$dec_events.to_str()}:${$seq_sum.to_str()}:${$stream_bytes.to_str()}"

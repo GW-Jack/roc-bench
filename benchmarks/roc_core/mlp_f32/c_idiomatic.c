@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const size_t batch = 1024 + (size_t)extra * 32;
+    const size_t batch = 4096 + (size_t)extra * 128;
     const size_t d0 = 64, d1 = 128, d2 = 64, d3 = 16;
 
     float *w1 = (float *)malloc(d1 * d0 * sizeof(float));

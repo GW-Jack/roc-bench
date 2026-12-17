@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const size_t n = 300000 + (size_t)extra * 4000;
+    const size_t n = 1500000 + (size_t)extra * 20000;
 
     uint8_t *src = (uint8_t *)malloc(n);
     if (!src) return 1;

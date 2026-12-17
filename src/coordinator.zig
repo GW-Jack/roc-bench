@@ -5,6 +5,21 @@ const Allocator = std.mem.Allocator;
 const store_mod = @import("store.zig");
 const engine_bridge = @import("engine_bridge.zig");
 const runner = @import("runner.zig");
+const crypto = @import("crypto.zig");
+
+fn escapeJsTemplateLiteral(gpa: Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (input) |c| {
+        switch (c) {
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            '`' => try out.appendSlice(gpa, "\\`"),
+            '$' => try out.appendSlice(gpa, "\\$"),
+            else => try out.append(gpa, c),
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 pub const CoordinatorConfig = struct {
     host: []const u8 = "127.0.0.1",
@@ -114,7 +129,9 @@ fn handleRequest(
     if (method == .GET and std.mem.eql(u8, target, "/snapshot_data.js")) {
         var er = try engine_bridge.runEngine(gpa, io, cfg.engine_bin, store, "export-snapshot", "", "");
         defer er.deinit(gpa);
-        const js = try std.fmt.allocPrint(gpa, "window.ROC_BENCH_SNAPSHOT = `\n{s}`;\n", .{er.output});
+        const escaped = try escapeJsTemplateLiteral(gpa, er.output);
+        defer gpa.free(escaped);
+        const js = try std.fmt.allocPrint(gpa, "window.ROC_BENCH_SNAPSHOT = `\n{s}`;\n", .{escaped});
         defer gpa.free(js);
         try respondText(req, .ok, js, "application/javascript; charset=utf-8", null);
         return;
@@ -153,16 +170,24 @@ fn handleRequest(
             _ = it.next(); // VARIANT
             const name = it.next() orelse "unnamed";
             const kind = it.next() orelse "try";
-            const trust = it.next() orelse "tier1";
+            _ = it.next(); // caller-supplied trust is ignored; all newly registered variants start as tier1
+            const trust: []const u8 = "tier1";
             const parents = it.next() orelse "-";
             const author = it.next() orelse "unknown";
             const compiler_path = it.next() orelse cfg.default_roc_bin;
             const blake3 = it.next() orelse "-";
-            const sig = it.next() orelse "-";
+            _ = it.next(); // maintainer_sig only set via /api/variants/approve
+            const sig: []const u8 = "-";
             const scope = it.next() orelse "auto";
             const opt = it.next() orelse runner.default_opt;
             if (!runner.isOptLevel(opt)) {
                 try respondText(req, .bad_request, "ERR|unknown_opt_level\n", "text/plain; charset=utf-8", 1);
+                return;
+            }
+            if (!crypto.isSafeWireField(name) or !crypto.isSafeWireField(kind) or !crypto.isSafeWireField(parents) or
+                !crypto.isSafeWireField(author) or !crypto.isSafeWireField(compiler_path) or !crypto.isSafeWireField(blake3) or !crypto.isSafeWireField(scope))
+            {
+                try respondText(req, .bad_request, "ERR|invalid_field\n", "text/plain; charset=utf-8", 1);
                 return;
             }
             const vid = try store.addVariant(io, name, kind, trust, parents, author, compiler_path, blake3, sig, scope, opt);
@@ -178,7 +203,10 @@ fn handleRequest(
         if (std.mem.eql(u8, target, "/api/variants/approve")) {
             var it = std.mem.splitScalar(u8, line, '|');
             _ = it.next(); // APPROVE
-            const vid = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const vid = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_variant_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
             const sig = it.next() orelse "-";
             if (try store.approveVariant(io, vid, sig)) {
                 const ev_msg = try std.fmt.allocPrint(gpa, "Maintainer approved variant #{d} for Tier-2 volunteer fleet", .{vid});
@@ -239,8 +267,11 @@ fn handleRequest(
         if (std.mem.eql(u8, target, "/api/jobs/poll")) {
             var it = std.mem.splitScalar(u8, line, '|');
             _ = it.next(); // POLL
-            const wid_str = it.next() orelse "0";
-            const wid = std.fmt.parseInt(u64, wid_str, 10) catch 0;
+            const wid_str = it.next() orelse "";
+            const wid = std.fmt.parseInt(u64, wid_str, 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_worker_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
             if (wid >= store.workers.items.len or store.repos.items.len == 0) {
                 try respondText(req, .ok, "IDLE|no_repos_or_unknown_worker\n", "text/plain; charset=utf-8", 0);
                 return;
@@ -256,14 +287,27 @@ fn handleRequest(
             }
             var jit = std.mem.splitScalar(u8, resp_line, '|');
             _ = jit.next(); // JOB
-            const x = std.fmt.parseInt(u64, jit.next() orelse "0", 10) catch 0;
-            const x_ref = std.fmt.parseInt(u64, jit.next() orelse "0", 10) catch 0;
-            const p = std.fmt.parseInt(u64, jit.next() orelse "0", 10) catch 0;
+            const x = std.fmt.parseInt(u64, jit.next() orelse "", 10) catch {
+                try respondText(req, .internal_server_error, "ERR|malformed_engine_job\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const x_ref = std.fmt.parseInt(u64, jit.next() orelse "", 10) catch {
+                try respondText(req, .internal_server_error, "ERR|malformed_engine_job\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const p = std.fmt.parseInt(u64, jit.next() orelse "", 10) catch {
+                try respondText(req, .internal_server_error, "ERR|malformed_engine_job\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            if (x >= store.variants.items.len or x_ref >= store.variants.items.len or p >= store.repos.items.len) {
+                try respondText(req, .internal_server_error, "ERR|engine_job_out_of_bounds\n", "text/plain; charset=utf-8", 1);
+                return;
+            }
             const is_aa = std.mem.eql(u8, jit.next() orelse "0", "1");
             const is_c_ref = std.mem.eql(u8, jit.next() orelse "0", "1");
             const reason = jit.next() orelse "active";
 
-            const lid = try store.addLease(io, x, x_ref, p, wid, is_aa, is_c_ref, 300);
+            const lid = try store.addLease(io, x, x_ref, p, wid, is_aa, is_c_ref, 1800);
             const vx = store.variants.items[x];
             const vref = store.variants.items[x_ref];
             const rp = store.repos.items[p];
@@ -287,11 +331,30 @@ fn handleRequest(
         if (std.mem.eql(u8, target, "/api/jobs/submit")) {
             var it = std.mem.splitScalar(u8, line, '|');
             _ = it.next(); // RESULT
-            const lid = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const x = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const x_ref = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const p = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const m = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const lid = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_lease_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const x = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_variant_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const x_ref = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_ref_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const p = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_repo_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const m = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_worker_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            if (x >= store.variants.items.len or x_ref >= store.variants.items.len or p >= store.repos.items.len or m >= store.workers.items.len) {
+                try respondText(req, .bad_request, "ERR|id_out_of_bounds\n", "text/plain; charset=utf-8", 1);
+                return;
+            }
             const y_fe = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
             const y_cg = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
             const y_rt = std.fmt.parseFloat(f64, it.next() orelse "0.0") catch 0.0;
@@ -371,11 +434,27 @@ fn handleRequest(
         if (std.mem.eql(u8, target, "/api/jobs/miscompile")) {
             var it = std.mem.splitScalar(u8, line, '|');
             _ = it.next(); // MISCOMPILE
-            const lid = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const x = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const p = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
-            const m = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            const lid = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_lease_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const x = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_variant_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const p = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_repo_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
+            const m = std.fmt.parseInt(u64, it.next() orelse "", 10) catch {
+                try respondText(req, .bad_request, "ERR|invalid_worker_id\n", "text/plain; charset=utf-8", 1);
+                return;
+            };
             const detail = it.next() orelse "stdout blake3 mismatch";
+            if (!crypto.isSafeWireField(detail)) {
+                try respondText(req, .bad_request, "ERR|invalid_field\n", "text/plain; charset=utf-8", 1);
+                return;
+            }
             if (lid > 0) store.completeLease(lid);
             const ev_msg = try std.fmt.allocPrint(gpa, "MISCOMPILE on variant #{d}, repo #{d}, worker #{d}: {s}", .{ x, p, m, detail });
             defer gpa.free(ev_msg);

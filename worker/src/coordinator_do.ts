@@ -11,6 +11,56 @@ export interface CoordinatorEnv {
   ADMIN_TOKEN?: string;
   UPLOAD_TOKEN?: string;
   DEFAULT_ROC_BIN?: string;
+  DEV_NO_AUTH?: string;
+}
+
+const ALLOWED_TARGETS = new Set(["arm64-macos", "x86_64-macos", "x86_64-linux", "arm64-linux"]);
+
+function isSafeWireField(s: string): boolean {
+  return !/[|\n\r\0]/.test(s) && !s.includes(";;");
+}
+
+function escapeSqlLike(s: string): string {
+  return s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function escapeJsTemplateLiteral(s: string): string {
+  return s.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(ha);
+  const bb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+  return diff === 0;
+}
+
+async function verifyEd25519Hex(pubkeyHex: string, msg: string, sigHex: string): Promise<boolean> {
+  if (pubkeyHex.length !== 64 || sigHex.length !== 128) return false;
+  const pkBytes = hexToBytes(pubkeyHex);
+  const sigBytes = hexToBytes(sigHex);
+  if (!pkBytes || !sigBytes) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", pkBytes, { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify("Ed25519", key, sigBytes, new TextEncoder().encode(msg));
+  } catch {
+    return false;
+  }
 }
 
 interface ArtifactRow {
@@ -154,6 +204,7 @@ function targetForArch(arch: number): string {
   if (arch === 0) return "arm64-macos";
   if (arch === 1) return "x86_64-linux";
   if (arch === 2) return "arm64-linux";
+  if (arch === 3) return "x86_64-macos";
   return "arm64-macos";
 }
 
@@ -377,22 +428,25 @@ export class CoordinatorDOBase {
     this.stateVersion += 1;
   }
 
-  private isAuthorizedAdmin(req: Request): boolean {
-    const token = this.env.ADMIN_TOKEN;
-    if (!token || token.length === 0) return true;
+  private async isAuthorizedAdmin(req: Request): Promise<boolean> {
+    const token = this.env.ADMIN_TOKEN ?? "";
+    if (token.length === 0) return this.env.DEV_NO_AUTH === "1";
     const auth = req.headers.get("authorization") ?? "";
-    return auth === `Bearer ${token}`;
+    return timingSafeEqualStr(auth, `Bearer ${token}`);
   }
 
-  private isAuthorizedUploader(req: Request): boolean {
-    if (this.isAuthorizedAdmin(req)) return true;
-    const uploadToken = this.env.UPLOAD_TOKEN;
-    const adminToken = this.env.ADMIN_TOKEN;
-    if ((!uploadToken || uploadToken.length === 0) && (!adminToken || adminToken.length === 0)) {
-      return true;
+  private async isAuthorizedUploader(req: Request): Promise<boolean> {
+    if (await this.isAuthorizedAdmin(req)) return true;
+    const uploadToken = this.env.UPLOAD_TOKEN ?? "";
+    const adminToken = this.env.ADMIN_TOKEN ?? "";
+    if (uploadToken.length === 0 && adminToken.length === 0) {
+      return this.env.DEV_NO_AUTH === "1";
     }
     const auth = req.headers.get("authorization") ?? "";
-    return Boolean(uploadToken && auth === `Bearer ${uploadToken}`);
+    if (uploadToken.length > 0 && (await timingSafeEqualStr(auth, `Bearer ${uploadToken}`))) {
+      return true;
+    }
+    return false;
   }
 
   private promoteArtifactsInR2(variantId: number): void {
@@ -408,9 +462,10 @@ export class CoordinatorDOBase {
         const tryKey = `artifacts/try/${row.target}/${row.blake3}`;
         const src = await bucket.get(tryKey);
         if (!src) return;
+        const meta = { ...(src.customMetadata ?? {}), tier: "keep", blake3: row.blake3, target: row.target };
         await bucket.put(keepKey, src.body, {
           httpMetadata: src.httpMetadata,
-          customMetadata: src.customMetadata,
+          customMetadata: meta,
         });
       }),
     ).catch((err) => {
@@ -534,14 +589,22 @@ export class CoordinatorDOBase {
   private scheduleR2Backup(): void {
     const bucket = this.env.ARCHIVE;
     if (!bucket) return;
+    // Never run synchronous WASM `export-snapshot` on every job submit!
+    // Back up portable logs & pass audits immediately; snapshot is computed lazily on GET /snapshot.txt.
     const logs = this.exportPortableLogs();
-    const snapshot = this.getCachedSnapshot();
     const passLogs = this.exportPassAudits();
-    const task = Promise.all([
+    const writes: Array<Promise<unknown>> = [
       bucket.put("backups/evidence.log", logs, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
-      bucket.put("backups/snapshot.txt", snapshot, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
       bucket.put("backups/pass_audits.log", passLogs, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
-    ]).catch((err) => {
+    ];
+    if (this.cachedSnapshotText.length > 0 && this.cachedSnapshotVersion === this.stateVersion) {
+      writes.push(
+        bucket.put("backups/snapshot.txt", this.cachedSnapshotText, {
+          httpMetadata: { contentType: "text/plain; charset=utf-8" },
+        }),
+      );
+    }
+    const task = Promise.all(writes).catch((err) => {
       console.error("R2 backup failed:", err);
     });
     if (typeof this.ctx.waitUntil === "function") {
@@ -562,10 +625,17 @@ export class CoordinatorDOBase {
         return textResp("OK|roc-bench-coordinator-v1|opt\n", 200, "text/plain; charset=utf-8", 0);
       }
       if (method === "GET" && path === "/snapshot.txt") {
-        return textResp(this.getCachedSnapshot(), 200, "text/plain; charset=utf-8");
+        const snap = this.getCachedSnapshot();
+        if (this.env.ARCHIVE) {
+          const p = this.env.ARCHIVE.put("backups/snapshot.txt", snap, {
+            httpMetadata: { contentType: "text/plain; charset=utf-8" },
+          }).catch(() => {});
+          if (typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(p);
+        }
+        return textResp(snap, 200, "text/plain; charset=utf-8");
       }
       if (method === "GET" && path === "/snapshot_data.js") {
-        const snap = this.getCachedSnapshot();
+        const snap = escapeJsTemplateLiteral(this.getCachedSnapshot());
         return textResp(`window.ROC_BENCH_SNAPSHOT = \`\n${snap}\`;\n`, 200, "application/javascript; charset=utf-8");
       }
       if (method === "GET" && path === "/api/export/logs") {
@@ -597,10 +667,10 @@ export class CoordinatorDOBase {
               ...this.sql.exec<{ variant_id: number; name: string }>(
                 `SELECT a.variant_id, v.name FROM variant_artifacts a
                  JOIN variants v ON v.id = a.variant_id
-                 WHERE a.target = ? AND a.git_sha LIKE ?
+                 WHERE a.target = ? AND a.git_sha LIKE ? ESCAPE '\\'
                  ORDER BY a.created_at DESC LIMIT 1`,
                 target,
-                `${ref}%`,
+                `${escapeSqlLike(ref)}%`,
               ),
             ];
             if (bySha.length > 0) {
@@ -695,10 +765,10 @@ export class CoordinatorDOBase {
             ...this.sql.exec<ArtifactRow & { name: string }>(
               `SELECT a.*, v.name FROM variant_artifacts a
                JOIN variants v ON v.id = a.variant_id
-               WHERE v.name = ? OR a.git_sha LIKE ?
+               WHERE v.name = ? OR a.git_sha LIKE ? ESCAPE '\\'
                ORDER BY a.variant_id ASC, a.target ASC`,
               ref,
-              `${ref}%`,
+              `${escapeSqlLike(ref)}%`,
             ),
           ];
         }
@@ -732,7 +802,7 @@ export class CoordinatorDOBase {
           if (!token || token.length === 0) {
             return textResp("ERR|reset_needs_an_admin_token\n", 403, "text/plain; charset=utf-8", 1);
           }
-          if (!this.isAuthorizedAdmin(req)) {
+          if (!(await this.isAuthorizedAdmin(req))) {
             return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
           }
           const withMain = parts[2] === "main";
@@ -747,26 +817,32 @@ export class CoordinatorDOBase {
             return textResp(`WOULD_RESET|${summary}\n`, 200, "text/plain; charset=utf-8", 0);
           }
 
+          // Collect backup & R2 keys BEFORE deleting SQLite rows, then clear SQLite atomically
+          // BEFORE deleting R2 objects (so a partial R2 error never leaves dangling SQLite pointers).
+          const preResetLogs = this.exportPortableLogs();
+          const staying = new Set(
+            [...this.sql.exec<ArtifactRow>(`SELECT * FROM variant_artifacts ${withMain ? "WHERE 0" : "WHERE variant_id = 0"}`)].map(
+              (a) => `${a.target}/${a.blake3}`,
+            ),
+          );
+          const keysToDelete: string[] = [];
+          const seenKeys = new Set<string>();
+          for (const a of this.sql.exec<ArtifactRow>(`SELECT * FROM variant_artifacts ${binariesGoing}`)) {
+            const id = `${a.target}/${a.blake3}`;
+            if (staying.has(id)) continue;
+            for (const k of [`artifacts/keep/${id}`, `artifacts/try/${id}`]) {
+              if (!seenKeys.has(k)) {
+                seenKeys.add(k);
+                keysToDelete.push(k);
+              }
+            }
+          }
+
           const bucket = this.env.ARCHIVE;
           if (bucket) {
-            await bucket.put(`backups/pre-reset-${nowSec()}.log`, this.exportPortableLogs(), {
+            await bucket.put(`backups/pre-reset-${Date.now()}.log`, preResetLogs, {
               httpMetadata: { contentType: "text/plain; charset=utf-8" },
             });
-            // A binary is stored once under its hash, so one that a remaining variant also
-            // published stays.
-            const staying = new Set(
-              [...this.sql.exec<ArtifactRow>(`SELECT * FROM variant_artifacts ${withMain ? "WHERE 0" : "WHERE variant_id = 0"}`)].map(
-                (a) => `${a.target}/${a.blake3}`,
-              ),
-            );
-            const keys = new Set<string>();
-            for (const a of this.sql.exec<ArtifactRow>(`SELECT * FROM variant_artifacts ${binariesGoing}`)) {
-              const id = `${a.target}/${a.blake3}`;
-              if (staying.has(id)) continue;
-              keys.add(`artifacts/keep/${id}`);
-              keys.add(`artifacts/try/${id}`);
-            }
-            if (keys.size > 0) await bucket.delete([...keys]);
           }
 
           this.sql.exec("DELETE FROM observations");
@@ -780,23 +856,46 @@ export class CoordinatorDOBase {
           }
           this.addEvent("RESET", `Coordinator reset (${summary.replaceAll("|", ", ")})`);
           this.bumpVersion();
+
+          if (bucket && keysToDelete.length > 0) {
+            // Chunk R2 delete calls to <= 500 keys per call (R2 max is 1000)
+            for (let i = 0; i < keysToDelete.length; i += 500) {
+              await bucket.delete(keysToDelete.slice(i, i + 500));
+            }
+          }
+
           this.scheduleR2Backup();
           return textResp(`OK|reset|${summary}\n`, 200, "text/plain; charset=utf-8", 0);
         }
 
         if (path === "/api/variants/register") {
+          if (!(await this.isAuthorizedUploader(req))) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
           const name = parts[1] || "unnamed";
           const kind = parts[2] || "try";
-          const trust = parts[3] || "tier1";
+          // Unconditionally enforce trust='tier1' & sig='-' on registration;
+          // promotion to tier2 MUST go through admin-authenticated /api/variants/approve.
+          const trust = "tier1";
           const parents = parts[4] || "-";
           const author = parts[5] || "unknown";
           const compilerPath = parts[6] || this.env.DEFAULT_ROC_BIN || "roc";
           const blake3 = parts[7] || "-";
-          const sig = parts[8] || "-";
+          const sig = "-";
           const scope = parts[9] || "auto";
           const opt = parts[10] || DEFAULT_OPT;
           if (!OPT_LEVELS.includes(opt)) {
             return textResp(`ERR|unknown_opt|${opt}\n`, 400, "text/plain; charset=utf-8", 1);
+          }
+          if (compilerPath.startsWith("artifact:")) {
+            return textResp("ERR|compiler_path_cannot_be_artifact_spec\n", 400, "text/plain; charset=utf-8", 1);
+          }
+          if (
+            !isSafeWireField(name) || !isSafeWireField(kind) || !isSafeWireField(parents) ||
+            !isSafeWireField(author) || !isSafeWireField(compilerPath) || !isSafeWireField(blake3) ||
+            !isSafeWireField(scope)
+          ) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
           }
 
           const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM variants").one();
@@ -812,11 +911,14 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/variants/approve") {
-          if (!this.isAuthorizedAdmin(req)) {
+          if (!(await this.isAuthorizedAdmin(req))) {
             return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
           }
           const vid = parseIntOr(parts[1], -1);
           const sig = parts[2] || "-";
+          if (!isSafeWireField(sig)) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
+          }
           const existing = [...this.sql.exec("SELECT id FROM variants WHERE id = ?", vid)];
           if (existing.length === 0) {
             return textResp("ERR|variant_not_found\n", 404, "text/plain; charset=utf-8", 1);
@@ -839,18 +941,21 @@ export class CoordinatorDOBase {
           const sig = parts[7] || "-";
           const opt = parts[8] || "";
 
+          if (!ALLOWED_TARGETS.has(target) || !/^[0-9a-f]{16,64}$/.test(blake3)) {
+            return textResp("ERR|invalid_artifact_params\n", 400, "text/plain; charset=utf-8", 1);
+          }
+          if (!isSafeWireField(gitSha) || !isSafeWireField(encoding) || !isSafeWireField(sig)) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
+          }
+
           const vRows = [...this.sql.exec<VariantRow>("SELECT * FROM variants WHERE id = ?", vid)];
           if (vRows.length === 0) {
             return textResp("ERR|variant_not_found\n", 404, "text/plain; charset=utf-8", 1);
           }
           const isProtected = vid === 0 || vRows[0].trust === "tier2";
-          if (isProtected ? !this.isAuthorizedAdmin(req) : !this.isAuthorizedUploader(req)) {
+          if (isProtected ? !(await this.isAuthorizedAdmin(req)) : !(await this.isAuthorizedUploader(req))) {
             return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
           }
-          // Every other variant states its opt level when it is registered. `main` exists from
-          // the start, so publishing its compiler is where its opt level is stated: this is
-          // what makes the fleet's base any compiler at any opt level. It cannot change once
-          // something has been measured against it.
           if (vid === 0 && opt.length > 0 && opt !== vRows[0].opt) {
             if (!OPT_LEVELS.includes(opt)) {
               return textResp(`ERR|unknown_opt|${opt}\n`, 400, "text/plain; charset=utf-8", 1);
@@ -887,6 +992,9 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/repos/register") {
+          if (!(await this.isAuthorizedUploader(req))) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
           const name = parts[1] || "repo";
           const archetype = parts[2] || "general";
           const vis = parts[3] || "public";
@@ -894,16 +1002,29 @@ export class CoordinatorDOBase {
           const hasC = parts[5] === "1" ? 1 : 0;
           const ownerWk = parts[6] || "";
           const srcPath = parts[7] || "";
+          if (
+            !isSafeWireField(name) || !isSafeWireField(archetype) || !isSafeWireField(vis) ||
+            !isSafeWireField(ownerWk) || !isSafeWireField(srcPath)
+          ) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
+          }
 
-          const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM repos").one();
-          const rid = Number(nextRow.nid);
-          this.sql.exec(
-            `INSERT INTO repos (id, name, archetype, vis, cost, has_c, owner_worker, source_path)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            rid, name, archetype, vis, cost, hasC, ownerWk, srcPath,
-          );
-          this.addEvent("REPO", `Onboarded repo ${name} (${archetype}, ${vis})`);
-          this.bumpVersion();
+          // Idempotent on duplicate repo name (matches src/store.zig)
+          const existing = [...this.sql.exec<RepoRow>("SELECT id FROM repos WHERE name = ? LIMIT 1", name)];
+          let rid: number;
+          if (existing.length > 0) {
+            rid = existing[0].id;
+          } else {
+            const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM repos").one();
+            rid = Number(nextRow.nid);
+            this.sql.exec(
+              `INSERT INTO repos (id, name, archetype, vis, cost, has_c, owner_worker, source_path)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              rid, name, archetype, vis, cost, hasC, ownerWk, srcPath,
+            );
+            this.addEvent("REPO", `Onboarded repo ${name} (${archetype}, ${vis})`);
+            this.bumpVersion();
+          }
 
           const er = this.runEngine("cold-start", String(rid));
           const probesLine = er.output.trim();
@@ -912,11 +1033,26 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/workers/register") {
+          if (!(await this.isAuthorizedUploader(req))) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
           const name = parts[1] || "worker";
           const arch = parseIntOr(parts[2], 0);
           const trust = parts[3] || "public-signed";
           const owner = parts[4] || "";
           const pubkey = parts[5] || "-";
+          if (
+            !isSafeWireField(name) || !isSafeWireField(trust) ||
+            !isSafeWireField(owner) || !isSafeWireField(pubkey)
+          ) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
+          }
+
+          // Idempotent on duplicate worker name (matches src/store.zig)
+          const existing = [...this.sql.exec<WorkerRow>("SELECT id FROM workers WHERE name = ? LIMIT 1", name)];
+          if (existing.length > 0) {
+            return textResp(`OK|${existing[0].id}\n`, 200, "text/plain; charset=utf-8", 0);
+          }
 
           const nextRow = this.sql.exec("SELECT COALESCE(MAX(id), -1) + 1 AS nid FROM workers").one();
           const wid = Number(nextRow.nid);
@@ -931,8 +1067,14 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/jobs/poll") {
-          const widStr = parts[1] || "0";
-          const wid = parseIntOr(widStr, 0);
+          if (!(await this.isAuthorizedUploader(req))) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          const widStr = parts[1] || "";
+          if (!/^\d+$/.test(widStr)) {
+            return textResp("ERR|invalid_worker_id\n", 400, "text/plain; charset=utf-8", 1);
+          }
+          const wid = Number.parseInt(widStr, 10);
           const wkRows = [...this.sql.exec<WorkerRow>("SELECT * FROM workers WHERE id = ?", wid)];
           const repoCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM repos").one().c);
           if (wkRows.length === 0 || repoCnt === 0) {
@@ -958,7 +1100,7 @@ export class CoordinatorDOBase {
           this.sql.exec(
             `INSERT INTO leases (x, x_ref, p, m, is_aa, is_c_ref, expires_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            x, xRef, p, wid, isAa, isCRef, nowSec() + 300,
+            x, xRef, p, wid, isAa, isCRef, nowSec() + 1800,
           );
           const lid = Number(this.sql.exec("SELECT last_insert_rowid() AS lid").one().lid);
 
@@ -978,11 +1120,17 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/jobs/submit") {
-          const lid = parseIntOr(parts[1], 0);
-          const x = parseIntOr(parts[2], 0);
-          const xRef = parseIntOr(parts[3], 0);
-          const p = parseIntOr(parts[4], 0);
-          const m = parseIntOr(parts[5], 0);
+          if (!(await this.isAuthorizedUploader(req))) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
+          const lid = parseIntOr(parts[1], -1);
+          const x = parseIntOr(parts[2], -1);
+          const xRef = parseIntOr(parts[3], -1);
+          const p = parseIntOr(parts[4], -1);
+          const m = parseIntOr(parts[5], -1);
+          if (lid < 0 || x < 0 || xRef < 0 || p < 0 || m < 0) {
+            return textResp("ERR|invalid_result_ids\n", 400, "text/plain; charset=utf-8", 1);
+          }
           const yFe = parseFloatOr(parts[6], 0.0);
           const yCg = parseFloatOr(parts[7], 0.0);
           const yRt = parseFloatOr(parts[8], 0.0);
@@ -992,6 +1140,42 @@ export class CoordinatorDOBase {
           const yText = parseFloatOr(parts[12], 0.0);
           const sameCode = parts[13] === "1" ? 1 : 0;
           const workerSig = parts[14] || req.headers.get("x-worker-sig") || "-";
+          if (!isSafeWireField(hash) || !isSafeWireField(workerSig)) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
+          }
+
+          // Validate referenced worker exists and verify Ed25519 signature if worker registered a 64-hex pubkey
+          const wkRows = [...this.sql.exec<WorkerRow>("SELECT * FROM workers WHERE id = ?", m)];
+          if (wkRows.length === 0) {
+            return textResp("ERR|unknown_worker\n", 400, "text/plain; charset=utf-8", 1);
+          }
+          const pubkeyHex = wkRows[0].pubkey_hex;
+          if (/^[0-9a-fA-F]{64}$/.test(pubkeyHex)) {
+            const signMsg = `${lid}|${x}|${xRef}|${p}|${m}|${hash}`;
+            const sigOk = await verifyEd25519Hex(pubkeyHex, signMsg, workerSig);
+            if (!sigOk) {
+              return textResp("ERR|invalid_worker_signature\n", 401, "text/plain; charset=utf-8", 1);
+            }
+          }
+
+          // If a lease id was given, validate it belongs to this (x, x_ref, p, m) and consume it
+          if (lid > 0) {
+            const leaseRows = [
+              ...this.sql.exec<{ lease_id: number; x: number; x_ref: number; p: number; m: number }>(
+                "SELECT lease_id, x, x_ref, p, m FROM leases WHERE lease_id = ?",
+                lid,
+              ),
+            ];
+            if (leaseRows.length === 0) {
+              return textResp("ERR|lease_not_found\n", 409, "text/plain; charset=utf-8", 1);
+            }
+            const lr = leaseRows[0];
+            if (lr.x !== x || lr.x_ref !== xRef || lr.p !== p || lr.m !== m) {
+              return textResp("ERR|lease_mismatch\n", 400, "text/plain; charset=utf-8", 1);
+            }
+            this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
+          }
+
           const yBinSize = parseFloatOr(parts[15], 0.0);
           const yCompileRss = parseFloatOr(parts[16], 0.0);
           const yAllocs = parseFloatOr(parts[17], 0.0);
@@ -1016,9 +1200,6 @@ export class CoordinatorDOBase {
           const seRt = Math.max(0, parseFloatOr(parts[35], 0.0));
           const seRss = Math.max(0, parseFloatOr(parts[36], 0.0));
 
-          if (lid > 0) {
-            this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
-          }
           this.sql.exec(
             `INSERT INTO observations (
                ts, x, x_ref, p, m, y_fe, y_cg, y_rt, y_rss, is_c_ref, stdout_blake3, y_text, same_code, worker_sig,
@@ -1039,11 +1220,17 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/jobs/miscompile") {
+          if (!(await this.isAuthorizedUploader(req))) {
+            return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
+          }
           const lid = parseIntOr(parts[1], 0);
           const x = parseIntOr(parts[2], 0);
           const p = parseIntOr(parts[3], 0);
           const m = parseIntOr(parts[4], 0);
           const detail = parts[5] || "stdout blake3 mismatch";
+          if (!isSafeWireField(detail)) {
+            return textResp("ERR|invalid_field\n", 400, "text/plain; charset=utf-8", 1);
+          }
           if (lid > 0) {
             this.sql.exec("DELETE FROM leases WHERE lease_id = ?", lid);
           }
@@ -1053,7 +1240,7 @@ export class CoordinatorDOBase {
         }
 
         if (path === "/api/pass-audit/submit") {
-          if (!this.isAuthorizedUploader(req)) {
+          if (!(await this.isAuthorizedUploader(req))) {
             return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
           }
           const lines = body.split("\n");
@@ -1076,6 +1263,9 @@ export class CoordinatorDOBase {
             const deltaText = parseFloatOr(fp[11], 0.0);
             const deltaCt = parseFloatOr(fp[12], 0.0);
             const enables = fp[13] || "-";
+            if (!isSafeWireField(gitSha) || !isSafeWireField(target) || !isSafeWireField(repo) || !isSafeWireField(passName) || !isSafeWireField(status) || !isSafeWireField(enables)) {
+              continue;
+            }
             this.sql.exec(
               `INSERT INTO pass_audits (git_sha, target, repo, pass_name, status, visited, changed, wall_ns, delta_rt, delta_rss, delta_text, delta_ct, enables, ts)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1096,18 +1286,22 @@ export class CoordinatorDOBase {
           }
           if (count > 0) {
             this.addEvent("PASS_AUDIT", `Recorded ${count} compiler pass-ablation entries`);
+            this.bumpVersion();
             this.scheduleR2Backup();
           }
           return textResp(`OK|${count}\n`, 200, "text/plain; charset=utf-8", 0);
         }
 
         if (path === "/api/milestone/set") {
-          if (!this.isAuthorizedAdmin(req)) {
+          if (!(await this.isAuthorizedAdmin(req))) {
             return textResp("ERR|unauthorized\n", 401, "text/plain; charset=utf-8", 1);
           }
           const id = parts[1] || "beat-idiomatic-c";
           const title = parts[2] || "Beat Idiomatic C Across the Board";
           const ratio = parseFloatOr(parts[3], 1.0);
+          if (!isSafeWireField(id) || !isSafeWireField(title) || !Number.isFinite(ratio) || ratio <= 0) {
+            return textResp("ERR|invalid_milestone\n", 400, "text/plain; charset=utf-8", 1);
+          }
           this.sql.exec(
             "UPDATE milestone SET id = ?, title = ?, target_ratio = ? WHERE singleton = 1",
             id, title, ratio,

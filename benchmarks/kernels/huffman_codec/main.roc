@@ -74,7 +74,7 @@ decode_sym = |node, encoded, byte_idx, bit_pos|
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	n = 300000.U64 + extra * 4000
+	n = 1500000.U64 + extra * 20000
 
 	var $src = List.with_capacity(n)
 	var $freqs = List.repeat(0.U64, 256)

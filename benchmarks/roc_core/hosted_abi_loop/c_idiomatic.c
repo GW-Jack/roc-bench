@@ -10,6 +10,17 @@ typedef struct {
     uint64_t d;
 } BenchRec;
 
+static size_t fmt_u64(char *dst, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0);
+    for (size_t i = 0; i < n; i++) dst[i] = tmp[n - 1 - i];
+    return n;
+}
+
 __attribute__((noinline))
 static uint64_t host_mix_u64(uint64_t x, uint64_t y) {
     __asm__ volatile("" : "+r"(x), "+r"(y) : : "memory");
@@ -57,13 +68,15 @@ int main(int argc, char **argv) {
         if ((i & 3ULL) == 0) {
             if ((i & 4ULL) == 0) {
                 char buf[32];
-                int n = snprintf(buf, sizeof(buf), "evt:%llu", (unsigned long long)(i % 997ULL));
-                acc = host_hash_str(buf, (size_t)n, 0, next_acc);
+                memcpy(buf, "evt:", 4);
+                size_t n = 4 + fmt_u64(buf + 4, i % 997ULL);
+                acc = host_hash_str(buf, n, 0, next_acc);
             } else {
                 char *buf = (char *)malloc(64);
                 if (!buf) abort();
-                int n = snprintf(buf, 64, "payload:region=us-west-01,seq=%llu", (unsigned long long)(i % 9973ULL));
-                acc = host_hash_str(buf, (size_t)n, 1, next_acc);
+                memcpy(buf, "payload:region=us-west-01,seq=", 30);
+                size_t n = 30 + fmt_u64(buf + 30, i % 9973ULL);
+                acc = host_hash_str(buf, n, 1, next_acc);
             }
         } else {
             acc = next_acc;

@@ -23,6 +23,18 @@ static void sb_append(StrBuf *sb, const char *s, size_t n) {
     sb->data[sb->len] = '\0';
 }
 
+static void sb_append_u64(StrBuf *sb, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0);
+    for (size_t i = 0; i < n / 2; i++) {
+        char c = tmp[i];
+        tmp[i] = tmp[n - 1 - i];
+        tmp[n - 1 - i] = c;
+    }
+    sb_append(sb, tmp, n);
+}
+
 static uint64_t parse_u64_span(const char *s, size_t len) {
     uint64_t acc = 0;
     for (size_t i = 0; i < len; i++) {
@@ -50,7 +62,6 @@ int main(int argc, char **argv) {
     if (!log.data) return 1;
 
     uint64_t state = 0x2233445566778899ULL + extra * 7919ULL;
-    char num_tmp[32];
     for (uint64_t i = 0; i < lines; i++) {
         state = state * 6364136223846793005ULL + 1442695040888963407ULL;
         size_t m = (size_t)((state >> 24) % 3ULL);
@@ -62,8 +73,8 @@ int main(int argc, char **argv) {
         sb_append(&log, methods[m], strlen(methods[m]));
         sb_append(&log, paths[p], strlen(paths[p]));
         sb_append(&log, codes[st], 4);
-        int nn = snprintf(num_tmp, sizeof(num_tmp), "%llu \n", (unsigned long long)sz);
-        sb_append(&log, num_tmp, (size_t)nn);
+        sb_append_u64(&log, sz);
+        sb_append(&log, " \n", 2);
     }
 
     uint64_t parsed = 0, ok_2xx = 0, api_hits = 0, total_bytes = 0, chk = 0;

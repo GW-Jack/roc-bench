@@ -32,15 +32,32 @@ static void sb_append(StrBuf *sb, const char *s, size_t n) {
     sb->data[sb->len] = '\0';
 }
 
+static void sb_append_i64(StrBuf *sb, int64_t v) {
+    char tmp[24];
+    uint64_t u;
+    if (v < 0) {
+        sb_append(sb, "-", 1);
+        u = (uint64_t)(-(v + 1)) + 1ULL;
+    } else {
+        u = (uint64_t)v;
+    }
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u != 0);
+    for (size_t i = 0; i < n / 2; i++) {
+        char c = tmp[i];
+        tmp[i] = tmp[n - 1 - i];
+        tmp[n - 1 - i] = c;
+    }
+    sb_append(sb, tmp, n);
+}
+
 static void gen_sexpr_str(unsigned depth, uint64_t *st, StrBuf *sb) {
     uint64_t s1 = (*st) * 6364136223846793005ULL + 1442695040888963407ULL;
     *st = s1;
     uint64_t r = (s1 >> 24) % 100ULL;
     if (depth == 0 || r < 30) {
         int64_t v = (int64_t)((s1 >> 16) % 41ULL) - 20;
-        char tmp[32];
-        int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
-        sb_append(sb, tmp, (size_t)n);
+        sb_append_i64(sb, v);
         return;
     }
     uint64_t k = r % 7ULL;

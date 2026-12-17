@@ -11,9 +11,52 @@ pub fn blake3Hex(data: []const u8) [64]u8 {
 }
 
 pub fn blake3FileHex(gpa: Allocator, io: Io, path: []const u8) ![64]u8 {
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(512 * 1024 * 1024));
-    defer gpa.free(bytes);
-    return blake3Hex(bytes);
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const buf = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(buf);
+    var hasher = Blake3.init(.{});
+    while (true) {
+        const n = file.readStreaming(io, &.{buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub fn isValidHexHash64(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F'))) return false;
+    }
+    return true;
+}
+
+pub fn isValidTarget(s: []const u8) bool {
+    const allowed = [_][]const u8{ "arm64-macos", "x86_64-macos", "x86_64-linux", "arm64-linux" };
+    for (allowed) |t| {
+        if (std.mem.eql(u8, s, t)) return true;
+    }
+    return false;
+}
+
+pub fn isSafeWireField(s: []const u8) bool {
+    if (std.mem.indexOfAny(u8, s, "|\n\r\x00") != null) return false;
+    if (std.mem.indexOf(u8, s, ";;") != null) return false;
+    return true;
+}
+
+pub fn isSafePathComponent(s: []const u8) bool {
+    if (s.len == 0 or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
+    for (s) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
 }
 
 pub const KeyPairHex = struct {
@@ -63,4 +106,15 @@ test "blake3 and ed25519 sign/verify roundtrip" {
     const sig = try signHex(&kp.secret_hex, "pr#42:deadbeef");
     try testing.expect(verifyHex(&kp.public_hex, "pr#42:deadbeef", &sig));
     try testing.expect(!verifyHex(&kp.public_hex, "pr#42:tampered", &sig));
+
+    // Verify streaming blake3FileHex matches blake3Hex on a real file.
+    const tmp_path = "/tmp/roc-bench-crypto-test.bin";
+    {
+        var f = try Io.Dir.cwd().createFile(io, tmp_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "hello roc-bench");
+    }
+    defer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    const fh = try blake3FileHex(testing.allocator, io, tmp_path);
+    try testing.expectEqualStrings(&h1, &fh);
 }

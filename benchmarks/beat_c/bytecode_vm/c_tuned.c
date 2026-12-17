@@ -97,7 +97,9 @@ int main(int argc, char **argv) {
         10, 8,
         2, 2, 0,
     };
-    int64_t n_iters = 2000000LL + (int64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    int64_t n_iters = 2000000LL + (int64_t)_extra;
     int64_t res = run_vm(prog, n_iters);
     printf("vm=%lld\n", (long long)res);
     return 0;

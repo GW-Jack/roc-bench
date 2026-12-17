@@ -21,7 +21,7 @@ run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
 	w = 1024.U64
-	h = 1024.U64 + extra * 16
+	h = 4096.U64 + extra * 64
 	total = w * h
 
 	# Synthesize grayscale image with concentric rings + noise

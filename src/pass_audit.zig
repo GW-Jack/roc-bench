@@ -252,9 +252,19 @@ pub fn auditBenchmark(
     var base = try buildWithPassEnv(gpa, io, roc_bin, opt, repo_dir, m, base_bin, null);
     defer base.deinit(gpa);
 
-    // Warmup execution & capture reference stdout
-    const base_exec0 = try runner.runSandboxedOnce(gpa, io, base_bin, m.run_args, scratch_dir, false);
+    // Warmup execution & capture reference stdout (run in repo_dir so relative fixtures work)
+    const base_exec0 = try runner.runSandboxedOnce(gpa, io, base_bin, m.run_args, repo_dir, false, false);
     defer base_exec0.deinit(gpa);
+    if (m.expected_stdout_blake3.len > 0 and !std.mem.eql(u8, &base_exec0.stdout_blake3, m.expected_stdout_blake3)) {
+        return error.ReferenceOutputMismatch;
+    }
+    var base_pert_stdout: ?[]u8 = null;
+    defer if (base_pert_stdout) |s| gpa.free(s);
+    if (m.perturbed_args.len > 0) {
+        const bp = try runner.runSandboxedOnce(gpa, io, base_bin, m.perturbed_args, repo_dir, false, false);
+        defer bp.deinit(gpa);
+        base_pert_stdout = try gpa.dupe(u8, bp.stdout_text);
+    }
 
     var results: std.ArrayList(AuditRecord) = .empty;
     errdefer {
@@ -344,10 +354,10 @@ pub fn auditBenchmark(
             continue;
         }
 
-        // Tier C: .text differs -> interleaved paired A/B measurement (full vs disabled)
+        // Tier C: loadable code/data differs -> interleaved paired A/B measurement (full vs disabled)
         // Warmup disabled binary once; record CRASH instead of aborting the suite if
         // disabling a pass causes the compiled binary to crash or fail execution.
-        const dis_warm = runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, scratch_dir, false) catch {
+        const dis_warm = runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, repo_dir, false, false) catch {
             try results.append(gpa, .{
                 .git_sha = try gpa.dupe(u8, git_sha),
                 .target = try gpa.dupe(u8, target),
@@ -367,7 +377,18 @@ pub fn auditBenchmark(
         };
         defer dis_warm.deinit(gpa);
 
-        if (runner.compareOutputs(base_exec0.stdout_text, dis_warm.stdout_text, m.float_rel_tol) == .diff) {
+        var miscompiled = runner.compareOutputs(base_exec0.stdout_text, dis_warm.stdout_text, m.float_rel_tol) == .diff;
+        if (!miscompiled and base_pert_stdout != null) {
+            if (runner.runSandboxedOnce(gpa, io, dis_bin, m.perturbed_args, repo_dir, false, false)) |dp| {
+                defer dp.deinit(gpa);
+                if (runner.compareOutputs(base_pert_stdout.?, dp.stdout_text, m.float_rel_tol) == .diff) {
+                    miscompiled = true;
+                }
+            } else |_| {
+                miscompiled = true;
+            }
+        }
+        if (miscompiled) {
             try results.append(gpa, .{
                 .git_sha = try gpa.dupe(u8, git_sha),
                 .target = try gpa.dupe(u8, target),
@@ -389,18 +410,18 @@ pub fn auditBenchmark(
         for (0..n_pairs) |b| {
             const full_first = (b % 2 == 0);
             const r_full = if (full_first)
-                try runner.runSandboxedOnce(gpa, io, base_bin, m.run_args, scratch_dir, false)
+                try runner.runSandboxedOnce(gpa, io, base_bin, m.run_args, repo_dir, false, false)
             else blk: {
-                const rd = try runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, scratch_dir, false);
+                const rd = try runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, repo_dir, false, false);
                 defer rd.deinit(gpa);
-                const rf = try runner.runSandboxedOnce(gpa, io, base_bin, m.run_args, scratch_dir, false);
+                const rf = try runner.runSandboxedOnce(gpa, io, base_bin, m.run_args, repo_dir, false, false);
                 rt_ratios[b] = @log(@as(f64, @floatFromInt(@max(1, rf.runtime_ns))) / @as(f64, @floatFromInt(@max(1, rd.runtime_ns))));
                 rss_ratios[b] = @log(@as(f64, @floatFromInt(@max(1, rf.peak_rss_bytes))) / @as(f64, @floatFromInt(@max(1, rd.peak_rss_bytes))));
                 break :blk rf;
             };
             defer r_full.deinit(gpa);
             if (full_first) {
-                const r_dis = try runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, scratch_dir, false);
+                const r_dis = try runner.runSandboxedOnce(gpa, io, dis_bin, m.run_args, repo_dir, false, false);
                 defer r_dis.deinit(gpa);
                 rt_ratios[b] = @log(@as(f64, @floatFromInt(@max(1, r_full.runtime_ns))) / @as(f64, @floatFromInt(@max(1, r_dis.runtime_ns))));
                 rss_ratios[b] = @log(@as(f64, @floatFromInt(@max(1, r_full.peak_rss_bytes))) / @as(f64, @floatFromInt(@max(1, r_dis.peak_rss_bytes))));
@@ -500,9 +521,12 @@ pub fn renderRepoBreakdown(gpa: Allocator, records: []const AuditRecord, repo_na
 const PassSummary = struct {
     name: []const u8,
     total_repos: usize = 0,
+    valid_repos: usize = 0,
     fired_repos: usize = 0,
     measured_repos: usize = 0,
     subsumed_repos: usize = 0,
+    miscompiled_repos: usize = 0,
+    crashed_repos: usize = 0,
     sum_delta_rt: f64 = 0.0,
     sum_delta_rss: f64 = 0.0,
     sum_wall_ns: u64 = 0,
@@ -524,7 +548,11 @@ pub fn renderSummaryReport(gpa: Allocator, records: []const AuditRecord) ![]u8 {
     var summaries: std.ArrayList(PassSummary) = .empty;
     defer summaries.deinit(gpa);
 
+    var mixed_meta = false;
     for (records) |r| {
+        if (!std.mem.eql(u8, r.git_sha, records[0].git_sha) or !std.mem.eql(u8, r.target, records[0].target)) {
+            mixed_meta = true;
+        }
         var idx: ?usize = null;
         for (summaries.items, 0..) |s, i| {
             if (std.mem.eql(u8, s.name, r.pass_name)) {
@@ -540,14 +568,21 @@ pub fn renderSummaryReport(gpa: Allocator, records: []const AuditRecord) ![]u8 {
         s.total_repos += 1;
         s.sum_wall_ns += r.wall_ns;
         if (r.changed > 0) s.fired_repos += 1;
-        if (std.mem.eql(u8, r.status, "SUBSUMED_BY_LLVM")) s.subsumed_repos += 1;
-        if (std.mem.eql(u8, r.status, "MEASURED")) {
-            s.measured_repos += 1;
-            s.sum_delta_rt += r.delta_rt;
-            s.sum_delta_rss += r.delta_rss;
-            if (r.delta_rt < s.best_delta_rt) {
-                s.best_delta_rt = r.delta_rt;
-                s.best_repo = r.repo;
+        if (std.mem.eql(u8, r.status, "MISCOMPILE")) {
+            s.miscompiled_repos += 1;
+        } else if (std.mem.eql(u8, r.status, "CRASH")) {
+            s.crashed_repos += 1;
+        } else {
+            s.valid_repos += 1;
+            if (std.mem.eql(u8, r.status, "SUBSUMED_BY_LLVM")) s.subsumed_repos += 1;
+            if (std.mem.eql(u8, r.status, "MEASURED")) {
+                s.measured_repos += 1;
+                s.sum_delta_rt += r.delta_rt;
+                s.sum_delta_rss += r.delta_rss;
+                if (r.delta_rt < s.best_delta_rt) {
+                    s.best_delta_rt = r.delta_rt;
+                    s.best_repo = r.repo;
+                }
             }
         }
         if (std.mem.eql(u8, s.sample_enables, "-") and !std.mem.eql(u8, r.enables, "-")) {
@@ -558,30 +593,37 @@ pub fn renderSummaryReport(gpa: Allocator, records: []const AuditRecord) ![]u8 {
     // Sort by geomean runtime improvement (most negative = biggest win first)
     std.mem.sort(PassSummary, summaries.items, {}, struct {
         fn lessThan(_: void, a: PassSummary, b: PassSummary) bool {
-            const ga = if (a.total_repos > 0) a.sum_delta_rt / @as(f64, @floatFromInt(a.total_repos)) else 0.0;
-            const gb = if (b.total_repos > 0) b.sum_delta_rt / @as(f64, @floatFromInt(b.total_repos)) else 0.0;
+            const ga = if (a.valid_repos > 0) a.sum_delta_rt / @as(f64, @floatFromInt(a.valid_repos)) else 0.0;
+            const gb = if (b.valid_repos > 0) b.sum_delta_rt / @as(f64, @floatFromInt(b.valid_repos)) else 0.0;
             if (ga != gb) return ga < gb;
             return a.fired_repos > b.fired_repos;
         }
     }.lessThan);
 
     try w.print(
-        "COMPILER PASS ROI MATRIX (git_sha={s}, target={s}, {d} records; negative RT = pass sped up runtime):\n",
-        .{ records[0].git_sha, records[0].target, records.len },
+        "COMPILER PASS ROI MATRIX (git_sha={s}, target={s}{s}, {d} records; negative RT = pass sped up runtime):\n",
+        .{ records[0].git_sha, records[0].target, if (mixed_meta) " [WARNING: mixed git_sha/target — filter with --git-sha]" else "", records.len },
     );
-    try w.writeAll("  PASS                   | FIRED  | SUBSUMED | GEOMEAN RT | BEST RT WIN               | AVG CT  | ENABLES\n");
-    try w.writeAll("  -----------------------+--------+----------+------------+---------------------------+---------+----------------------\n");
+    try w.writeAll("  PASS                   | FIRED  | SUBSUMED | BAD  | GEOMEAN RT | BEST RT WIN               | AVG CT  | ENABLES\n");
+    try w.writeAll("  -----------------------+--------+----------+------+------------+---------------------------+---------+----------------------\n");
 
     var b_geo: [24]u8 = undefined;
     var b_best: [24]u8 = undefined;
     var b_fired: [16]u8 = undefined;
+    var b_bad: [16]u8 = undefined;
     var b_best_col: [48]u8 = undefined;
 
     for (summaries.items) |s| {
-        const denom = @as(f64, @floatFromInt(@max(1, s.total_repos)));
+        const denom = @as(f64, @floatFromInt(@max(1, s.valid_repos)));
+        const ct_denom = @as(f64, @floatFromInt(@max(1, s.total_repos)));
         const geo_rt = s.sum_delta_rt / denom;
-        const avg_ct_ms = (@as(f64, @floatFromInt(s.sum_wall_ns)) / denom) / 1_000_000.0;
+        const avg_ct_ms = (@as(f64, @floatFromInt(s.sum_wall_ns)) / ct_denom) / 1_000_000.0;
         const fired_s = std.fmt.bufPrint(&b_fired, "{d}/{d}", .{ s.fired_repos, s.total_repos }) catch "0/0";
+        const bad_count = s.miscompiled_repos + s.crashed_repos;
+        const bad_s = if (bad_count > 0)
+            std.fmt.bufPrint(&b_bad, "{d}!", .{bad_count}) catch "!"
+        else
+            "0";
         const geo_s = fmtPct(&b_geo, geo_rt);
         const best_col = if (s.best_delta_rt < -0.005)
             std.fmt.bufPrint(&b_best_col, "{s} ({s})", .{ fmtPct(&b_best, s.best_delta_rt), s.best_repo }) catch "-"
@@ -589,8 +631,8 @@ pub fn renderSummaryReport(gpa: Allocator, records: []const AuditRecord) ![]u8 {
             "-";
 
         try w.print(
-            "  {s: <22} | {s: >6} | {d: >8} | {s: >10} | {s: <25} | {d: >5.2}ms | {s}\n",
-            .{ s.name, fired_s, s.subsumed_repos, geo_s, best_col, avg_ct_ms, s.sample_enables },
+            "  {s: <22} | {s: >6} | {d: >8} | {s: >4} | {s: >10} | {s: <25} | {d: >5.2}ms | {s}\n",
+            .{ s.name, fired_s, s.subsumed_repos, bad_s, geo_s, best_col, avg_ct_ms, s.sample_enables },
         );
     }
     try w.writeAll("\nnext:\n  roc-bench passes --repo <repo_name>\n  roc-bench pass-audit --compiler <ReleaseFast+dev-diagnostics roc> --suite beat-c\n");

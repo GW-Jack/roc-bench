@@ -20,6 +20,15 @@ build_payload = |records| {
 	Str.to_utf8($s)
 }
 
+fnv_bytes : List(U8) -> U64
+fnv_bytes = |bs| {
+	var $h = 1469598103934665603.U64
+	for b in bs {
+		$h = ($h.bitwise_xor(b.to_u64())).times_wrap(1099511628211)
+	}
+	$h
+}
+
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
@@ -29,14 +38,21 @@ run! = |input| {
 	c1 = Deflate.compress(payload, 1)
 	c6 = Deflate.compress(payload, 6)
 
-	d1_len = match Deflate.decompress(c1) {
-		Ok(out) => List.len(out)
-		Err(_) => 0
+	d1 = match Deflate.decompress(c1) {
+		Ok(out) => out
+		Err(_) => crash "Deflate.decompress(c1) failed"
 	}
-	d6_len = match Deflate.decompress(c6) {
-		Ok(out) => List.len(out)
-		Err(_) => 0
+	if d1 != payload {
+		crash "Deflate level 1 roundtrip mismatch"
+	}
+	d6 = match Deflate.decompress(c6) {
+		Ok(out) => out
+		Err(_) => crash "Deflate.decompress(c6) failed"
+	}
+	if d6 != payload {
+		crash "Deflate level 6 roundtrip mismatch"
 	}
 
-	"roc_deflate=${orig_len.to_str()}:${List.len(c1).to_str()}:${List.len(c6).to_str()}:${d1_len.to_str()}:${d6_len.to_str()}"
+	chk = fnv_bytes(c1).bitwise_xor(fnv_bytes(c6)).bitwise_xor(fnv_bytes(d6))
+	"roc_deflate=${orig_len.to_str()}:${List.len(c1).to_str()}:${List.len(c6).to_str()}:${chk.to_str()}"
 }

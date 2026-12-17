@@ -27,7 +27,7 @@ run! = |input| {
 	d_hid = 64.U64
 	d_out = 16.U64
 	n_samples = 64.U64
-	epochs = 16.U64 + extra
+	epochs = 100.U64 + extra * 4
 
 	lr = 0.015.F32
 	mom = 0.85.F32

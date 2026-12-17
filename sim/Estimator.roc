@@ -111,7 +111,7 @@ Estimator := {
 		} else if k == 1 {
 			1
 		} else if k == 2 {
-			if arch == 1 { 3 } else { 2 }
+			if arch == 1 or arch == 3 { 3 } else { 2 }
 		} else {
 			4
 		}
@@ -246,9 +246,9 @@ Estimator := {
 		d = est.latent_dim
 		nu = 4.0
 
-		# 1. Calibrate machine noise scales sigma_{m, k} via Student-t4 EM on A/A null runs
+		# 1. Calibrate machine noise scales sigma_{m, k} via Student-t4 EM on A/A null runs (12 iterations)
 		var $sigma_mk = est.sigma_mk
-		for _ in 0.U64..<4 {
+		for _ in 0.U64..<12 {
 			var $num = Math.zeros(m_cnt * k_cnt)
 			var $den = Math.zeros(m_cnt * k_cnt)
 			# Weak prior pseudocounts so uncalibrated machines stay stable
@@ -388,18 +388,36 @@ Estimator := {
 						}
 					}
 				} else {
-					# Composition prior mean = sum of parent Z_means
+					# Composition prior mean = sum of parent Z_means;
+					# prior variance propagates parent posterior variances + interaction tau_int^2 (0.05^2),
+					# and still respects COMPILE_ONLY and sole-runtime-arch pinning.
 					var $pmean = Math.zeros(d)
+					var $pvar = Math.zeros(d)
 					for pidx in parents {
 						for j in 0.U64..<d {
 							$pmean = Math.add_at($pmean, j, Math.get_f64($z_mean, pidx * d + j))
+							$pvar = Math.add_at($pvar, j, Math.get_f64($z_cov, pidx * d * d + j * d + j).max(0.0))
 						}
 					}
-					# Interaction prior std = 0.05 (tight enough to share strength, loose enough for nonlinearity)
-					prior_prec = 1.0 / (0.05 * 0.05)
+					pin_prec = 1.0e6
 					for j in 0.U64..<d {
-						$prec = Math.set_f64($prec, x * d * d + j * d + j, prior_prec)
-						$rhs = Math.set_f64($rhs, x * d + j, prior_prec * Math.get_f64($pmean, j))
+						is_pinned = if regime == 2 and j >= 2 {
+							True
+						} else {
+							match sole_runtime {
+								Both => False
+								Sole(measured) => (j == 2 or j == 3) and j != measured
+							}
+						}
+						if is_pinned {
+							$prec = Math.set_f64($prec, x * d * d + j * d + j, pin_prec)
+							$rhs = Math.set_f64($rhs, x * d + j, 0.0)
+						} else {
+							prior_var = (Math.get_f64($pvar, j) + 0.05 * 0.05).max(0.0025)
+							prior_prec = 1.0 / prior_var
+							$prec = Math.set_f64($prec, x * d * d + j * d + j, prior_prec)
+							$rhs = Math.set_f64($rhs, x * d + j, prior_prec * Math.get_f64($pmean, j))
+						}
 					}
 				}
 			}
@@ -468,10 +486,50 @@ Estimator := {
 				}
 
 				if last_pass {
-					cov = Math.cholesky_invert(chol_prec, d)
-					chol_cov = Math.cholesky(cov, d)
+					var $cov = Math.cholesky_invert(chol_prec, d)
+					# Empirical between-repo heterogeneity inflation (random-effects variance):
+					# When residuals `res_mean` open, subtracting `r_diff` in Step 2a makes `chol_prec`
+					# reflect only within-cell measurement noise, collapsing `z_cov` by up to 45x on
+					# heterogeneous corpora. Add the empirical variance of the mean across observed
+					# repos (`sum r_p^2 / (R * (R - 1))`) back onto the factor diagonal before Cholesky.
+					for f in 0.U64..<d {
+						k_for_f = if f == 0 {
+							0.U64
+						} else if f == 1 {
+							1.U64
+						} else if f == 4 {
+							3.U64
+						} else {
+							2.U64
+						}
+						# Count observed repos for (x, f) and accumulate squared fitted residuals
+						var $r_cnt = 0.U64
+						var $sum_r2 = 0.0
+						for p_idx in 0.U64..<p_cnt {
+							var $seen_pf = False
+							for obs in obs_list {
+								if obs.x != obs.x_ref and (obs.x == x or obs.x_ref == x) and obs.p == p_idx {
+									if machine_factor(est.machine_arch, obs.m, k_for_f) == f {
+										$seen_pf = True
+										break
+									}
+								}
+							}
+							if $seen_pf {
+								$r_cnt = $r_cnt + 1
+								rm = Math.get_f64($res_mean, (x * p_cnt + p_idx) * k_cnt + k_for_f)
+								$sum_r2 = $sum_r2 + rm * rm
+							}
+						}
+						if $r_cnt >= 2 and $sum_r2 > 0.0 {
+							rf = $r_cnt.to_f64()
+							between_var_of_mean = $sum_r2 / (rf * (rf - 1.0))
+							$cov = Math.add_at($cov, f * d + f, between_var_of_mean)
+						}
+					}
+					chol_cov = Math.cholesky($cov, d)
 					for idx in 0.U64..<(d * d) {
-						$z_cov = Math.set_f64($z_cov, p_off + idx, Math.get_f64(cov, idx))
+						$z_cov = Math.set_f64($z_cov, p_off + idx, Math.get_f64($cov, idx))
 						$z_chol = Math.set_f64($z_chol, p_off + idx, Math.get_f64(chol_cov, idx))
 					}
 				}
@@ -485,38 +543,53 @@ Estimator := {
 			if outer >= $open_at {
 				var $r_sum = Math.zeros(n * p_cnt * k_cnt)
 				var $r_wt = Math.zeros(n * p_cnt * k_cnt)
-				var $r_prec = Math.zeros(n * p_cnt * k_cnt)
 				var $r_pred = Math.zeros(n * p_cnt * k_cnt)
 				for obs in obs_list {
-					if obs.x != obs.x_ref and obs.x > 0 {
+					if obs.x != obs.x_ref {
 						for k in 0.U64..<k_cnt {
 							f = machine_factor(est.machine_arch, obs.m, k)
 							s = Math.get_f64($sigma_mk, obs.m * k_cnt + k)
 							s2 = obs_var(obs, k, s)
 							y = obs_y(obs, k)
 							sys_diff = Math.get_f64($z_mean, obs.x * d + f) - Math.get_f64($z_mean, obs.x_ref * d + f)
-							r_ref = Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
-							raw_res = y - sys_diff + r_ref
-							cur_r = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
-							err = raw_res - cur_r
-							wt = if outer == $open_at {
-								1.0 / s2
-							} else {
-								(nu + 1.0) / (nu * s2 + err * err)
+							if obs.x > 0 {
+								r_ref = Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
+								raw_res = y - sys_diff + r_ref
+								cur_r = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
+								err = raw_res - cur_r
+								wt = if outer == $open_at {
+									1.0 / s2
+								} else {
+									(nu + 1.0) / (nu * s2 + err * err)
+								}
+								ridx = (obs.x * p_cnt + obs.p) * k_cnt + k
+								$r_sum = Math.add_at($r_sum, ridx, wt * raw_res)
+								$r_wt = Math.add_at($r_wt, ridx, wt)
+								$r_pred = Math.add_at($r_pred, ridx, wt * Math.get_f64($z_mean, obs.x * d + f))
 							}
-							ridx = (obs.x * p_cnt + obs.p) * k_cnt + k
-							$r_sum = Math.add_at($r_sum, ridx, wt * raw_res)
-							$r_wt = Math.add_at($r_wt, ridx, wt)
-							$r_prec = Math.add_at($r_prec, ridx, 1.0 / s2)
-							$r_pred = Math.add_at($r_pred, ridx, wt * Math.get_f64($z_mean, obs.x * d + f))
+							if obs.x_ref > 0 {
+								r_x = Math.get_f64($res_mean, (obs.x * p_cnt + obs.p) * k_cnt + k)
+								raw_res_ref = r_x - (y - sys_diff)
+								cur_r_ref = Math.get_f64($res_mean, (obs.x_ref * p_cnt + obs.p) * k_cnt + k)
+								err_ref = raw_res_ref - cur_r_ref
+								wt_ref = if outer == $open_at {
+									1.0 / s2
+								} else {
+									(nu + 1.0) / (nu * s2 + err_ref * err_ref)
+								}
+								ridx_ref = (obs.x_ref * p_cnt + obs.p) * k_cnt + k
+								$r_sum = Math.add_at($r_sum, ridx_ref, wt_ref * raw_res_ref)
+								$r_wt = Math.add_at($r_wt, ridx_ref, wt_ref)
+								$r_pred = Math.add_at($r_pred, ridx_ref, wt_ref * Math.get_f64($z_mean, obs.x_ref * d + f))
+							}
 						}
 					}
 				}
 				for ridx in 0.U64..<(n * p_cnt * k_cnt) {
 					sw = Math.get_f64($r_wt, ridx)
-					sp = Math.get_f64($r_prec, ridx)
-					if sw > 1.0e-6 and sp > 1.0e-6 {
-						v_obs = 1.0 / sp
+					if sw > 1.0e-6 {
+						# Use Student-t4 effective precision `sw` so outlier runs don't over-tighten v_obs
+						v_obs = 1.0 / sw
 						u_bar = Math.get_f64($r_sum, ridx) / sw
 						# Empirical-Bayes adaptive variance: stays tiny unless evidence exceeds ~3 sigma
 						excess = u_bar * u_bar - 9.0 * v_obs

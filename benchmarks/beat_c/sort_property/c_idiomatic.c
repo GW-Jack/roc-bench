@@ -74,6 +74,7 @@ static void merge_sort_rec(uint8_t *a, uint8_t *scratch, size_t n, size_t elem_s
     size_t mid = n / 2;
     merge_sort_rec(a, scratch, mid, elem_size, cmp);
     merge_sort_rec(a + mid * elem_size, scratch, n - mid, elem_size, cmp);
+    if (cmp(a + (mid - 1) * elem_size, a + mid * elem_size) <= 0) return;
 
     size_t i = 0, j = mid, k = 0;
     while (i < mid && j < n) {
@@ -180,35 +181,53 @@ static int cmp_inconsistent_pair(const void *a, const void *b) {
     return 1;
 }
 
-static char *str_from_pair(Pair p) {
-    char *s = (char *)tracked_malloc(64);
-    snprintf(s, 64, "sort property item %012llu at input position %012llu",
-             (unsigned long long)p.key, (unsigned long long)p.original);
-    return s;
+typedef struct {
+    char *ptr;
+    size_t len;
+} OwnedStr;
+
+static inline void write_u64_12(char *dst, uint64_t v) {
+    for (int i = 11; i >= 0; i--) {
+        dst[i] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
 }
 
-static Pair pair_from_str(const char *s) {
-    const char *prefix = "sort property item ";
-    const char *sep = " at input position ";
-    const char *p = strstr(s, prefix);
-    if (!p) return (Pair){1000000000ULL, 1000000000ULL};
-    p += strlen(prefix);
-    const char *q = strstr(p, sep);
-    if (!q) return (Pair){1000000000ULL, 1000000000ULL};
-    uint64_t key = strtoull(p, NULL, 10);
-    uint64_t orig = strtoull(q + strlen(sep), NULL, 10);
-    return (Pair){key, orig};
+static inline uint64_t parse_u64_12(const char *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 12; i++) {
+        v = v * 10ULL + (uint64_t)(unsigned char)(p[i] - '0');
+    }
+    return v;
+}
+
+static OwnedStr str_from_pair(Pair p) {
+    char *s = (char *)tracked_malloc(64);
+    memcpy(s, "sort property item ", 19);
+    write_u64_12(s + 19, p.key);
+    memcpy(s + 31, " at input position ", 19);
+    write_u64_12(s + 50, p.original);
+    s[62] = '\0';
+    return (OwnedStr){s, 62};
+}
+
+static Pair pair_from_str(OwnedStr s) {
+    if (s.len != 62 || memcmp(s.ptr, "sort property item ", 19) != 0 ||
+        memcmp(s.ptr + 31, " at input position ", 19) != 0) {
+        return (Pair){1000000000ULL, 1000000000ULL};
+    }
+    return (Pair){parse_u64_12(s.ptr + 19), parse_u64_12(s.ptr + 50)};
 }
 
 static int cmp_str_pair(const void *a, const void *b) {
-    Pair pa = pair_from_str(*(const char *const *)a);
-    Pair pb = pair_from_str(*(const char *const *)b);
+    Pair pa = pair_from_str(*(const OwnedStr *)a);
+    Pair pb = pair_from_str(*(const OwnedStr *)b);
     return (pa.key > pb.key) - (pa.key < pb.key);
 }
 
 static int cmp_inconsistent_str(const void *a, const void *b) {
-    size_t la = strlen(*(const char *const *)a);
-    size_t lb = strlen(*(const char *const *)b);
+    size_t la = ((const OwnedStr *)a)->len;
+    size_t lb = ((const OwnedStr *)b)->len;
     return ((la + lb) % 2 == 0) ? 1 : -1;
 }
 
@@ -335,12 +354,12 @@ static bool check_shape(int shape, size_t len, uint64_t seed) {
 
     /* 5. Heap-allocated strings */
     if (ok) {
-        char **strs = (char **)tracked_malloc(len * sizeof(char *));
+        OwnedStr *strs = (OwnedStr *)tracked_malloc(len * sizeof(OwnedStr));
         for (size_t i = 0; i < len; i++) strs[i] = str_from_pair(pairs[i]);
-        stable_sort_generic(strs, len, sizeof(char *), cmp_str_pair);
+        stable_sort_generic(strs, len, sizeof(OwnedStr), cmp_str_pair);
         for (size_t i = 0; i < len; i++) work[i] = pair_from_str(strs[i]);
         if (!check_stable_sorted(work, len)) ok = false;
-        for (size_t i = 0; i < len; i++) free(strs[i]);
+        for (size_t i = 0; i < len; i++) free(strs[i].ptr);
         free(strs);
     }
 
@@ -367,12 +386,12 @@ static bool check_shape(int shape, size_t len, uint64_t seed) {
 
     /* 9. Inconsistent string comparator */
     if (ok) {
-        char **strs = (char **)tracked_malloc(len * sizeof(char *));
+        OwnedStr *strs = (OwnedStr *)tracked_malloc(len * sizeof(OwnedStr));
         for (size_t i = 0; i < len; i++) strs[i] = str_from_pair(pairs[i]);
-        stable_sort_generic(strs, len, sizeof(char *), cmp_inconsistent_str);
+        stable_sort_generic(strs, len, sizeof(OwnedStr), cmp_inconsistent_str);
         for (size_t i = 0; i < len; i++) work[i] = pair_from_str(strs[i]);
         if (!is_permutation(work, pairs, len)) ok = false;
-        for (size_t i = 0; i < len; i++) free(strs[i]);
+        for (size_t i = 0; i < len; i++) free(strs[i].ptr);
         free(strs);
     }
 

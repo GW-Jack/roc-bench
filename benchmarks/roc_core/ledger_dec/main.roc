@@ -96,7 +96,7 @@ apply_tx = |accts, tx|
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	n_txs = 250000.U64 + extra * 5000
+	n_txs = 1250000.U64 + extra * 25000
 	n_accts = 64.U64
 
 	var $accts = List.repeat(1000.0.Dec, n_accts)

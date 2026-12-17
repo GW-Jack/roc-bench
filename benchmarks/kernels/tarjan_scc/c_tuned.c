@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const size_t v = 80000 + (size_t)extra * 1000;
+    const size_t v = 320000 + (size_t)extra * 4000;
 
     uint32_t *edges = (uint32_t *)malloc(v * 4 * sizeof(uint32_t));
     if (!edges) return 1;

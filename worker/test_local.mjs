@@ -74,10 +74,13 @@ const ctx = {
 const env = {
   ARCHIVE: r2Bucket,
   ADMIN_TOKEN: "test-secret",
+  UPLOAD_TOKEN: "upload-secret",
   DEFAULT_ROC_BIN: "roc",
 };
 
 const coord = new CoordinatorDOBase(ctx, env, wasmMod);
+const uploadHdr = { authorization: "Bearer upload-secret" };
+const adminHdr = { authorization: "Bearer test-secret" };
 
 async function call(method, urlPath, body, headers = {}) {
   const req = new Request(`https://roc-bench.example${urlPath}`, {
@@ -93,39 +96,67 @@ async function call(method, urlPath, body, headers = {}) {
   };
 }
 
-// 1. Health
+// 1. Health & Security fail-closed / auth checks
 {
   const r = await call("GET", "/api/health");
   assert.equal(r.status, 200);
   assert.equal(r.text.trim(), "OK|roc-bench-coordinator-v1|opt");
+
+  // Unauthenticated writes must be rejected with 401
+  assert.equal((await call("POST", "/api/workers/register", "WORKER|anon|0|public-signed||-")).status, 401);
+  assert.equal((await call("POST", "/api/repos/register", "REPO|anon|general|public|1.0|0||.")).status, 401);
+  assert.equal((await call("POST", "/api/variants/register", "VARIANT|anon|try|tier2|-|u|roc|-|-|auto")).status, 401);
+
+  // Fail-closed when ADMIN_TOKEN and UPLOAD_TOKEN are both unset
+  const noTokDo = new CoordinatorDOBase({ storage: { sql: createSqlStorage() }, waitUntil() {} }, { DEFAULT_ROC_BIN: "roc" }, wasmMod);
+  const noTokResp = await noTokDo.fetch(new Request("https://roc-bench.example/api/variants/register", { method: "POST", body: "VARIANT|x|try|tier1|-|u|roc|-|-|auto" }));
+  assert.equal(noTokResp.status, 401, "missing tokens must fail closed");
+
+  // Caller-supplied artifact: compiler_path and wire injection must be rejected
+  assert.equal(
+    (await call("POST", "/api/variants/register", "VARIANT|evil|try|tier2|-|u|artifact:arm64-macos:deadbeef:zstd|-|-|auto", uploadHdr)).status,
+    400,
+  );
+  assert.equal(
+    (await call("POST", "/api/repos/register", "REPO|evil;;CMD|general|public|1.0|0||.", uploadHdr)).status,
+    400,
+  );
 }
 
 // 2. Register workers (volunteer public-signed + cloud all-cloud-sandbox)
 {
-  const w0 = await call("POST", "/api/workers/register", "WORKER|volunteer-node|0|public-signed||pub0");
+  const w0 = await call("POST", "/api/workers/register", "WORKER|volunteer-node|0|public-signed||pub0", uploadHdr);
   assert.equal(w0.text.trim(), "OK|0");
-  const w1 = await call("POST", "/api/workers/register", "WORKER|cloud-sandbox|0|all-cloud-sandbox|jack|pub1");
+  const w1 = await call("POST", "/api/workers/register", "WORKER|cloud-sandbox|0|all-cloud-sandbox|jack|pub1", uploadHdr);
   assert.equal(w1.text.trim(), "OK|1");
+  // Duplicate worker registration must be idempotent
+  const w1Dup = await call("POST", "/api/workers/register", "WORKER|cloud-sandbox|0|all-cloud-sandbox|jack|pub1", uploadHdr);
+  assert.equal(w1Dup.text.trim(), "OK|1");
   // An x86 worker that never reports: with it in the fleet, a verdict has to answer for x86 too.
-  const w2 = await call("POST", "/api/workers/register", "WORKER|x86-node|1|public-signed||pub2");
+  const w2 = await call("POST", "/api/workers/register", "WORKER|x86-node|1|public-signed||pub2", uploadHdr);
   assert.equal(w2.text.trim(), "OK|2");
 }
 
 // 3. Register repos (2 public + 1 private)
 {
-  const r0 = await call("POST", "/api/repos/register", "REPO|collatz_400k|int/branch|public|1.0|1||benchmarks/beat_c/collatz_400k");
+  const r0 = await call("POST", "/api/repos/register", "REPO|collatz_400k|int/branch|public|1.0|1||benchmarks/beat_c/collatz_400k", uploadHdr);
   assert.ok(r0.text.startsWith("OK|0|"));
-  const r1 = await call("POST", "/api/repos/register", "REPO|sieve_2m|arr/strided|public|1.0|1||benchmarks/beat_c/sieve_2m");
+  // Duplicate repo registration must be idempotent
+  const r0Dup = await call("POST", "/api/repos/register", "REPO|collatz_400k|int/branch|public|1.0|1||benchmarks/beat_c/collatz_400k", uploadHdr);
+  assert.ok(r0Dup.text.startsWith("OK|0|"));
+  const r1 = await call("POST", "/api/repos/register", "REPO|sieve_2m|arr/strided|public|1.0|1||benchmarks/beat_c/sieve_2m", uploadHdr);
   assert.ok(r1.text.startsWith("OK|1|"));
-  const r2 = await call("POST", "/api/repos/register", "REPO|binary_trees|adt/arc|private|1.0|1|cloud-sandbox|private");
+  const r2 = await call("POST", "/api/repos/register", "REPO|binary_trees|adt/arc|private|1.0|1|cloud-sandbox|private", uploadHdr);
   assert.ok(r2.text.startsWith("OK|2|"));
 }
 
-// 4. Register Tier-1 monotone win & Stage 2 boundary PR
+// 4. Register Tier-1 monotone win & Stage 2 boundary PR (even if caller requests tier2, forced to tier1!)
 {
-  const v1 = await call("POST", "/api/variants/register", "VARIANT|monotone-arc-win|try|tier1|-|jack|roc-cand|blake3-1|-|monotone");
+  const v1 = await call("POST", "/api/variants/register", "VARIANT|monotone-arc-win|try|tier2|-|jack|roc-cand|blake3-1|forged-sig|monotone", uploadHdr);
   assert.equal(v1.text.trim(), "OK|1");
-  const v2 = await call("POST", "/api/variants/register", "VARIANT|boundary-regalloc|try|tier1|-|jack|roc-cand2|blake3-2|-|boundary");
+  const logsPre = await call("GET", "/api/export/logs");
+  assert.ok(logsPre.text.includes("VARIANT|1|monotone-arc-win|try|tier1|-|jack|roc-cand|blake3-1|-|monotone|speed"), "trust must be forced to tier1 on register");
+  const v2 = await call("POST", "/api/variants/register", "VARIANT|boundary-regalloc|try|tier1|-|jack|roc-cand2|blake3-2|-|boundary", uploadHdr);
   assert.equal(v2.text.trim(), "OK|2");
 }
 
@@ -133,30 +164,56 @@ async function call(method, urlPath, body, headers = {}) {
 {
   const unauth = await call("POST", "/api/variants/approve", "APPROVE|1|sig-maint");
   assert.equal(unauth.status, 401);
-  const auth = await call("POST", "/api/variants/approve", "APPROVE|1|sig-maint", { authorization: "Bearer test-secret" });
+  const uploadOnly = await call("POST", "/api/variants/approve", "APPROVE|1|sig-maint", uploadHdr);
+  assert.equal(uploadOnly.status, 401, "upload token must not be allowed to approve variants");
+  const auth = await call("POST", "/api/variants/approve", "APPROVE|1|sig-maint", adminHdr);
   assert.equal(auth.status, 200);
   assert.equal(auth.text.trim(), "OK|approved");
 }
 
 // 6. Poll leases & submit calibrated A/A, C anchors, and paired runs
 for (let i = 0; i < 3; i++) {
-  const poll = await call("POST", "/api/jobs/poll", "POLL|1");
+  const poll = await call("POST", "/api/jobs/poll", "POLL|1", uploadHdr);
   assert.ok(poll.text.startsWith("JOB|"), `expected JOB, got ${poll.text}`);
-  const lid = poll.text.split("|")[1];
-  const sub = await call("POST", "/api/jobs/submit", `RESULT|${lid}|0|0|0|1|0.005|-0.005|0.003|0.0|0|hash-aa|0.0|1|sig-aa-${i}`);
+  const jp = poll.text.trim().split("|");
+  const lid = jp[1];
+  const p = jp[4];
+  const sub = await call("POST", "/api/jobs/submit", `RESULT|${lid}|0|0|${p}|1|0.005|-0.005|0.003|0.0|0|hash-aa|0.0|1|sig-aa-${i}`, uploadHdr);
   assert.equal(sub.text.trim(), "OK|recorded");
 }
-await call("POST", "/api/jobs/submit", "RESULT|0|0|0|0|1|0|0|0.10|0.05|1|hash-c0|0|0|sig-c0");
-await call("POST", "/api/jobs/submit", "RESULT|0|0|0|1|1|0|0|0.25|0.10|1|hash-c1|0|0|sig-c1");
-await call("POST", "/api/jobs/submit", "RESULT|0|0|0|2|1|0|0|1.10|0.50|1|hash-c2|0|0|sig-c2");
+await call("POST", "/api/jobs/submit", "RESULT|0|0|0|0|1|0|0|0.10|0.05|1|hash-c0|0|0|sig-c0", uploadHdr);
+await call("POST", "/api/jobs/submit", "RESULT|0|0|0|1|1|0|0|0.25|0.10|1|hash-c1|0|0|sig-c1", uploadHdr);
+await call("POST", "/api/jobs/submit", "RESULT|0|0|0|2|1|0|0|1.10|0.50|1|hash-c2|0|0|sig-c2", uploadHdr);
 
-await call("POST", "/api/jobs/submit", "RESULT|0|1|0|0|1|0.02|0.04|-0.16|-0.06|0|hash-m0|-0.02|0|sig-m0");
-await call("POST", "/api/jobs/submit", "RESULT|0|1|0|1|1|0.02|0.035|-0.17|-0.05|0|hash-m1|-0.015|0|sig-m1");
-await call("POST", "/api/jobs/submit", "RESULT|0|1|0|2|1|0.02|0.045|-0.15|-0.07|0|hash-m2|-0.01|0|sig-m2");
+await call("POST", "/api/jobs/submit", "RESULT|0|1|0|0|1|0.02|0.04|-0.16|-0.06|0|hash-m0|-0.02|0|sig-m0", uploadHdr);
+await call("POST", "/api/jobs/submit", "RESULT|0|1|0|1|1|0.02|0.035|-0.17|-0.05|0|hash-m1|-0.015|0|sig-m1", uploadHdr);
+await call("POST", "/api/jobs/submit", "RESULT|0|1|0|2|1|0.02|0.045|-0.15|-0.07|0|hash-m2|-0.01|0|sig-m2", uploadHdr);
 
-await call("POST", "/api/jobs/submit", "RESULT|0|2|0|0|1|0.00|0.01|-0.09|0.00|0|hash-b0|0.00|0|sig-b0");
-await call("POST", "/api/jobs/submit", "RESULT|0|2|0|1|1|0.00|0.01|-0.10|0.00|0|hash-b1|0.00|0|sig-b1");
-await call("POST", "/api/jobs/submit", "RESULT|0|2|0|2|1|0.00|0.01|-0.08|0.00|0|hash-b2|0.00|0|sig-b2");
+await call("POST", "/api/jobs/submit", "RESULT|0|2|0|0|1|0.00|0.01|-0.09|0.00|0|hash-b0|0.00|0|sig-b0", uploadHdr);
+await call("POST", "/api/jobs/submit", "RESULT|0|2|0|1|1|0.00|0.01|-0.10|0.00|0|hash-b1|0.00|0|sig-b1", uploadHdr);
+await call("POST", "/api/jobs/submit", "RESULT|0|2|0|2|1|0.00|0.01|-0.08|0.00|0|hash-b2|0.00|0|sig-b2", uploadHdr);
+
+// 6b. Verify Ed25519 worker signature verification on /api/jobs/submit
+{
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const pubHex = [...rawPub].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const regW = await call("POST", "/api/workers/register", `WORKER|signed-worker|0|public-signed||${pubHex}`, uploadHdr);
+  assert.equal(regW.status, 200);
+  const swid = regW.text.trim().split("|")[1];
+
+  // Unsigned or bad signature must be rejected with 401
+  const badSub = await call("POST", "/api/jobs/submit", `RESULT|0|0|0|0|${swid}|0|0|0|0|0|hash-s|0|1|-`, uploadHdr);
+  assert.equal(badSub.status, 401, "missing Ed25519 worker signature must be rejected");
+
+  // Valid Ed25519 signature over lid|x|x_ref|p|m|hash must succeed
+  const signMsg = `0|0|0|0|${swid}|hash-s`;
+  const sigBuf = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, new TextEncoder().encode(signMsg)));
+  const sigHex = [...sigBuf].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const okSub = await call("POST", "/api/jobs/submit", `RESULT|0|0|0|0|${swid}|0|0|0|0|0|hash-s|0|1|${sigHex}`, uploadHdr);
+  assert.equal(okSub.status, 200);
+  assert.equal(okSub.text.trim(), "OK|recorded");
+}
 
 await Promise.all(pending);
 
@@ -177,6 +234,7 @@ await Promise.all(pending);
 // 8. Verify live /snapshot.txt, R2 backup archive, and portable log export (including worker_sig!)
 {
   const snap1 = await call("GET", "/snapshot.txt");
+  await Promise.all(pending);
   const snap2 = await call("GET", "/snapshot.txt"); // cache hit
   assert.equal(snap1.text, snap2.text);
   assert.ok(snap1.text.includes("FORMAT|roc-bench-snapshot-v1"));
@@ -250,14 +308,14 @@ await Promise.all(pending);
 // 9a. Opt levels: a variant keeps the one it was registered with, an unknown one is refused,
 // workers are told both sides of a job, and main's is fixed once something is measured against it.
 {
-  const v = await call("POST", "/api/variants/register", "VARIANT|native-try|try|tier1|-|jack|roc-cand3|blake3-3|-|auto|native");
+  const v = await call("POST", "/api/variants/register", "VARIANT|native-try|try|tier1|-|jack|roc-cand3|blake3-3|-|auto|native", uploadHdr);
   assert.ok(v.text.startsWith("OK|"));
-  const bad = await call("POST", "/api/variants/register", "VARIANT|bad|try|tier1|-|jack|roc|b|-|auto|fastest");
+  const bad = await call("POST", "/api/variants/register", "VARIANT|bad|try|tier1|-|jack|roc|b|-|auto|fastest", uploadHdr);
   assert.equal(bad.status, 400);
   const logs = await call("GET", "/api/export/logs");
   assert.ok(logs.text.split("\n").some((l) => l.startsWith("VARIANT|") && l.includes("|native-try|") && l.endsWith("|native")));
   assert.ok(logs.text.split("\n").some((l) => l.startsWith("VARIANT|0|main|") && l.endsWith("|speed")));
-  const poll = await call("POST", "/api/jobs/poll", "POLL|1");
+  const poll = await call("POST", "/api/jobs/poll", "POLL|1", uploadHdr);
   assert.ok(poll.text.startsWith("JOB|"), `expected JOB, got ${poll.text}`);
   const job = poll.text.trim().split("|");
   assert.equal(job.length, 16, `a JOB carries the opt level of both compilers: ${poll.text}`);
@@ -266,7 +324,7 @@ await Promise.all(pending);
     "POST",
     "/api/artifacts/register",
     "ARTIFACT|0|arm64-macos|abcdef0123456789abcdef0123456789|0e3bb199|zstd|72500000|-|native",
-    { authorization: "Bearer test-secret" },
+    adminHdr,
   );
   assert.equal(fixed.status, 409, "main's opt level must not change once observations exist");
 }
@@ -275,18 +333,18 @@ await Promise.all(pending);
 // published for arm64-macos alone here, so an x86_64-linux worker gets no job, and gets one
 // once main is published for its target.
 {
-  const reg = await call("POST", "/api/workers/register", "WORKER|linux-x64|1|all-cloud-sandbox|jack|-");
+  const reg = await call("POST", "/api/workers/register", "WORKER|linux-x64|1|all-cloud-sandbox|jack|-", uploadHdr);
   const wid = reg.text.trim().split("|")[1];
-  const none = await call("POST", "/api/jobs/poll", `POLL|${wid}`);
+  const none = await call("POST", "/api/jobs/poll", `POLL|${wid}`, uploadHdr);
   assert.equal(none.text.trim(), "IDLE|no_binary_of_main_for_this_worker");
   const pub = await call(
     "POST",
     "/api/artifacts/register",
     "ARTIFACT|0|x86_64-linux|1111111111111111aaaaaaaaaaaaaaaa|0e3bb199|zstd|72500000|-",
-    { authorization: "Bearer test-secret" },
+    adminHdr,
   );
   assert.equal(pub.status, 200);
-  const some = await call("POST", "/api/jobs/poll", `POLL|${wid}`);
+  const some = await call("POST", "/api/jobs/poll", `POLL|${wid}`, uploadHdr);
   assert.ok(some.text.startsWith("JOB|"), `expected JOB, got ${some.text}`);
   assert.ok(some.text.includes("|artifact:x86_64-linux:1111111111111111aaaaaaaaaaaaaaaa:zstd|"));
 }
@@ -295,7 +353,7 @@ await Promise.all(pending);
 {
   const tail = "|0.011000|0.022000|0.033000|0.044000";
   const zeros = Array(18).fill("0").join("|");
-  const sub = await call("POST", "/api/jobs/submit", `RESULT|0|2|0|0|1|0.00|0.01|-0.09|0.00|0|hash-se|0.00|0|sig-se|${zeros}${tail}`);
+  const sub = await call("POST", "/api/jobs/submit", `RESULT|0|2|0|0|1|0.00|0.01|-0.09|0.00|0|hash-se|0.00|0|sig-se|${zeros}${tail}`, uploadHdr);
   assert.equal(sub.text.trim(), "OK|recorded");
   const forEngine = coord["serializeForEngine"]("gaps", "", "").split("\n").filter((l) => l.startsWith("OBS|"));
   assert.ok(forEngine[forEngine.length - 1].endsWith(tail), `engine OBS line lacks the standard errors: ${forEngine[forEngine.length - 1]}`);
@@ -328,7 +386,7 @@ if (fs.existsSync(nativeBin)) {
   const linesOf = async (tag) => (await call("GET", "/api/export/logs")).text.split("\n").filter((l) => l.startsWith(`${tag}|`));
 
   // A candidate with two binaries: one of its own, and one that is also main's.
-  const reg = await call("POST", "/api/variants/register", "VARIANT|doomed|try|tier1|-|jack|roc|b3|-|auto|speed");
+  const reg = await call("POST", "/api/variants/register", "VARIANT|doomed|try|tier1|-|jack|roc|b3|-|auto|speed", uploadHdr);
   const vid = reg.text.trim().split("|")[1];
   const own = "2222222222222222bbbbbbbbbbbbbbbb";
   const mains = "abcdef0123456789abcdef0123456789";
@@ -353,7 +411,7 @@ if (fs.existsSync(nativeBin)) {
   assert.ok(r2Store.has(`artifacts/keep/arm64-macos/${mains}`), "a binary main also published must stay");
   assert.ok([...r2Store.keys()].some((k) => k.startsWith("backups/pre-reset-")), "the store is backed up before it is cleared");
   assert.equal((await call("GET", "/api/artifacts/resolve?ref=main&target=arm64-macos")).status, 200);
-  assert.equal((await call("POST", "/api/variants/register", "VARIANT|next|try|tier1|-|jack|roc|b3|-|auto|speed")).text.trim(), "OK|1");
+  assert.equal((await call("POST", "/api/variants/register", "VARIANT|next|try|tier1|-|jack|roc|b3|-|auto|speed", uploadHdr)).text.trim(), "OK|1");
 
   const all = await call("POST", "/api/admin/reset", "RESET|confirm|main", admin);
   assert.ok(all.text.trim().endsWith("|main=unpublished"), all.text);

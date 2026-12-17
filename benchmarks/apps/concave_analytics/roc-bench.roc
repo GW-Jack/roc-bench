@@ -1,8 +1,8 @@
 # roc-bench manifest — GW-Jack/concave real-world package (analytics)
 manifest = {
     name: "concave_analytics",
-    suite: "apps",
-    mode: "test",
+    suite: "compile-time",
+    mode: "check",
     archetype: "app/analytics",
     roc_entry: ".upstream/packages/analytics/Analytics.roc",
     run_args: [],

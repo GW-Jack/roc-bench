@@ -69,6 +69,7 @@ static uint64_t *random_keys(size_t len, uint64_t seed, uint64_t modulus) {
         size_t mid = n >> 1;                                                     \
         NAME##_rec(a, s, mid);                                                   \
         NAME##_rec(a + mid, s, n - mid);                                         \
+        if (LE_EXPR(a[mid - 1], a[mid])) return;                                 \
         size_t i = 0, j = mid, k = 0;                                            \
         while (i < mid && j < n) {                                               \
             if (LE_EXPR(a[i], a[j])) s[k++] = a[i++];                            \
@@ -120,7 +121,12 @@ static inline void write_u64_12(char *dst, uint64_t v) {
     }
 }
 
-static char *str_from_pair(Pair p) {
+typedef struct {
+    char *ptr;
+    size_t len;
+} OwnedStr;
+
+static OwnedStr str_from_pair(Pair p) {
     /* Exact 62-byte format: "sort property item %012llu at input position %012llu" */
     char *s = (char *)tracked_malloc(64);
     memcpy(s, "sort property item ", 19);
@@ -128,18 +134,18 @@ static char *str_from_pair(Pair p) {
     memcpy(s + 31, " at input position ", 19);
     write_u64_12(s + 50, p.original);
     s[62] = '\0';
-    return s;
+    return (OwnedStr){s, 62};
 }
 
-static inline Pair pair_from_str(const char *s) {
-    return (Pair){parse_u64_12(s + 19), parse_u64_12(s + 50)};
+static inline Pair pair_from_str(OwnedStr s) {
+    return (Pair){parse_u64_12(s.ptr + 19), parse_u64_12(s.ptr + 50)};
 }
 
-#define LE_STR_KEY(a, b) (parse_u64_12((a) + 19) <= parse_u64_12((b) + 19))
-#define LE_STR_INCONSISTENT(a, b) (((strlen(a) + strlen(b)) & 1U) != 0)
+#define LE_STR_KEY(a, b) (parse_u64_12((a).ptr + 19) <= parse_u64_12((b).ptr + 19))
+#define LE_STR_INCONSISTENT(a, b) ((((a).len + (b).len) & 1U) != 0)
 
-DEFINE_TYPED_SORT(sort_strs_key, char *, LE_STR_KEY)
-DEFINE_TYPED_SORT(sort_strs_inconsistent, char *, LE_STR_INCONSISTENT)
+DEFINE_TYPED_SORT(sort_strs_key, OwnedStr, LE_STR_KEY)
+DEFINE_TYPED_SORT(sort_strs_inconsistent, OwnedStr, LE_STR_INCONSISTENT)
 
 /* Indirect index sort for wide records. */
 static const Wide *g_wide_base = NULL;
@@ -283,12 +289,12 @@ static bool check_shape(int shape, size_t len, uint64_t seed) {
     }
 
     if (ok) {
-        char **strs = (char **)tracked_malloc(len * sizeof(char *));
+        OwnedStr *strs = (OwnedStr *)tracked_malloc(len * sizeof(OwnedStr));
         for (size_t i = 0; i < len; i++) strs[i] = str_from_pair(pairs[i]);
         sort_strs_key(strs, len);
         for (size_t i = 0; i < len; i++) work[i] = pair_from_str(strs[i]);
         if (!check_stable_sorted(work, len)) ok = false;
-        for (size_t i = 0; i < len; i++) free(strs[i]);
+        for (size_t i = 0; i < len; i++) free(strs[i].ptr);
         free(strs);
     }
 
@@ -311,12 +317,12 @@ static bool check_shape(int shape, size_t len, uint64_t seed) {
     }
 
     if (ok) {
-        char **strs = (char **)tracked_malloc(len * sizeof(char *));
+        OwnedStr *strs = (OwnedStr *)tracked_malloc(len * sizeof(OwnedStr));
         for (size_t i = 0; i < len; i++) strs[i] = str_from_pair(pairs[i]);
         sort_strs_inconsistent(strs, len);
         for (size_t i = 0; i < len; i++) work[i] = pair_from_str(strs[i]);
         if (!is_permutation(work, pairs, len)) ok = false;
-        for (size_t i = 0; i < len; i++) free(strs[i]);
+        for (size_t i = 0; i < len; i++) free(strs[i].ptr);
         free(strs);
     }
 

@@ -1,8 +1,8 @@
 # roc-bench manifest — GW-Jack/concave real-world package (monitor)
 manifest = {
     name: "concave_monitor",
-    suite: "apps",
-    mode: "test",
+    suite: "compile-time",
+    mode: "check",
     archetype: "app/telemetry",
     roc_entry: ".upstream/packages/monitor/Monitor.roc",
     run_args: [],

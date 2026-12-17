@@ -21,7 +21,9 @@ static double matmul_sum(const double *a, const double *bt, size_t n) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t n = 256 + (size_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    size_t n = 256 + (size_t)_extra;
     size_t nn = n * n;
     double *a = (double *)malloc(nn * sizeof(double));
     double *b = (double *)malloc(nn * sizeof(double));

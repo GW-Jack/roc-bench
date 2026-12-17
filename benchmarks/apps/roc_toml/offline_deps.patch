@@ -1,0 +1,9 @@
+--- a/package/main.roc
++++ b/package/main.roc
+@@ -4,5 +4,5 @@ package
+ 		Value,
+ 	]
+ 	{
+-		parser: "https://github.com/lukewilliamboswell/roc-parser/releases/download/2.0.0/7CLzCK6qUz7zmj6nvBxMEFu11HPwQTnCovKiyWzDSLTW.tar.zst",
++		parser: "../../../../vendor/roc_parser_2_0_0/main.roc",
+ 	}

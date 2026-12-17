@@ -17,7 +17,9 @@ static inline uint64_t hash_u64(uint64_t x) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    uint64_t n = 800000ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t n = 800000ULL + (uint64_t)_extra;
     const size_t cap = 2097152;
     const size_t mask = cap - 1;
     Slot * restrict slots = (Slot *)calloc(cap, sizeof(Slot));

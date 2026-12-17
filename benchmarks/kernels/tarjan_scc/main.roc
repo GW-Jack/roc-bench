@@ -31,7 +31,7 @@ set_u8 = |xs, i, v|
 run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
-	v = 80000.U64 + extra * 1000
+	v = 320000.U64 + extra * 4000
 	deg = 4.U64
 
 	# Build deterministic directed graph: 4 out-edges per vertex (CSR flat array)

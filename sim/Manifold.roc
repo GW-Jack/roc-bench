@@ -275,6 +275,28 @@ Manifold :: [].{
 		$grid
 	}
 
+	## Compute dynamic (utopia, ref_pt) bounding box from all active variants with margin,
+	## preventing hypervolume clipping and Chebyshev inversion on large (>30%) wins or regressions.
+	compute_bounds : List(F64), List(U64), U64 -> { utopia : F64, ref_pt : F64 }
+	compute_bounds = |z_mean, variants, d| {
+		var $mn = -0.20
+		var $mx = 0.10
+		for v in variants {
+			for j in 0.U64..<d {
+				val = Math.get_f64(z_mean, v * d + j)
+				if Math.is_finite(val) {
+					if val < $mn {
+						$mn = val
+					}
+					if val > $mx {
+						$mx = val
+					}
+				}
+			}
+		}
+		{ utopia: ($mn - 0.15).min(-0.35), ref_pt: ($mx + 0.15).max(0.25) }
+	}
+
 	## Build H deterministic Halton QMC points in [utopia, ref]^d for fast, zero-jitter 5D hypervolume.
 	build_hv_points : U64, U64, F64, F64 -> List(F64)
 	build_hv_points = |h_count, d, utopia, ref_pt| {
@@ -574,12 +596,31 @@ Manifold :: [].{
 				}
 			}
 
-			# Cone dominance check: if some base variant `b` beats `cand` strictly on
-			# EVERY preference vector lambda in the active cone (min_lambda lambda.(z(c) - z(b)) > 0.012),
-			# then `cand` is strictly cone-dominated (blocks both runtime pessimizations and
-			# death-by-a-thousand-cuts bad compile-time exchange rates).
+			# Direct Pareto dominance check (with ROPE margin): if any base variant `b` is
+			# no worse than `cand` on EVERY axis (z_b[j] <= z_c[j] + 0.005) and strictly better
+			# on at least one axis (z_b[j] < z_c[j] - 0.015), then `cand` is strictly Pareto-dominated
+			# regardless of preference weights — preventing pure regressions from sliding through as SLIDE!
+			# Plus cone dominance check: if `b` beats `cand` strictly on EVERY preference vector
+			# lambda in the active cone (min_lambda lambda.(z(c) - z(b)) > 0.012), blocks bad exchange rates.
 			var $strictly_dom = False
 			for b in base_set {
+				var $all_le = True
+				var $one_strict = False
+				for j in 0.U64..<d {
+					zb = Math.get_f64($zs, b * d + j)
+					zc = Math.get_f64($zs, cand * d + j)
+					if zb > zc + 0.005 {
+						$all_le = False
+					}
+					if zb < zc - 0.015 {
+						$one_strict = True
+					}
+				}
+				if $all_le and $one_strict {
+					$strictly_dom = True
+					break
+				}
+
 				var $min_cone_gap = 1.0e30
 				for l in 0.U64..<num_prefs {
 					var $gap = 0.0
@@ -720,24 +761,31 @@ Manifold :: [].{
 		front = pareto_indices(z_flat, candidates, d)
 		main_reg = cover_regret(z_flat, [0], front, d, pref_grid, num_prefs, utopia)
 
-		# Greedy facility-location selection on the manifold
+		# Greedy facility-location selection on the manifold (deduplicated)
+		target_count = b_count.min(front.len()).max(1)
 		var $chosen = []
-		for _ in 0.U64..<b_count {
+		for _ in 0.U64..<target_count {
 			var $best_cand = 0.U64
 			var $best_reg = 1.0e30
+			var $found = False
 			for x in front {
-				var $trial = $chosen
-				$trial = $trial.append(x)
-				reg = cover_regret(z_flat, $trial, front, d, pref_grid, num_prefs, utopia)
-				if reg < $best_reg {
-					$best_reg = reg
-					$best_cand = x
+				if !$chosen.contains(x) {
+					var $trial = $chosen
+					$trial = $trial.append(x)
+					reg = cover_regret(z_flat, $trial, front, d, pref_grid, num_prefs, utopia)
+					if reg < $best_reg {
+						$best_reg = reg
+						$best_cand = x
+						$found = True
+					}
 				}
 			}
-			$chosen = $chosen.append($best_cand)
+			if $found {
+				$chosen = $chosen.append($best_cand)
+			}
 		}
 
-		# 1-swap local refinement
+		# 1-swap local refinement (preserving uniqueness)
 		for _ in 0.U64..<2 {
 			for slot in 0.U64..<$chosen.len() {
 				var $best_reg = cover_regret(z_flat, $chosen, front, d, pref_grid, num_prefs, utopia)
@@ -746,14 +794,16 @@ Manifold :: [].{
 					Err(_) => 0
 				}
 				for x in front {
-					trial = match $chosen.set(slot, x) {
-						Ok(u) => u
-						Err(_) => $chosen
-					}
-					reg = cover_regret(z_flat, trial, front, d, pref_grid, num_prefs, utopia)
-					if reg < $best_reg {
-						$best_reg = reg
-						$best_x = x
+					if x == $best_x or !$chosen.contains(x) {
+						trial = match $chosen.set(slot, x) {
+							Ok(u) => u
+							Err(_) => $chosen
+						}
+						reg = cover_regret(z_flat, trial, front, d, pref_grid, num_prefs, utopia)
+						if reg < $best_reg {
+							$best_reg = reg
+							$best_x = x
+						}
 					}
 				}
 				$chosen = match $chosen.set(slot, $best_x) {

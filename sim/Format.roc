@@ -76,8 +76,12 @@ Format :: [].{
 			"arm64-macos"
 		} else if a == 1 {
 			"x86_64-linux"
-		} else {
+		} else if a == 2 {
 			"arm64-linux"
+		} else if a == 3 {
+			"x86_64-macos"
+		} else {
+			"arch-${a.to_str()}"
 		}
 	}
 

@@ -30,20 +30,23 @@ pub const Compiler = struct {
 };
 
 /// The mean of a set of paired log ratios and how far that mean can be
-/// trusted.
+/// trusted (Welford's online algorithm for numerical stability).
 pub const LogRatios = struct {
     n: u64 = 0,
-    sum: f64 = 0.0,
-    sum_sq: f64 = 0.0,
+    mean_val: f64 = 0.0,
+    m2: f64 = 0.0,
 
     pub fn add(self: *LogRatios, y: f64) void {
         self.n += 1;
-        self.sum += y;
-        self.sum_sq += y * y;
+        const nf: f64 = @floatFromInt(self.n);
+        const delta = y - self.mean_val;
+        self.mean_val += delta / nf;
+        const delta2 = y - self.mean_val;
+        self.m2 += delta * delta2;
     }
 
     pub fn mean(self: LogRatios) f64 {
-        return if (self.n == 0) 0.0 else self.sum / @as(f64, @floatFromInt(self.n));
+        return if (self.n == 0) 0.0 else self.mean_val;
     }
 
     /// The standard error of the mean. One pair has no spread to estimate it
@@ -51,7 +54,7 @@ pub const LogRatios = struct {
     pub fn stdErr(self: LogRatios) f64 {
         if (self.n < 2) return 0.0;
         const nf: f64 = @floatFromInt(self.n);
-        const variance = @max(0.0, (self.sum_sq - self.sum * self.sum / nf) / (nf - 1.0));
+        const variance = @max(0.0, self.m2 / (nf - 1.0));
         return @sqrt(variance / nf);
     }
 
@@ -176,15 +179,24 @@ pub const PairResult = struct {
     perturbed_ok: bool = false,
 };
 
-/// Inspect the exact `.text` machine-code section of a compiled Mach-O 64-bit or ELF 64-bit
-/// executable. Returns its exact byte length and BLAKE3 digest (ignoring linker UUIDs,
-/// timestamps, and code-signing metadata).
+/// Inspect a compiled Mach-O 64-bit or ELF 64-bit executable.
+/// Returns the exact `.text` / `__text` byte length, total file size, and a BLAKE3
+/// digest over ALL loadable code + static data sections (`__TEXT`, `__DATA_CONST`,
+/// non-zerofill `__DATA` on Mach-O; `SHF_ALLOC` non-`SHT_NOBITS` non-`SHT_NOTE` on
+/// ELF), ignoring linker UUIDs, build-ids, timestamps, and code-signing metadata.
+/// Hashing all loadable sections ensures changes in `.rodata` / CTFE tables / jump
+/// tables never falsely trigger `same_code = true`.
 pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
+    const Blake3 = std.crypto.hash.Blake3;
+
     // 1. Mach-O 64-bit (macOS arm64 / x86_64)
     if (bytes.len >= @sizeOf(std.macho.mach_header_64)) {
         const magic = std.mem.readInt(u32, bytes[0..4], .little);
         if (magic == std.macho.MH_MAGIC_64) {
             const hdr = std.mem.bytesToValue(std.macho.mach_header_64, bytes[0..@sizeOf(std.macho.mach_header_64)]);
+            var hasher = Blake3.init(.{});
+            var text_bytes: u64 = 0;
+            var found_text = false;
             var off: usize = @sizeOf(std.macho.mach_header_64);
             var cmd_idx: u32 = 0;
             while (cmd_idx < hdr.ncmds and off + 8 <= bytes.len) : (cmd_idx += 1) {
@@ -196,7 +208,11 @@ pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
                         std.macho.segment_command_64,
                         bytes[off..][0..@sizeOf(std.macho.segment_command_64)],
                     );
-                    if (std.mem.eql(u8, std.mem.sliceTo(&seg.segname, 0), "__TEXT")) {
+                    const segname = std.mem.sliceTo(&seg.segname, 0);
+                    const is_loadable = std.mem.eql(u8, segname, "__TEXT") or
+                        std.mem.eql(u8, segname, "__DATA_CONST") or
+                        std.mem.eql(u8, segname, "__DATA");
+                    if (is_loadable) {
                         var sect_off = off + @sizeOf(std.macho.segment_command_64);
                         var si: u32 = 0;
                         while (si < seg.nsects and sect_off + @sizeOf(std.macho.section_64) <= off + cmdsize) : (si += 1) {
@@ -204,15 +220,27 @@ pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
                                 std.macho.section_64,
                                 bytes[sect_off..][0..@sizeOf(std.macho.section_64)],
                             );
-                            if (std.mem.eql(u8, std.mem.sliceTo(&sect.sectname, 0), "__text")) {
+                            const sectname = std.mem.sliceTo(&sect.sectname, 0);
+                            const sect_type = sect.flags & std.macho.SECTION_TYPE;
+                            const is_zerofill = (sect_type == std.macho.S_ZEROFILL or
+                                sect_type == std.macho.S_GB_ZEROFILL or
+                                sect_type == std.macho.S_THREAD_LOCAL_ZEROFILL);
+                            if (std.mem.eql(u8, segname, "__TEXT") and std.mem.eql(u8, sectname, "__text")) {
+                                text_bytes = sect.size;
+                                found_text = true;
+                            }
+                            hasher.update(segname);
+                            hasher.update("\x00");
+                            hasher.update(sectname);
+                            hasher.update("\x00");
+                            var sz_buf: [8]u8 = undefined;
+                            std.mem.writeInt(u64, &sz_buf, sect.size, .little);
+                            hasher.update(&sz_buf);
+                            if (!is_zerofill and sect.size > 0) {
                                 const start: usize = @intCast(sect.offset);
                                 const len: usize = @intCast(sect.size);
                                 if (start + len <= bytes.len) {
-                                    return .{
-                                        .text_bytes = sect.size,
-                                        .total_bytes = bytes.len,
-                                        .code_blake3 = crypto.blake3Hex(bytes[start .. start + len]),
-                                    };
+                                    hasher.update(bytes[start .. start + len]);
                                 }
                             }
                             sect_off += @sizeOf(std.macho.section_64);
@@ -221,7 +249,14 @@ pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
                 }
                 off += cmdsize;
             }
-            return error.TextSectionNotFound;
+            if (!found_text) return error.TextSectionNotFound;
+            var digest: [32]u8 = undefined;
+            hasher.final(&digest);
+            return .{
+                .text_bytes = text_bytes,
+                .total_bytes = bytes.len,
+                .code_blake3 = std.fmt.bytesToHex(digest, .lower),
+            };
         }
     }
 
@@ -238,28 +273,44 @@ pub fn inspectCodeSectionBytes(bytes: []const u8) !CodeSectionInfo {
         if (strtab_end > bytes.len) return error.TextSectionNotFound;
         const strtab = bytes[strtab_start..strtab_end];
 
+        var hasher = Blake3.init(.{});
+        var text_bytes: u64 = 0;
+        var found_text = false;
         var si: u16 = 0;
         while (si < ehdr.e_shnum) : (si += 1) {
             const hoff: usize = @intCast(ehdr.e_shoff + @as(u64, si) * sh_size);
             if (hoff + @sizeOf(std.elf.Elf64_Shdr) > bytes.len) break;
             const sh = std.mem.bytesToValue(std.elf.Elf64_Shdr, bytes[hoff..][0..@sizeOf(std.elf.Elf64_Shdr)]);
             const name_off: usize = @intCast(sh.sh_name);
-            if (name_off < strtab.len) {
-                const name = std.mem.sliceTo(strtab[name_off..], 0);
-                if (std.mem.eql(u8, name, ".text")) {
+            const name: []const u8 = if (name_off < strtab.len) std.mem.sliceTo(strtab[name_off..], 0) else "";
+            if (std.mem.eql(u8, name, ".text")) {
+                text_bytes = sh.sh_size;
+                found_text = true;
+            }
+            // Hash all allocated sections except SHT_NOTE (build-id) and SHT_NOBITS (.bss size still framed)
+            if ((sh.sh_flags & std.elf.SHF_ALLOC) != 0 and sh.sh_type != std.elf.SHT_NOTE) {
+                hasher.update(name);
+                hasher.update("\x00");
+                var sz_buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &sz_buf, sh.sh_size, .little);
+                hasher.update(&sz_buf);
+                if (sh.sh_type != std.elf.SHT_NOBITS and sh.sh_size > 0) {
                     const start: usize = @intCast(sh.sh_offset);
                     const len: usize = @intCast(sh.sh_size);
                     if (start + len <= bytes.len) {
-                        return .{
-                            .text_bytes = sh.sh_size,
-                            .total_bytes = bytes.len,
-                            .code_blake3 = crypto.blake3Hex(bytes[start .. start + len]),
-                        };
+                        hasher.update(bytes[start .. start + len]);
                     }
                 }
             }
         }
-        return error.TextSectionNotFound;
+        if (!found_text) return error.TextSectionNotFound;
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        return .{
+            .text_bytes = text_bytes,
+            .total_bytes = bytes.len,
+            .code_blake3 = std.fmt.bytesToHex(digest, .lower),
+        };
     }
 
     return error.UnsupportedBinaryFormat;
@@ -273,7 +324,7 @@ pub fn inspectCodeSection(gpa: Allocator, io: Io, bin_path: []const u8) !CodeSec
 
 pub fn detectArchId() u64 {
     return switch (builtin.os.tag) {
-        .macos => if (builtin.cpu.arch == .aarch64) 0 else 1,
+        .macos => if (builtin.cpu.arch == .aarch64) 0 else 3,
         .linux => if (builtin.cpu.arch == .aarch64) 2 else 1,
         else => if (builtin.cpu.arch == .aarch64) 0 else 1,
     };
@@ -346,13 +397,23 @@ fn linuxPerfUsable(gpa: Allocator, io: Io) bool {
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
         break :blk switch (res.term) {
-            .exited => |code| code == 0 and std.mem.indexOf(u8, res.stderr, "<not supported>") == null,
+            .exited => |code| code == 0 and
+                std.mem.indexOf(u8, res.stderr, "<not supported>") == null and
+                std.mem.indexOf(u8, res.stderr, "<not counted>") == null,
             else => false,
         };
     };
     linux_perf_usable = usable;
     return usable;
 }
+
+/// Optional host environment values seeded by `main()` so compiler invocations get
+/// a clean environment (with `HOME` and `PATH` intact, while stripping `ROC_PASS_STATS`,
+/// `ROC_DISABLE_PASS`, `Malloc*`, `DYLD_*`, `LD_*`, `GLIBC_TUNABLES`).
+pub var host_home: ?[]const u8 = null;
+pub var host_path: ?[]const u8 = null;
+/// Explicit opt-out for macOS `sandbox-exec` when running inside an outer Seatbelt sandbox.
+pub var disable_sandbox: bool = false;
 
 /// Build the minimal scrubbed environment for all timed/verified benchmark children.
 /// Strips `MallocNanoZone`, `Malloc*`, `DYLD_*`, `LD_*`, `GLIBC_TUNABLES` so allocator
@@ -362,6 +423,16 @@ pub fn buildTimedEnv(gpa: Allocator) !std.process.Environ.Map {
     errdefer env.deinit();
     try env.put("LC_ALL", "C");
     try env.put("PATH", "/usr/bin:/bin");
+    return env;
+}
+
+/// Build a scrubbed environment for `roc build` / `roc check` / `roc test` invocations.
+pub fn buildCleanCompilerEnv(gpa: Allocator) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(gpa);
+    errdefer env.deinit();
+    try env.put("LC_ALL", "C");
+    try env.put("HOME", host_home orelse "/tmp");
+    try env.put("PATH", host_path orelse "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
     return env;
 }
 
@@ -432,62 +503,127 @@ pub fn prepareExternalSource(gpa: Allocator, io: Io, repo_dir: []const u8, m: ma
     const pin_file = try std.fs.path.join(gpa, &.{ up_dir, ".rev_pinned" });
     defer gpa.free(pin_file);
 
-    if (Io.Dir.cwd().readFileAlloc(io, pin_file, gpa, .limited(256))) |existing| {
+    var patch_bytes_opt: ?[]u8 = null;
+    defer if (patch_bytes_opt) |pb| gpa.free(pb);
+    var patch_hash_buf: [64]u8 = @splat('0');
+    const patch_hash: []const u8 = if (m.source_patch.len > 0) blk: {
+        const patch_path = try std.fs.path.join(gpa, &.{ repo_dir, m.source_patch });
+        defer gpa.free(patch_path);
+        const pb = try Io.Dir.cwd().readFileAlloc(io, patch_path, gpa, .limited(2 * 1024 * 1024));
+        patch_bytes_opt = pb;
+        patch_hash_buf = crypto.blake3Hex(pb);
+        break :blk &patch_hash_buf;
+    } else "-";
+
+    const expected_pin = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}", .{ m.source_git, m.source_rev, patch_hash });
+    defer gpa.free(expected_pin);
+
+    if (Io.Dir.cwd().readFileAlloc(io, pin_file, gpa, .limited(1024))) |existing| {
         defer gpa.free(existing);
-        if (std.mem.eql(u8, std.mem.trim(u8, existing, " \r\n"), m.source_rev)) {
-            return; // Already materialized at pinned revision
+        if (std.mem.eql(u8, std.mem.trim(u8, existing, " \r\n"), expected_pin)) {
+            return; // Already materialized at pinned source, revision, and patch
         }
     } else |_| {}
 
-    // Clean stale .upstream if any, then clone
-    Io.Dir.cwd().deleteTree(io, up_dir) catch {};
-    const clone_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "git", "clone", "--depth", "1", m.source_git, up_dir },
-    });
-    defer gpa.free(clone_res.stdout);
-    defer gpa.free(clone_res.stderr);
-    switch (clone_res.term) {
-        .exited => |code| if (code != 0) {
-            std.debug.print("git clone {s} failed:\n{s}\n", .{ m.source_git, clone_res.stderr });
-            return error.ExternalSourceFetchFailed;
-        },
-        else => return error.ExternalSourceFetchFailed,
-    }
+    const git_timeout: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(120), .clock = .awake } };
 
+    // Reuse an existing local `.upstream` checkout when its origin matches and `source_rev`
+    // is already present locally (avoids unnecessary network clones on patch/pin updates).
+    var reused_local = false;
     if (m.source_rev.len > 0) {
-        // Ensure exact pinned commit (fetch if shallow clone missed it)
-        const co_res = try std.process.run(gpa, io, .{
-            .argv = &.{ "git", "-C", up_dir, "checkout", "--detach", m.source_rev },
-        });
-        defer gpa.free(co_res.stdout);
-        defer gpa.free(co_res.stderr);
-        const co_ok = switch (co_res.term) {
-            .exited => |c| c == 0,
-            else => false,
-        };
-        if (!co_ok) {
-            const fetch_res = try std.process.run(gpa, io, .{
-                .argv = &.{ "git", "-C", up_dir, "fetch", "--depth", "1", "origin", m.source_rev },
-            });
-            defer gpa.free(fetch_res.stdout);
-            defer gpa.free(fetch_res.stderr);
-            const co2 = try std.process.run(gpa, io, .{
-                .argv = &.{ "git", "-C", up_dir, "checkout", "--detach", m.source_rev },
-            });
-            defer gpa.free(co2.stdout);
-            defer gpa.free(co2.stderr);
-            switch (co2.term) {
-                .exited => |c| if (c != 0) return error.ExternalSourceFetchFailed,
-                else => return error.ExternalSourceFetchFailed,
+        const url_res = std.process.run(gpa, io, .{
+            .argv = &.{ "git", "-C", up_dir, "remote", "get-url", "origin" },
+            .timeout = git_timeout,
+        }) catch null;
+        if (url_res) |ur| {
+            defer gpa.free(ur.stdout);
+            defer gpa.free(ur.stderr);
+            const url_ok = switch (ur.term) {
+                .exited => |c| c == 0 and std.mem.eql(u8, std.mem.trim(u8, ur.stdout, " \r\n"), m.source_git),
+                else => false,
+            };
+            if (url_ok) {
+                const reset_res = std.process.run(gpa, io, .{
+                    .argv = &.{ "git", "-C", up_dir, "checkout", "--force", "--detach", m.source_rev },
+                    .timeout = git_timeout,
+                }) catch null;
+                if (reset_res) |rr| {
+                    defer gpa.free(rr.stdout);
+                    defer gpa.free(rr.stderr);
+                    const rr_ok = switch (rr.term) {
+                        .exited => |c| c == 0,
+                        else => false,
+                    };
+                    if (rr_ok) {
+                        const clean_res = std.process.run(gpa, io, .{
+                            .argv = &.{ "git", "-C", up_dir, "clean", "-fd" },
+                            .timeout = git_timeout,
+                        }) catch null;
+                        if (clean_res) |cr| {
+                            defer gpa.free(cr.stdout);
+                            defer gpa.free(cr.stderr);
+                            reused_local = switch (cr.term) {
+                                .exited => |c| c == 0,
+                                else => false,
+                            };
+                        }
+                    }
+                }
             }
         }
     }
 
-    if (m.source_patch.len > 0) {
-        const patch_path = try std.fs.path.join(gpa, &.{ repo_dir, m.source_patch });
-        defer gpa.free(patch_path);
-        const patch_bytes = try Io.Dir.cwd().readFileAlloc(io, patch_path, gpa, .limited(2 * 1024 * 1024));
-        defer gpa.free(patch_bytes);
+    if (!reused_local) {
+        // Clean stale .upstream if any, then clone
+        Io.Dir.cwd().deleteTree(io, up_dir) catch {};
+        const clone_res = try std.process.run(gpa, io, .{
+            .argv = &.{ "git", "clone", "--depth", "1", m.source_git, up_dir },
+            .timeout = git_timeout,
+        });
+        defer gpa.free(clone_res.stdout);
+        defer gpa.free(clone_res.stderr);
+        switch (clone_res.term) {
+            .exited => |code| if (code != 0) {
+                std.debug.print("git clone {s} failed:\n{s}\n", .{ m.source_git, clone_res.stderr });
+                return error.ExternalSourceFetchFailed;
+            },
+            else => return error.ExternalSourceFetchFailed,
+        }
+
+        if (m.source_rev.len > 0) {
+            // Ensure exact pinned commit (fetch if shallow clone missed it)
+            const co_res = try std.process.run(gpa, io, .{
+                .argv = &.{ "git", "-C", up_dir, "checkout", "--detach", m.source_rev },
+                .timeout = git_timeout,
+            });
+            defer gpa.free(co_res.stdout);
+            defer gpa.free(co_res.stderr);
+            const co_ok = switch (co_res.term) {
+                .exited => |c| c == 0,
+                else => false,
+            };
+            if (!co_ok) {
+                const fetch_res = try std.process.run(gpa, io, .{
+                    .argv = &.{ "git", "-C", up_dir, "fetch", "--depth", "1", "origin", m.source_rev },
+                    .timeout = git_timeout,
+                });
+                defer gpa.free(fetch_res.stdout);
+                defer gpa.free(fetch_res.stderr);
+                const co2 = try std.process.run(gpa, io, .{
+                    .argv = &.{ "git", "-C", up_dir, "checkout", "--detach", m.source_rev },
+                    .timeout = git_timeout,
+                });
+                defer gpa.free(co2.stdout);
+                defer gpa.free(co2.stderr);
+                switch (co2.term) {
+                    .exited => |c| if (c != 0) return error.ExternalSourceFetchFailed,
+                    else => return error.ExternalSourceFetchFailed,
+                }
+            }
+        }
+    }
+
+    if (patch_bytes_opt) |patch_bytes| {
         const tmp_patch = try std.fs.path.join(gpa, &.{ up_dir, ".roc_bench_patch.diff" });
         defer gpa.free(tmp_patch);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_patch, .data = patch_bytes });
@@ -495,19 +631,20 @@ pub fn prepareExternalSource(gpa: Allocator, io: Io, repo_dir: []const u8, m: ma
 
         const apply_res = try std.process.run(gpa, io, .{
             .argv = &.{ "git", "-C", up_dir, "apply", ".roc_bench_patch.diff" },
+            .timeout = git_timeout,
         });
         defer gpa.free(apply_res.stdout);
         defer gpa.free(apply_res.stderr);
         switch (apply_res.term) {
             .exited => |c| if (c != 0) {
-                std.debug.print("git apply {s} failed:\n{s}\n", .{ patch_path, apply_res.stderr });
+                std.debug.print("git apply {s} failed:\n{s}\n", .{ m.source_patch, apply_res.stderr });
                 return error.ExternalSourcePatchFailed;
             },
             else => return error.ExternalSourcePatchFailed,
         }
     }
 
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = pin_file, .data = m.source_rev });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = pin_file, .data = expected_pin });
 }
 
 pub const OutputMatch = enum { exact, tol, diff };
@@ -597,13 +734,25 @@ pub fn detectCompilerScope(gpa: Allocator, io: Io, compiler_path: []const u8) []
 pub fn checkCompilerBuildMode(gpa: Allocator, io: Io, roc_bin: []const u8, allow_debug: bool) !void {
     const res = try std.process.run(gpa, io, .{
         .argv = &.{ roc_bin, "--version" },
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(30), .clock = .awake } },
     });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
 
+    switch (res.term) {
+        .exited => |code| if (code != 0) return error.CompilerVersionCheckFailed,
+        else => return error.CompilerVersionCheckFailed,
+    }
+
     const combined = if (res.stdout.len > 0) res.stdout else res.stderr;
-    if (std.mem.indexOf(u8, combined, "debug-") != null and !allow_debug) {
-        return error.DebugCompilerRejected;
+    if (!allow_debug) {
+        if (std.mem.indexOf(u8, combined, "debug-") != null or
+            std.mem.indexOf(u8, combined, "release-safe-") != null or
+            std.mem.indexOf(u8, combined, "release-small-") != null or
+            std.mem.indexOf(u8, combined, "release-fast-") == null)
+        {
+            return error.DebugCompilerRejected;
+        }
     }
 }
 
@@ -621,26 +770,40 @@ const Duration = struct {
     start: usize,
 };
 
-/// The first `<digits>ms` in `line`. A row's name may itself contain "ms".
+/// The first `<digits>[.<digits>]ms` in `line`. A row's name may itself contain "ms".
 fn findDuration(line: []const u8) ?Duration {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, line, from, "ms")) |ms_idx| : (from = ms_idx + 2) {
         var start = ms_idx;
-        var value: f64 = 0.0;
-        var scale: f64 = 1.0;
+        var saw_dot = false;
         var digits: usize = 0;
         while (start > 0) {
             const c = line[start - 1];
             if (std.ascii.isDigit(c)) {
-                value += @as(f64, @floatFromInt(c - '0')) * scale;
-                scale *= 10.0;
                 digits += 1;
-            } else if (c != '_' or digits == 0) {
+            } else if (c == '_' and digits > 0) {
+                // Digit group separator
+            } else if (c == '.' and !saw_dot and digits > 0) {
+                saw_dot = true;
+            } else {
                 break;
             }
             start -= 1;
         }
-        if (digits > 0) return .{ .ms = value, .start = start };
+        if (digits > 0) {
+            var clean: [64]u8 = undefined;
+            var n: usize = 0;
+            for (line[start..ms_idx]) |c| {
+                if (c == '_') continue;
+                if (n < clean.len) {
+                    clean[n] = c;
+                    n += 1;
+                }
+            }
+            if (std.fmt.parseFloat(f64, clean[0..n])) |val| {
+                return .{ .ms = val, .start = start };
+            } else |_| {}
+        }
     }
     return null;
 }
@@ -699,7 +862,7 @@ pub fn parseRocTimings(output: []const u8, wall_ms: f64) CompileTimings {
 }
 
 pub const TimeAndHwStats = struct {
-    rss_bytes: u64 = 1024 * 1024,
+    rss_bytes: u64 = 0,
     instructions: u64 = 0,
     cycles: u64 = 0,
     branch_misses: u64 = 0,
@@ -759,16 +922,16 @@ pub fn parseTimeAndHwStderr(stderr: []const u8) TimeAndHwStats {
         }
 
         // Linux `perf stat -x '|' -e instructions,cycles,branch-misses`:
-        //   "1234567||instructions|..."
+        //   "1234567||instructions:u|..." or hybrid Intel "1234567||cpu_core/instructions/|..."
         if (std.mem.indexOfScalar(u8, line, '|') != null) {
             var pit = std.mem.splitScalar(u8, line, '|');
             const val_s = std.mem.trim(u8, pit.next() orelse "", " \t");
             _ = pit.next(); // unit
             const ev = std.mem.trim(u8, pit.next() orelse "", " \t");
             if (std.fmt.parseInt(u64, val_s, 10)) |v| {
-                if (std.mem.startsWith(u8, ev, "instructions")) out.instructions = v
-                else if (std.mem.startsWith(u8, ev, "cycles")) out.cycles = v
-                else if (std.mem.startsWith(u8, ev, "branch-misses")) out.branch_misses = v;
+                if (std.mem.indexOf(u8, ev, "branch-misses") != null) out.branch_misses += v
+                else if (std.mem.indexOf(u8, ev, "instructions") != null) out.instructions += v
+                else if (std.mem.indexOf(u8, ev, "cycles") != null) out.cycles += v;
             } else |_| {}
         }
     }
@@ -793,6 +956,8 @@ pub fn buildRocBinary(
     out_bin: []const u8,
 ) !CompileTimings {
     try ensurePlatformHosts(gpa, io);
+    // Delete any stale output binary so a failed build can never be mistaken for a fresh one.
+    Io.Dir.cwd().deleteFile(io, out_bin) catch {};
     const entry_abs = try std.fs.path.join(gpa, &.{ repo_dir, entry_rel });
     defer gpa.free(entry_abs);
     const out_flag = try std.fmt.allocPrint(gpa, "--output={s}", .{out_bin});
@@ -809,9 +974,13 @@ pub fn buildRocBinary(
     }
     try argv.appendSlice(gpa, &.{ compiler.bin, "build", "--no-cache", opt_flag, roc_target_flag, "--timings", out_flag, entry_abs });
 
+    var clean_env = try buildCleanCompilerEnv(gpa);
+    defer clean_env.deinit();
+
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
         .argv = argv.items,
+        .environ_map = &clean_env,
         .stdout_limit = .limited(4 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
         .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(300), .clock = .awake } },
@@ -839,11 +1008,38 @@ pub fn buildRocBinary(
     return ct;
 }
 
-pub fn buildCBaseline(gpa: Allocator, io: Io, repo_dir: []const u8, cb: manifest_mod.CBaseline) ![]u8 {
+/// Build a C baseline binary into `scratch_dir` (rewriting `-o <rel>` when present)
+/// so concurrent workers never race in `repo_dir` or leave untracked build artifacts.
+/// Returns the absolute (or scratch-relative) path to the built binary.
+pub fn buildCBaseline(gpa: Allocator, io: Io, repo_dir: []const u8, cb: manifest_mod.CBaseline, scratch_dir: []const u8) ![]u8 {
     if (cb.build_cmd.len == 0) return error.InvalidCBuildCmd;
+    try Io.Dir.cwd().createDirPath(io, scratch_dir);
+
+    var cmd: std.ArrayList([]const u8) = .empty;
+    defer cmd.deinit(gpa);
+    var scratch_out: ?[]u8 = null;
+    errdefer if (scratch_out) |s| gpa.free(s);
+
+    var i: usize = 0;
+    while (i < cb.build_cmd.len) : (i += 1) {
+        const arg = cb.build_cmd[i];
+        if (std.mem.eql(u8, arg, "-o") and i + 1 < cb.build_cmd.len and !std.fs.path.isAbsolute(cb.build_cmd[i + 1])) {
+            const base = std.fs.path.basename(cb.build_cmd[i + 1]);
+            const out_abs = try std.fs.path.join(gpa, &.{ scratch_dir, base });
+            if (scratch_out) |old| gpa.free(old);
+            scratch_out = out_abs;
+            try cmd.append(gpa, "-o");
+            try cmd.append(gpa, out_abs);
+            i += 1;
+        } else {
+            try cmd.append(gpa, arg);
+        }
+    }
+
     const res = try std.process.run(gpa, io, .{
-        .argv = cb.build_cmd,
+        .argv = cmd.items,
         .cwd = .{ .path = repo_dir },
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(180), .clock = .awake } },
     });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
@@ -854,10 +1050,44 @@ pub fn buildCBaseline(gpa: Allocator, io: Io, repo_dir: []const u8, cb: manifest
         },
         else => return error.CBuildFailed,
     }
+    if (scratch_out) |s| return s;
     if (std.fs.path.isAbsolute(cb.bin_path)) {
         return gpa.dupe(u8, cb.bin_path);
     }
-    return std.fmt.allocPrint(gpa, "./{s}", .{cb.bin_path});
+    return std.fs.path.join(gpa, &.{ repo_dir, cb.bin_path });
+}
+
+/// Run a single untimed Linux `perf stat` pass on a binary to capture hardware counters
+/// without nesting `perf` inside `/usr/bin/time -v` (which inflates RSS by 10-30 MiB).
+fn runLinuxPerfOnce(
+    gpa: Allocator,
+    io: Io,
+    bin_path: []const u8,
+    args: []const []const u8,
+    cwd_dir: []const u8,
+) TimeAndHwStats {
+    if (builtin.os.tag != .linux or !linuxPerfUsable(gpa, io)) return .{};
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    argv.appendSlice(gpa, &.{ "/usr/bin/perf", "stat", "-x", "|", "-e", "instructions,cycles,branch-misses", "--", bin_path }) catch return .{};
+    for (args) |a| argv.append(gpa, a) catch return .{};
+    var env = buildTimedEnv(gpa) catch return .{};
+    defer env.deinit();
+    const res = std.process.run(gpa, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = cwd_dir },
+        .environ_map = &env,
+        .stdout_limit = .limited(16 * 1024 * 1024),
+        .stderr_limit = .limited(2 * 1024 * 1024),
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(300), .clock = .awake } },
+    }) catch return .{};
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |c| if (c != 0) return .{},
+        else => return .{},
+    }
+    return parseTimeAndHwStderr(res.stderr);
 }
 
 pub fn runSandboxedOnce(
@@ -867,25 +1097,27 @@ pub fn runSandboxedOnce(
     args: []const []const u8,
     cwd_dir: []const u8,
     use_network_sandbox: bool,
+    collect_alloc_stats: bool,
 ) !ExecMeasurement {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
 
+    const sandbox_active = use_network_sandbox and !disable_sandbox;
     if (builtin.os.tag == .macos) {
-        try argv.append(gpa, "/usr/bin/time");
-        try argv.append(gpa, "-l");
-        if (use_network_sandbox) {
+        // Place sandbox-exec OUTSIDE `/usr/bin/time -l` so `time -l` measures ONLY
+        // the benchmark process's RSS, instructions, and cycles (never sandbox-exec).
+        if (sandbox_active) {
             try argv.append(gpa, "/usr/bin/sandbox-exec");
             try argv.append(gpa, "-p");
             try argv.append(gpa, "(version 1)(allow default)(deny network*)");
         }
+        try argv.append(gpa, "/usr/bin/time");
+        try argv.append(gpa, "-l");
     } else if (builtin.os.tag == .linux) {
+        // Never nest `perf stat` inside `/usr/bin/time -v` (adds 10-30 MiB RSS).
+        // Hardware counters on Linux are collected separately via `runLinuxPerfOnce`.
         try argv.append(gpa, "/usr/bin/time");
         try argv.append(gpa, "-v");
-        // Hardware counters, on machines where `perf stat` can count.
-        if (linuxPerfUsable(gpa, io)) {
-            try argv.appendSlice(gpa, &.{ "/usr/bin/perf", "stat", "-x", "|", "-e", "instructions,cycles,branch-misses", "--" });
-        }
     }
 
     try argv.append(gpa, bin_path);
@@ -893,7 +1125,9 @@ pub fn runSandboxedOnce(
 
     var timed_env = try buildTimedEnv(gpa);
     defer timed_env.deinit();
-    try timed_env.put("ROC_BENCH_ALLOC_STATS", "1");
+    if (collect_alloc_stats) {
+        try timed_env.put("ROC_BENCH_ALLOC_STATS", "1");
+    }
 
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
@@ -910,8 +1144,9 @@ pub fn runSandboxedOnce(
     switch (res.term) {
         .exited => |code| if (code != 0) {
             gpa.free(res.stdout);
-            if (use_network_sandbox and builtin.os.tag == .macos and std.mem.indexOf(u8, res.stderr, "sandbox-exec") != null) {
-                return runSandboxedOnce(gpa, io, bin_path, args, cwd_dir, false);
+            if (sandbox_active and builtin.os.tag == .macos and std.mem.indexOf(u8, res.stderr, "sandbox-exec") != null) {
+                std.debug.print("sandbox-exec failed (if running inside an outer sandbox, pass --no-sandbox explicitly):\n{s}\n", .{res.stderr});
+                return error.SandboxExecFailed;
             }
             return error.BenchmarkExecFailed;
         },
@@ -955,11 +1190,16 @@ fn runRocCommandTimed(
     if (with_opt) try argv.append(gpa, opt_flag);
     try argv.append(gpa, entry_path);
 
+    var clean_env = try buildCleanCompilerEnv(gpa);
+    defer clean_env.deinit();
+
     const t0 = Io.Clock.awake.now(io);
     const res = try std.process.run(gpa, io, .{
         .argv = argv.items,
+        .environ_map = &clean_env,
         .stdout_limit = .limited(4 * 1024 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
+        .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(300), .clock = .awake } },
     });
     const t1 = Io.Clock.awake.now(io);
     defer gpa.free(res.stdout);
@@ -1006,6 +1246,7 @@ const CompilePair = struct {
     cg: LogRatios,
     wall: LogRatios,
     insns: LogRatios,
+    compile_rss: LogRatios,
     /// Mean timings of each compiler's timed builds.
     ref: CompileTimings,
     cand: CompileTimings,
@@ -1013,13 +1254,6 @@ const CompilePair = struct {
 
 /// Time `num_pairs` builds of the benchmark with each compiler, alternating
 /// which one goes first.
-///
-/// Compile time is the only signal a change that leaves the generated code
-/// alone has, so it gets the same paired, interleaved treatment as run time:
-/// one build of each is one draw from a noisy distribution, and always
-/// building the reference first gives the candidate whatever the reference's
-/// build left warm. Both compilers get one untimed build first, which warms
-/// the page cache, the dyld cache and the platform host archive for each.
 fn timeBuildsInterleaved(
     gpa: Allocator,
     io: Io,
@@ -1039,6 +1273,7 @@ fn timeBuildsInterleaved(
     var cg: LogRatios = .{};
     var wall: LogRatios = .{};
     var insns: LogRatios = .{};
+    var compile_rss: LogRatios = .{};
     var ref_sum: CompileTimings = .{ .frontend_ms = 0.0, .codegen_ms = 0.0, .total_ms = 0.0 };
     var cand_sum: CompileTimings = .{ .frontend_ms = 0.0, .codegen_ms = 0.0, .total_ms = 0.0 };
     for (0..pairs) |i| {
@@ -1057,6 +1292,7 @@ fn timeBuildsInterleaved(
         cg.add(@log(t_cand.codegen_ms / t_ref.codegen_ms));
         wall.add(@log(t_cand.wall_ms / t_ref.wall_ms));
         insns.add(safeLogRatio(t_cand.compile_insns, t_ref.compile_insns));
+        compile_rss.add(safeLogRatio(t_cand.compile_rss_bytes, t_ref.compile_rss_bytes));
         addTimings(&ref_sum, t_ref);
         addTimings(&cand_sum, t_cand);
     }
@@ -1066,6 +1302,7 @@ fn timeBuildsInterleaved(
         .cg = cg,
         .wall = wall,
         .insns = insns,
+        .compile_rss = compile_rss,
         .ref = meanTimings(ref_sum, pairs),
         .cand = meanTimings(cand_sum, pairs),
     };
@@ -1118,7 +1355,15 @@ pub fn runInterleavedRocPair(
         defer gpa.free(entry_abs);
         const subcmd: []const u8 = if (is_test) "test" else "check";
 
-        var sum_log: f64 = 0.0;
+        // 1 untimed warmup pair to warm filesystem/dyld caches
+        {
+            const wr = try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs);
+            defer gpa.free(wr.summary);
+            const wc = try runRocCommandTimed(gpa, io, cand, subcmd, is_test, entry_abs);
+            defer gpa.free(wc.summary);
+            if (!std.mem.eql(u8, &wr.blake3, &wc.blake3)) return error.Miscompile;
+        }
+
         var whole: LogRatios = .{};
         var sum_ref: f64 = 0.0;
         var sum_cand: f64 = 0.0;
@@ -1127,32 +1372,55 @@ pub fn runInterleavedRocPair(
 
         for (0..pairs) |i| {
             const first_cand = (i % 2) == 1;
-            const r1 = if (!first_cand) try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs) else undefined;
-            const rc = try runRocCommandTimed(gpa, io, cand, subcmd, is_test, entry_abs);
-            defer gpa.free(rc.summary);
-            const rr = if (first_cand) try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs) else r1;
-            defer gpa.free(rr.summary);
+            var rr_summary: []u8 = undefined;
+            var rc_summary: []u8 = undefined;
+            var rr_ms: f64 = 0.0;
+            var rc_ms: f64 = 0.0;
+            var rr_hash: [64]u8 = undefined;
+            var rc_hash: [64]u8 = undefined;
+            if (first_cand) {
+                const rc = try runRocCommandTimed(gpa, io, cand, subcmd, is_test, entry_abs);
+                rc_summary = rc.summary;
+                errdefer gpa.free(rc_summary);
+                const rr = try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs);
+                rr_summary = rr.summary;
+                rc_ms = rc.ms;
+                rr_ms = rr.ms;
+                rc_hash = rc.blake3;
+                rr_hash = rr.blake3;
+            } else {
+                const rr = try runRocCommandTimed(gpa, io, ref, subcmd, is_test, entry_abs);
+                rr_summary = rr.summary;
+                errdefer gpa.free(rr_summary);
+                const rc = try runRocCommandTimed(gpa, io, cand, subcmd, is_test, entry_abs);
+                rc_summary = rc.summary;
+                rc_ms = rc.ms;
+                rr_ms = rr.ms;
+                rc_hash = rc.blake3;
+                rr_hash = rr.blake3;
+            }
+            defer gpa.free(rr_summary);
+            defer gpa.free(rc_summary);
 
-            if (!std.mem.eql(u8, &rr.blake3, &rc.blake3)) return error.Miscompile;
+            if (!std.mem.eql(u8, &rr_hash, &rc_hash)) return error.Miscompile;
             if (i == 0) {
-                expected_hash = rc.blake3;
-            } else if (!std.mem.eql(u8, &rc.blake3, &expected_hash)) {
+                expected_hash = rc_hash;
+            } else if (!std.mem.eql(u8, &rc_hash, &expected_hash)) {
                 return error.NonDeterministicOutput;
             }
-            sum_log += @log(rc.ms / rr.ms);
-            whole.add(@log(rc.ms / rr.ms));
-            sum_ref += rr.ms;
-            sum_cand += rc.ms;
+            whole.add(@log(rc_ms / rr_ms));
+            sum_ref += rr_ms;
+            sum_cand += rc_ms;
         }
         const pf: f64 = @floatFromInt(pairs);
-        const mean_log = sum_log / pf;
+        const mean_log = whole.mean();
         return .{
-            .y_fe = if (is_test) mean_log * 0.5 else mean_log,
-            .y_cg = if (is_test) mean_log * 0.5 else 0.0,
+            .y_fe = if (is_test) 0.0 else mean_log,
+            .y_cg = 0.0,
             .y_rt = if (is_test) mean_log else 0.0,
+            .se_fe = if (is_test) 0.0 else whole.widenedStdErr(),
+            .se_cg = 0.0,
             .se_rt = if (is_test) whole.widenedStdErr() else 0.0,
-            .se_fe = if (is_test) whole.widenedStdErr() * 0.5 else whole.widenedStdErr(),
-            .se_cg = if (is_test) whole.widenedStdErr() * 0.5 else 0.0,
             .y_rss = 0.0,
             .y_text = 0.0,
             .same_code = !is_test,
@@ -1179,9 +1447,9 @@ pub fn runInterleavedRocPair(
     const same_code = std.mem.eql(u8, &ref_code.code_blake3, &cand_code.code_blake3);
     const y_text = safeLogRatio(cand_code.text_bytes, ref_code.text_bytes);
     const y_bin_size = safeLogRatio(cand_code.total_bytes, ref_code.total_bytes);
-    const y_compile_rss = safeLogRatio(ct_cand.compile_rss_bytes, ct_ref.compile_rss_bytes);
+    const y_compile_rss = ct.compile_rss.mean();
 
-    // Stage 0 Exact Gate: identical emitted `.text` machine code on a candidate PR
+    // Stage 0 Exact Gate: identical emitted loadable code+data sections on a candidate PR
     // proves runtime & RSS deltas are zero — skip runtime execution completely.
     if (skip_runtime_if_same_code and same_code) {
         return .{
@@ -1216,31 +1484,45 @@ pub fn runInterleavedRocPair(
         };
     }
 
-    // Warmup + determinism & miscompile verification
-    var expected_hash: [64]u8 = undefined;
+    // Warmup + determinism & miscompile verification + deterministic alloc stats.
+    // Track ref and cand hashes separately so `float_rel_tol > 0` works across Roc pairs.
+    var expected_cand_hash: [64]u8 = undefined;
+    var expected_ref_hash: [64]u8 = undefined;
+    var agreed_via_tol = false;
     var default_stdout: ?[]u8 = null;
     defer if (default_stdout) |s| gpa.free(s);
+    var ref_allocs: u64 = 0;
+    var cand_allocs: u64 = 0;
+    var ref_alloc_bytes: u64 = 0;
+    var cand_alloc_bytes: u64 = 0;
 
     for (0..@max(@as(u64, 1), m.warmup_runs)) |_| {
-        const wr = try runSandboxedOnce(gpa, io, ref_out, m.run_args, repo_dir, true);
+        const wr = try runSandboxedOnce(gpa, io, ref_out, m.run_args, repo_dir, true, true);
         defer wr.deinit(gpa);
-        const wc = try runSandboxedOnce(gpa, io, cand_out, m.run_args, repo_dir, true);
+        const wc = try runSandboxedOnce(gpa, io, cand_out, m.run_args, repo_dir, true, true);
         defer wc.deinit(gpa);
         if (m.expected_stdout_blake3.len > 0) {
             if (!std.mem.eql(u8, &wr.stdout_blake3, m.expected_stdout_blake3)) return error.ReferenceOutputMismatch;
             if (!std.mem.eql(u8, &wc.stdout_blake3, m.expected_stdout_blake3)) return error.Miscompile;
         }
-        if (compareOutputs(wr.stdout_text, wc.stdout_text, m.float_rel_tol) == .diff) return error.Miscompile;
-        expected_hash = wc.stdout_blake3;
+        const mk = compareOutputs(wr.stdout_text, wc.stdout_text, m.float_rel_tol);
+        if (mk == .diff) return error.Miscompile;
+        if (mk == .tol) agreed_via_tol = true;
+        expected_ref_hash = wr.stdout_blake3;
+        expected_cand_hash = wc.stdout_blake3;
+        ref_allocs = wr.alloc_count;
+        cand_allocs = wc.alloc_count;
+        ref_alloc_bytes = wr.alloc_bytes;
+        cand_alloc_bytes = wc.alloc_bytes;
         if (default_stdout == null) default_stdout = try gpa.dupe(u8, wc.stdout_text);
     }
 
     // Perturbed input verification (anti-CTFE check)
     var perturbed_ok = false;
     if (m.perturbed_args.len > 0) {
-        const pr = try runSandboxedOnce(gpa, io, ref_out, m.perturbed_args, repo_dir, true);
+        const pr = try runSandboxedOnce(gpa, io, ref_out, m.perturbed_args, repo_dir, true, false);
         defer pr.deinit(gpa);
-        const pc = try runSandboxedOnce(gpa, io, cand_out, m.perturbed_args, repo_dir, true);
+        const pc = try runSandboxedOnce(gpa, io, cand_out, m.perturbed_args, repo_dir, true, false);
         defer pc.deinit(gpa);
         if (compareOutputs(pr.stdout_text, pc.stdout_text, m.float_rel_tol) == .diff) return error.Miscompile;
         if (default_stdout) |ds| {
@@ -1248,12 +1530,12 @@ pub fn runInterleavedRocPair(
         }
     }
 
-    var sum_log_rt: f64 = 0.0;
+    // Optional separate Linux perf stat pass (never nested inside /usr/bin/time -v)
+    const linux_perf_ref = runLinuxPerfOnce(gpa, io, ref_out, m.run_args, repo_dir);
+    const linux_perf_cand = runLinuxPerfOnce(gpa, io, cand_out, m.run_args, repo_dir);
+
     var rt: LogRatios = .{};
     var rss: LogRatios = .{};
-    var sum_log_rss: f64 = 0.0;
-    var sum_log_allocs: f64 = 0.0;
-    var sum_log_alloc_bytes: f64 = 0.0;
     var sum_log_insns: f64 = 0.0;
     var sum_log_cycles: f64 = 0.0;
     var sum_log_bmiss: f64 = 0.0;
@@ -1261,10 +1543,6 @@ pub fn runInterleavedRocPair(
     var sum_cand_ms: f64 = 0.0;
     var sum_ref_rss: u64 = 0;
     var sum_cand_rss: u64 = 0;
-    var sum_ref_allocs: u64 = 0;
-    var sum_cand_allocs: u64 = 0;
-    var sum_ref_alloc_bytes: u64 = 0;
-    var sum_cand_alloc_bytes: u64 = 0;
     var sum_ref_insns: u64 = 0;
     var sum_cand_insns: u64 = 0;
     var sum_ref_cycles: u64 = 0;
@@ -1275,26 +1553,32 @@ pub fn runInterleavedRocPair(
     const pairs = @max(@as(u64, 1), num_pairs);
     for (0..pairs) |i| {
         const first_cand = (i % 2) == 1;
-        const m_ref = if (!first_cand) try runSandboxedOnce(gpa, io, ref_out, m.run_args, repo_dir, true) else undefined;
-        const m_cand = try runSandboxedOnce(gpa, io, cand_out, m.run_args, repo_dir, true);
+        var m_ref_final: ExecMeasurement = undefined;
+        var m_cand: ExecMeasurement = undefined;
+        if (first_cand) {
+            m_cand = try runSandboxedOnce(gpa, io, cand_out, m.run_args, repo_dir, true, false);
+            errdefer m_cand.deinit(gpa);
+            m_ref_final = try runSandboxedOnce(gpa, io, ref_out, m.run_args, repo_dir, true, false);
+        } else {
+            m_ref_final = try runSandboxedOnce(gpa, io, ref_out, m.run_args, repo_dir, true, false);
+            errdefer m_ref_final.deinit(gpa);
+            m_cand = try runSandboxedOnce(gpa, io, cand_out, m.run_args, repo_dir, true, false);
+        }
         defer m_cand.deinit(gpa);
-        const m_ref_final = if (first_cand) try runSandboxedOnce(gpa, io, ref_out, m.run_args, repo_dir, true) else m_ref;
         defer m_ref_final.deinit(gpa);
 
-        if (!std.mem.eql(u8, &m_cand.stdout_blake3, &expected_hash)) return error.Miscompile;
-        if (!std.mem.eql(u8, &m_ref_final.stdout_blake3, &expected_hash)) return error.NonDeterministicOutput;
+        if (!std.mem.eql(u8, &m_cand.stdout_blake3, &expected_cand_hash)) return error.Miscompile;
+        if (!std.mem.eql(u8, &m_ref_final.stdout_blake3, &expected_ref_hash)) return error.NonDeterministicOutput;
 
         const rt_ref: f64 = @floatFromInt(m_ref_final.runtime_ns);
         const rt_cand: f64 = @floatFromInt(m_cand.runtime_ns);
-        const rss_ref: f64 = @floatFromInt(@max(@as(u64, 1), m_ref_final.peak_rss_bytes));
-        const rss_cand: f64 = @floatFromInt(@max(@as(u64, 1), m_cand.peak_rss_bytes));
 
-        sum_log_rt += @log(rt_cand / rt_ref);
         rt.add(@log(rt_cand / rt_ref));
-        sum_log_rss += @log(rss_cand / rss_ref);
-        rss.add(@log(rss_cand / rss_ref));
-        sum_log_allocs += safeLogRatio(m_cand.alloc_count, m_ref_final.alloc_count);
-        sum_log_alloc_bytes += safeLogRatio(m_cand.alloc_bytes, m_ref_final.alloc_bytes);
+        if (m_ref_final.peak_rss_bytes > 0 and m_cand.peak_rss_bytes > 0) {
+            const rss_ref: f64 = @floatFromInt(m_ref_final.peak_rss_bytes);
+            const rss_cand: f64 = @floatFromInt(m_cand.peak_rss_bytes);
+            rss.add(@log(rss_cand / rss_ref));
+        }
         sum_log_insns += safeLogRatio(m_cand.instructions, m_ref_final.instructions);
         sum_log_cycles += safeLogRatio(m_cand.cycles, m_ref_final.cycles);
         sum_log_bmiss += safeLogRatio(m_cand.branch_misses, m_ref_final.branch_misses);
@@ -1302,10 +1586,6 @@ pub fn runInterleavedRocPair(
         sum_cand_ms += rt_cand / 1_000_000.0;
         sum_ref_rss += m_ref_final.peak_rss_bytes / 1024;
         sum_cand_rss += m_cand.peak_rss_bytes / 1024;
-        sum_ref_allocs += m_ref_final.alloc_count;
-        sum_cand_allocs += m_cand.alloc_count;
-        sum_ref_alloc_bytes += m_ref_final.alloc_bytes;
-        sum_cand_alloc_bytes += m_cand.alloc_bytes;
         sum_ref_insns += m_ref_final.instructions;
         sum_cand_insns += m_cand.instructions;
         sum_ref_cycles += m_ref_final.cycles;
@@ -1315,6 +1595,16 @@ pub fn runInterleavedRocPair(
     }
 
     const pf: f64 = @floatFromInt(pairs);
+    const base_insns_final = if (sum_ref_insns > 0) sum_ref_insns / pairs else linux_perf_ref.instructions;
+    const cand_insns_final = if (sum_cand_insns > 0) sum_cand_insns / pairs else linux_perf_cand.instructions;
+    const base_cycles_final = if (sum_ref_cycles > 0) sum_ref_cycles / pairs else linux_perf_ref.cycles;
+    const cand_cycles_final = if (sum_cand_cycles > 0) sum_cand_cycles / pairs else linux_perf_cand.cycles;
+    const base_bmiss_final = if (sum_ref_bmiss > 0) sum_ref_bmiss / pairs else linux_perf_ref.branch_misses;
+    const cand_bmiss_final = if (sum_cand_bmiss > 0) sum_cand_bmiss / pairs else linux_perf_cand.branch_misses;
+    const y_insns_final = if (sum_ref_insns > 0 and sum_cand_insns > 0) sum_log_insns / pf else safeLogRatio(cand_insns_final, base_insns_final);
+    const y_cycles_final = if (sum_ref_cycles > 0 and sum_cand_cycles > 0) sum_log_cycles / pf else safeLogRatio(cand_cycles_final, base_cycles_final);
+    const y_bmiss_final = if (sum_ref_bmiss > 0 and sum_cand_bmiss > 0) sum_log_bmiss / pf else safeLogRatio(cand_bmiss_final, base_bmiss_final);
+
     return .{
         .y_fe = ct.fe.mean(),
         .y_cg = ct.cg.mean(),
@@ -1327,18 +1617,18 @@ pub fn runInterleavedRocPair(
         .se_rss = rss.widenedStdErr(),
         .base_ct_wall_ms = ct_ref.wall_ms,
         .cand_ct_wall_ms = ct_cand.wall_ms,
-        .y_rt = sum_log_rt / pf,
-        .y_rss = sum_log_rss / pf,
+        .y_rt = rt.mean(),
+        .y_rss = rss.mean(),
         .y_text = y_text,
         .y_bin_size = y_bin_size,
         .y_compile_rss = y_compile_rss,
-        .y_allocs = sum_log_allocs / pf,
-        .y_alloc_bytes = sum_log_alloc_bytes / pf,
-        .y_insns = sum_log_insns / pf,
-        .y_cycles = sum_log_cycles / pf,
-        .y_branch_misses = sum_log_bmiss / pf,
+        .y_allocs = safeLogRatio(cand_allocs, ref_allocs),
+        .y_alloc_bytes = safeLogRatio(cand_alloc_bytes, ref_alloc_bytes),
+        .y_insns = y_insns_final,
+        .y_cycles = y_cycles_final,
+        .y_branch_misses = y_bmiss_final,
         .same_code = same_code,
-        .stdout_blake3 = expected_hash,
+        .stdout_blake3 = expected_cand_hash,
         .base_ct_ms = ct_ref.total_ms,
         .cand_ct_ms = ct_cand.total_ms,
         .base_compile_rss_kb = ct_ref.compile_rss_bytes / 1024,
@@ -1351,16 +1641,17 @@ pub fn runInterleavedRocPair(
         .cand_text_bytes = cand_code.text_bytes,
         .base_bin_bytes = ref_code.total_bytes,
         .cand_bin_bytes = cand_code.total_bytes,
-        .base_allocs = sum_ref_allocs / pairs,
-        .cand_allocs = sum_cand_allocs / pairs,
-        .base_alloc_bytes = sum_ref_alloc_bytes / pairs,
-        .cand_alloc_bytes = sum_cand_alloc_bytes / pairs,
-        .base_insns = sum_ref_insns / pairs,
-        .cand_insns = sum_cand_insns / pairs,
-        .base_cycles = sum_ref_cycles / pairs,
-        .cand_cycles = sum_cand_cycles / pairs,
-        .base_branch_misses = sum_ref_bmiss / pairs,
-        .cand_branch_misses = sum_cand_bmiss / pairs,
+        .base_allocs = ref_allocs,
+        .cand_allocs = cand_allocs,
+        .base_alloc_bytes = ref_alloc_bytes,
+        .cand_alloc_bytes = cand_alloc_bytes,
+        .base_insns = base_insns_final,
+        .cand_insns = cand_insns_final,
+        .base_cycles = base_cycles_final,
+        .cand_cycles = cand_cycles_final,
+        .base_branch_misses = base_bmiss_final,
+        .cand_branch_misses = cand_bmiss_final,
+        .agreed_via_tol = agreed_via_tol,
         .perturbed_ok = perturbed_ok,
     };
 }
@@ -1383,25 +1674,22 @@ pub fn runInterleavedVsCBaseline(
     defer gpa.free(roc_out);
 
     const ct_roc = try buildRocBinary(gpa, io, roc, repo_dir, m.roc_entry, roc_out);
-    const c_bin = try buildCBaseline(gpa, io, repo_dir, cb);
+    const c_bin = try buildCBaseline(gpa, io, repo_dir, cb, scratch_dir);
     defer gpa.free(c_bin);
 
-    const c_bin_full = if (std.fs.path.isAbsolute(cb.bin_path))
-        try gpa.dupe(u8, cb.bin_path)
-    else
-        try std.fs.path.join(gpa, &.{ repo_dir, cb.bin_path });
-    defer gpa.free(c_bin_full);
-    const roc_code = inspectCodeSection(gpa, io, roc_out) catch CodeSectionInfo{ .text_bytes = 0, .total_bytes = 0, .code_blake3 = @splat('0') };
-    const c_code = inspectCodeSection(gpa, io, c_bin_full) catch CodeSectionInfo{ .text_bytes = 0, .total_bytes = 0, .code_blake3 = @splat('0') };
+    const roc_code = try inspectCodeSection(gpa, io, roc_out);
+    const c_code = try inspectCodeSection(gpa, io, c_bin);
 
     var expected_hash: [64]u8 = undefined;
     var expected_c_hash: [64]u8 = undefined;
     var agreed_via_tol = false;
+    var roc_allocs: u64 = 0;
+    var roc_alloc_bytes: u64 = 0;
 
     for (0..@max(@as(u64, 1), m.warmup_runs)) |_| {
-        const mc = try runSandboxedOnce(gpa, io, c_bin, cb.run_args, repo_dir, true);
+        const mc = try runSandboxedOnce(gpa, io, c_bin, cb.run_args, repo_dir, true, false);
         defer mc.deinit(gpa);
-        const mr = try runSandboxedOnce(gpa, io, roc_out, m.run_args, repo_dir, true);
+        const mr = try runSandboxedOnce(gpa, io, roc_out, m.run_args, repo_dir, true, true);
         defer mr.deinit(gpa);
         if (m.expected_stdout_blake3.len > 0) {
             if (!std.mem.eql(u8, &mr.stdout_blake3, m.expected_stdout_blake3)) return error.Miscompile;
@@ -1414,13 +1702,15 @@ pub fn runInterleavedVsCBaseline(
         if (match_kind == .tol) agreed_via_tol = true;
         expected_hash = mr.stdout_blake3;
         expected_c_hash = mc.stdout_blake3;
+        roc_allocs = mr.alloc_count;
+        roc_alloc_bytes = mr.alloc_bytes;
     }
 
     var perturbed_ok = false;
     if (m.perturbed_args.len > 0) {
-        const pc = try runSandboxedOnce(gpa, io, c_bin, m.perturbed_args, repo_dir, true);
+        const pc = try runSandboxedOnce(gpa, io, c_bin, m.perturbed_args, repo_dir, true, false);
         defer pc.deinit(gpa);
-        const pr = try runSandboxedOnce(gpa, io, roc_out, m.perturbed_args, repo_dir, true);
+        const pr = try runSandboxedOnce(gpa, io, roc_out, m.perturbed_args, repo_dir, true, false);
         defer pr.deinit(gpa);
         const pmatch = compareOutputs(pc.stdout_text, pr.stdout_text, m.float_rel_tol);
         if (pmatch == .diff) {
@@ -1431,8 +1721,11 @@ pub fn runInterleavedVsCBaseline(
         perturbed_ok = !std.mem.eql(u8, &pc.stdout_blake3, &expected_c_hash);
     }
 
-    var sum_log_rt: f64 = 0.0;
-    var sum_log_rss: f64 = 0.0;
+    const linux_perf_c = runLinuxPerfOnce(gpa, io, c_bin, cb.run_args, repo_dir);
+    const linux_perf_roc = runLinuxPerfOnce(gpa, io, roc_out, m.run_args, repo_dir);
+
+    var rt: LogRatios = .{};
+    var rss: LogRatios = .{};
     var sum_log_insns: f64 = 0.0;
     var sum_log_cycles: f64 = 0.0;
     var sum_log_bmiss: f64 = 0.0;
@@ -1440,8 +1733,6 @@ pub fn runInterleavedVsCBaseline(
     var sum_roc_ms: f64 = 0.0;
     var sum_c_rss: u64 = 0;
     var sum_roc_rss: u64 = 0;
-    var sum_roc_allocs: u64 = 0;
-    var sum_roc_alloc_bytes: u64 = 0;
     var sum_c_insns: u64 = 0;
     var sum_roc_insns: u64 = 0;
     var sum_c_cycles: u64 = 0;
@@ -1452,10 +1743,18 @@ pub fn runInterleavedVsCBaseline(
     const pairs = @max(@as(u64, 1), num_pairs);
     for (0..pairs) |i| {
         const first_roc = (i % 2) == 1;
-        const mc1 = if (!first_roc) try runSandboxedOnce(gpa, io, c_bin, cb.run_args, repo_dir, true) else undefined;
-        const mr = try runSandboxedOnce(gpa, io, roc_out, m.run_args, repo_dir, true);
+        var mc: ExecMeasurement = undefined;
+        var mr: ExecMeasurement = undefined;
+        if (first_roc) {
+            mr = try runSandboxedOnce(gpa, io, roc_out, m.run_args, repo_dir, true, false);
+            errdefer mr.deinit(gpa);
+            mc = try runSandboxedOnce(gpa, io, c_bin, cb.run_args, repo_dir, true, false);
+        } else {
+            mc = try runSandboxedOnce(gpa, io, c_bin, cb.run_args, repo_dir, true, false);
+            errdefer mc.deinit(gpa);
+            mr = try runSandboxedOnce(gpa, io, roc_out, m.run_args, repo_dir, true, false);
+        }
         defer mr.deinit(gpa);
-        const mc = if (first_roc) try runSandboxedOnce(gpa, io, c_bin, cb.run_args, repo_dir, true) else mc1;
         defer mc.deinit(gpa);
 
         if (!std.mem.eql(u8, &mr.stdout_blake3, &expected_hash)) return error.Miscompile;
@@ -1463,11 +1762,13 @@ pub fn runInterleavedVsCBaseline(
 
         const rt_c: f64 = @floatFromInt(mc.runtime_ns);
         const rt_r: f64 = @floatFromInt(mr.runtime_ns);
-        const rss_c: f64 = @floatFromInt(@max(@as(u64, 1), mc.peak_rss_bytes));
-        const rss_r: f64 = @floatFromInt(@max(@as(u64, 1), mr.peak_rss_bytes));
 
-        sum_log_rt += @log(rt_r / rt_c);
-        sum_log_rss += @log(rss_r / rss_c);
+        rt.add(@log(rt_r / rt_c));
+        if (mc.peak_rss_bytes > 0 and mr.peak_rss_bytes > 0) {
+            const rss_c: f64 = @floatFromInt(mc.peak_rss_bytes);
+            const rss_r: f64 = @floatFromInt(mr.peak_rss_bytes);
+            rss.add(@log(rss_r / rss_c));
+        }
         sum_log_insns += safeLogRatio(mr.instructions, mc.instructions);
         sum_log_cycles += safeLogRatio(mr.cycles, mc.cycles);
         sum_log_bmiss += safeLogRatio(mr.branch_misses, mc.branch_misses);
@@ -1475,8 +1776,6 @@ pub fn runInterleavedVsCBaseline(
         sum_roc_ms += rt_r / 1_000_000.0;
         sum_c_rss += mc.peak_rss_bytes / 1024;
         sum_roc_rss += mr.peak_rss_bytes / 1024;
-        sum_roc_allocs += mr.alloc_count;
-        sum_roc_alloc_bytes += mr.alloc_bytes;
         sum_c_insns += mc.instructions;
         sum_roc_insns += mr.instructions;
         sum_c_cycles += mc.cycles;
@@ -1486,16 +1785,28 @@ pub fn runInterleavedVsCBaseline(
     }
 
     const pf: f64 = @floatFromInt(pairs);
+    const base_insns_final = if (sum_c_insns > 0) sum_c_insns / pairs else linux_perf_c.instructions;
+    const cand_insns_final = if (sum_roc_insns > 0) sum_roc_insns / pairs else linux_perf_roc.instructions;
+    const base_cycles_final = if (sum_c_cycles > 0) sum_c_cycles / pairs else linux_perf_c.cycles;
+    const cand_cycles_final = if (sum_roc_cycles > 0) sum_roc_cycles / pairs else linux_perf_roc.cycles;
+    const base_bmiss_final = if (sum_c_bmiss > 0) sum_c_bmiss / pairs else linux_perf_c.branch_misses;
+    const cand_bmiss_final = if (sum_roc_bmiss > 0) sum_roc_bmiss / pairs else linux_perf_roc.branch_misses;
+    const y_insns_final = if (sum_c_insns > 0 and sum_roc_insns > 0) sum_log_insns / pf else safeLogRatio(cand_insns_final, base_insns_final);
+    const y_cycles_final = if (sum_c_cycles > 0 and sum_roc_cycles > 0) sum_log_cycles / pf else safeLogRatio(cand_cycles_final, base_cycles_final);
+    const y_bmiss_final = if (sum_c_bmiss > 0 and sum_roc_bmiss > 0) sum_log_bmiss / pf else safeLogRatio(cand_bmiss_final, base_bmiss_final);
+
     return .{
         .y_fe = 0.0,
         .y_cg = 0.0,
-        .y_rt = sum_log_rt / pf,
-        .y_rss = sum_log_rss / pf,
+        .y_rt = rt.mean(),
+        .y_rss = rss.mean(),
+        .se_rt = rt.widenedStdErr(),
+        .se_rss = rss.widenedStdErr(),
         .y_text = safeLogRatio(roc_code.text_bytes, c_code.text_bytes),
         .y_bin_size = safeLogRatio(roc_code.total_bytes, c_code.total_bytes),
-        .y_insns = sum_log_insns / pf,
-        .y_cycles = sum_log_cycles / pf,
-        .y_branch_misses = sum_log_bmiss / pf,
+        .y_insns = y_insns_final,
+        .y_cycles = y_cycles_final,
+        .y_branch_misses = y_bmiss_final,
         .stdout_blake3 = expected_hash,
         .base_ct_ms = ct_roc.total_ms,
         .cand_ct_ms = ct_roc.total_ms,
@@ -1509,16 +1820,16 @@ pub fn runInterleavedVsCBaseline(
         .cand_text_bytes = roc_code.text_bytes,
         .base_bin_bytes = c_code.total_bytes,
         .cand_bin_bytes = roc_code.total_bytes,
-        .base_allocs = sum_roc_allocs / pairs,
-        .cand_allocs = sum_roc_allocs / pairs,
-        .base_alloc_bytes = sum_roc_alloc_bytes / pairs,
-        .cand_alloc_bytes = sum_roc_alloc_bytes / pairs,
-        .base_insns = sum_c_insns / pairs,
-        .cand_insns = sum_roc_insns / pairs,
-        .base_cycles = sum_c_cycles / pairs,
-        .cand_cycles = sum_roc_cycles / pairs,
-        .base_branch_misses = sum_c_bmiss / pairs,
-        .cand_branch_misses = sum_roc_bmiss / pairs,
+        .base_allocs = 0,
+        .cand_allocs = roc_allocs,
+        .base_alloc_bytes = 0,
+        .cand_alloc_bytes = roc_alloc_bytes,
+        .base_insns = base_insns_final,
+        .cand_insns = cand_insns_final,
+        .base_cycles = base_cycles_final,
+        .cand_cycles = cand_cycles_final,
+        .base_branch_misses = base_bmiss_final,
+        .cand_branch_misses = cand_bmiss_final,
         .agreed_via_tol = agreed_via_tol,
         .perturbed_ok = perturbed_ok,
     };
@@ -1598,9 +1909,11 @@ test "parseRocTimings counts the native backend's phases as codegen" {
     try testing.expectApproxEqAbs(@as(f64, 535.0), t.codegen_ms, 0.01);
 }
 
-test "parseMsFromLine ignores an ms inside the row name" {
+test "parseMsFromLine ignores an ms inside the row name and parses decimals" {
     const testing = std.testing;
     try testing.expectApproxEqAbs(@as(f64, 1234567.0), parseMsFromLine("  ✓ Platforms  1_234_567ms").?, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), parseMsFromLine("  ✓ Small  0.5ms").?, 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 1234.5), parseMsFromLine("  ✓ Mid  1_234.5ms").?, 0.001);
     try testing.expect(parseMsFromLine("  Frontend checking work") == null);
 }
 
@@ -1641,42 +1954,58 @@ test "compareOutputs handles exact and explicit float tolerance" {
     try testing.expectEqual(OutputMatch.diff, compareOutputs("nbody=-169075.1638", "nbody=-170000.0", 1e-6));
 }
 
-test "inspectCodeSectionBytes parses Mach-O 64-bit __TEXT,__text accurately" {
+test "inspectCodeSectionBytes parses Mach-O 64-bit __TEXT,__text and hashes static data sections" {
     const testing = std.testing;
     const hdr_sz = @sizeOf(std.macho.mach_header_64);
     const seg_sz = @sizeOf(std.macho.segment_command_64);
     const sect_sz = @sizeOf(std.macho.section_64);
-    const code_off: usize = hdr_sz + seg_sz + sect_sz;
+    const code_off: usize = hdr_sz + seg_sz + 2 * sect_sz;
     const payload = [_]u8{ 0xD6, 0x5F, 0x03, 0xC0, 0x1F, 0x20, 0x03, 0xD5 };
+    const rodata1 = [_]u8{ 1, 2, 3, 4 };
+    const rodata2 = [_]u8{ 1, 2, 3, 9 };
 
-    var buf: [code_off + payload.len]u8 = @splat(0);
-    var hdr: std.macho.mach_header_64 = .{ .ncmds = 1, .sizeofcmds = seg_sz + sect_sz };
+    var buf: [code_off + payload.len + rodata1.len]u8 = @splat(0);
+    var hdr: std.macho.mach_header_64 = .{ .ncmds = 1, .sizeofcmds = seg_sz + 2 * sect_sz };
     @memcpy(buf[0..hdr_sz], std.mem.asBytes(&hdr));
 
     var seg: std.macho.segment_command_64 = .{
         .cmd = .SEGMENT_64,
-        .cmdsize = seg_sz + sect_sz,
+        .cmdsize = seg_sz + 2 * sect_sz,
         .segname = @splat(0),
-        .nsects = 1,
+        .nsects = 2,
     };
     @memcpy(seg.segname[0..6], "__TEXT");
     @memcpy(buf[hdr_sz .. hdr_sz + seg_sz], std.mem.asBytes(&seg));
 
-    var sect: std.macho.section_64 = .{
+    var sect1: std.macho.section_64 = .{
         .sectname = @splat(0),
         .segname = @splat(0),
         .size = payload.len,
         .offset = @intCast(code_off),
     };
-    @memcpy(sect.sectname[0..6], "__text");
-    @memcpy(sect.segname[0..6], "__TEXT");
-    @memcpy(buf[hdr_sz + seg_sz .. code_off], std.mem.asBytes(&sect));
-    @memcpy(buf[code_off..], &payload);
+    @memcpy(sect1.sectname[0..6], "__text");
+    @memcpy(sect1.segname[0..6], "__TEXT");
+    @memcpy(buf[hdr_sz + seg_sz .. hdr_sz + seg_sz + sect_sz], std.mem.asBytes(&sect1));
 
-    const info = try inspectCodeSectionBytes(&buf);
-    try testing.expectEqual(@as(u64, payload.len), info.text_bytes);
-    const expected_hash = crypto.blake3Hex(&payload);
-    try testing.expectEqualStrings(&expected_hash, &info.code_blake3);
+    var sect2: std.macho.section_64 = .{
+        .sectname = @splat(0),
+        .segname = @splat(0),
+        .size = rodata1.len,
+        .offset = @intCast(code_off + payload.len),
+    };
+    @memcpy(sect2.sectname[0..7], "__const");
+    @memcpy(sect2.segname[0..6], "__TEXT");
+    @memcpy(buf[hdr_sz + seg_sz + sect_sz .. code_off], std.mem.asBytes(&sect2));
+    @memcpy(buf[code_off .. code_off + payload.len], &payload);
+    @memcpy(buf[code_off + payload.len ..], &rodata1);
+
+    const info1 = try inspectCodeSectionBytes(&buf);
+    try testing.expectEqual(@as(u64, payload.len), info1.text_bytes);
+
+    @memcpy(buf[code_off + payload.len ..], &rodata2);
+    const info2 = try inspectCodeSectionBytes(&buf);
+    try testing.expectEqual(@as(u64, payload.len), info2.text_bytes);
+    try testing.expect(!std.mem.eql(u8, &info1.code_blake3, &info2.code_blake3));
 }
 
 test "classifyChangedCompilerPaths distinguishes monotone IR passes from hardware-boundary layers" {

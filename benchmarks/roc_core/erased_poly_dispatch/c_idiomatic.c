@@ -116,15 +116,36 @@ static void sb_append(StrBuf *sb, const char *s, size_t n) {
     sb->len += n;
 }
 
+static void sb_append_u64(StrBuf *sb, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0);
+    for (size_t i = 0; i < n / 2; i++) {
+        char c = tmp[i];
+        tmp[i] = tmp[n - 1 - i];
+        tmp[n - 1 - i] = c;
+    }
+    sb_append(sb, tmp, n);
+}
+
+static void sb_append_i64(StrBuf *sb, int64_t v) {
+    if (v < 0) {
+        sb_append(sb, "-", 1);
+        sb_append_u64(sb, (uint64_t)(-(v + 1)) + 1ULL);
+    } else {
+        sb_append_u64(sb, (uint64_t)v);
+    }
+}
+
 static void fmt_node_into(StrBuf *sb, uint64_t id, int64_t val, uint64_t depth) {
-    char tmp[64];
     if (depth == 0) {
-        int n = snprintf(tmp, sizeof(tmp), "%llu:%lld", (unsigned long long)id, (long long)(val % 1000));
-        sb_append(sb, tmp, (size_t)n);
+        sb_append_u64(sb, id);
+        sb_append(sb, ":", 1);
+        sb_append_i64(sb, val % 1000);
     } else {
         fmt_node_into(sb, id + 1, (int64_t)((uint64_t)val + 19ULL), depth - 1);
-        int n = snprintf(tmp, sizeof(tmp), "/%llu", (unsigned long long)(id % 31ULL));
-        sb_append(sb, tmp, (size_t)n);
+        sb_append(sb, "/", 1);
+        sb_append_u64(sb, id % 31ULL);
     }
 }
 
@@ -132,7 +153,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    uint64_t poly_steps = 80000ULL + extra * 2000ULL;
+    uint64_t poly_steps = 400000ULL + extra * 10000ULL;
 
     Counter c = {11, 5};
     Decay d = {100, -50};
@@ -174,7 +195,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    uint64_t erased_iters = 25000ULL + extra * 500ULL;
+    uint64_t erased_iters = 125000ULL + extra * 2500ULL;
     int64_t erased_acc = (int64_t)(((uint64_t)s_ctr + (uint64_t)s_dec) ^ ((uint64_t)s_xor + (uint64_t)s_rol));
     for (uint64_t j = 0; j < erased_iters; j++) {
         int64_t cur = (int64_t)((uint64_t)erased_acc + j);
@@ -184,8 +205,8 @@ int main(int argc, char **argv) {
         erased_acc = cur;
     }
 
-    uint64_t log_iters = 6000ULL + extra * 100ULL;
-    StrBuf sb = {(char *)malloc(131072), 0, 131072};
+    uint64_t log_iters = 30000ULL + extra * 500ULL;
+    StrBuf sb = {(char *)malloc(524288), 0, 524288};
     for (uint64_t m = 0; m < log_iters; m++) {
         fmt_node_into(&sb, m, (int64_t)((uint64_t)erased_acc + m), 2);
         sb_append(&sb, ";", 1);

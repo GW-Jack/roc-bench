@@ -15,6 +15,28 @@ struct Expr {
     int nargs;
 };
 
+static size_t fmt_u64(char *dst, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0);
+    for (size_t i = 0; i < n; i++) dst[i] = tmp[n - 1 - i];
+    return n;
+}
+
+static size_t fmt_i64(char *dst, int64_t v) {
+    if (v < 0) {
+        dst[0] = '-';
+        return 1 + fmt_u64(dst + 1, (uint64_t)(-(v + 1)) + 1ULL);
+    }
+    return fmt_u64(dst, (uint64_t)v);
+}
+
+static void fmt_prefixed(char *dst, const char *pfx, size_t plen, uint64_t v) {
+    memcpy(dst, pfx, plen);
+    size_t n = fmt_u64(dst + plen, v);
+    dst[plen + n] = '\0';
+}
+
 static Expr *build_expr(unsigned depth, uint64_t seed) {
     uint64_t s1 = seed * 6364136223846793005ULL + 1442695040888963407ULL;
     Expr *e = (Expr *)malloc(sizeof(Expr));
@@ -26,7 +48,7 @@ static Expr *build_expr(unsigned depth, uint64_t seed) {
             e->lit = (int64_t)((s1 >> 24) % 2001ULL) - 1000;
         } else {
             e->kind = EXPR_VAR;
-            snprintf(e->name, sizeof(e->name), "v_%llu", (unsigned long long)((s1 >> 24) % 64ULL));
+            fmt_prefixed(e->name, "v_", 2, (s1 >> 24) % 64ULL);
         }
     } else {
         uint64_t kind = (s1 >> 16) % 3ULL;
@@ -39,12 +61,12 @@ static Expr *build_expr(unsigned depth, uint64_t seed) {
             e->nargs = 2;
             e->a = build_expr(depth - 1, s1);
             e->b = build_expr(depth - 1, s1 + 17ULL);
-            snprintf(e->name, sizeof(e->name), "fn_%llu", (unsigned long long)((s1 >> 32) % 16ULL));
+            fmt_prefixed(e->name, "fn_", 3, (s1 >> 32) % 16ULL);
         } else {
             e->kind = EXPR_CALL;
             e->nargs = 1;
             e->a = build_expr(depth - 1, s1);
-            snprintf(e->name, sizeof(e->name), "op_%llu", (unsigned long long)((s1 >> 32) % 8ULL));
+            fmt_prefixed(e->name, "op_", 3, (s1 >> 32) % 8ULL);
         }
     }
     return e;
@@ -75,16 +97,19 @@ static void buf_puts(Buf *b, const char *s, size_t n) {
 }
 
 static void inspect_expr(const Expr *e, Buf *b) {
-    char tmp[64];
+    char tmp[32];
     switch (e->kind) {
         case EXPR_LIT: {
-            int n = snprintf(tmp, sizeof(tmp), "Lit(%lld)", (long long)e->lit);
-            buf_puts(b, tmp, (size_t)n);
+            buf_puts(b, "Lit(", 4);
+            size_t n = fmt_i64(tmp, e->lit);
+            buf_puts(b, tmp, n);
+            buf_puts(b, ")", 1);
             break;
         }
         case EXPR_VAR: {
-            int n = snprintf(tmp, sizeof(tmp), "Var(\"%s\")", e->name);
-            buf_puts(b, tmp, (size_t)n);
+            buf_puts(b, "Var(\"", 5);
+            buf_puts(b, e->name, strlen(e->name));
+            buf_puts(b, "\")", 2);
             break;
         }
         case EXPR_ADD:

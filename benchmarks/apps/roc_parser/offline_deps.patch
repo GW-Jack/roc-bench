@@ -1,0 +1,9 @@
+--- a/package/main.roc
++++ b/package/main.roc
+@@ -34,5 +34,5 @@ package
+ 		Yaml,
+ 	]
+ 	{
+-		unicode: "https://github.com/roc-lang/unicode/releases/download/4.3.3/AJfFMmhvmbgn7THAF1E1sofC3dZaVWPFmVV7GH8Bc7k7.tar.zst",
++		unicode: "../../../../vendor/unicode_4_3_3/main.roc",
+ 	}

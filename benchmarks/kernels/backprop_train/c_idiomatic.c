@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
     const size_t d_in = 64, d_hid = 64, d_out = 16, n_samples = 64;
-    const uint64_t epochs = 16ULL + extra;
+    const uint64_t epochs = 100ULL + extra * 4ULL;
     const float lr = 0.015f, mom = 0.85f;
 
     float *w1 = (float *)malloc(d_in * d_hid * sizeof(float));

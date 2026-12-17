@@ -3,6 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__) && defined(__SHA__)
+#include <immintrin.h>
+#endif
+
 static inline uint64_t lcg_next(uint64_t s) {
     return s * 6364136223846793005ULL + 1442695040888963407ULL;
 }
@@ -32,6 +38,46 @@ static inline void store_be32(uint8_t *p, uint32_t v) {
 }
 
 static void sha256_compress(uint32_t h[8], const uint8_t blk[64]) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+    uint32x4_t abcd0 = vld1q_u32(h);
+    uint32x4_t efgh0 = vld1q_u32(h + 4);
+    uint32x4_t abcd = abcd0;
+    uint32x4_t efgh = efgh0;
+
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+
+#define SHA256_4R(IDX, M0, M1, M2, M3, SCHED) do { \
+    uint32x4_t tmp = vaddq_u32((M0), vld1q_u32(SHA256_K + (IDX))); \
+    uint32x4_t saved = abcd; \
+    abcd = vsha256hq_u32(abcd, efgh, tmp); \
+    efgh = vsha256h2q_u32(efgh, saved, tmp); \
+    if (SCHED) { (M0) = vsha256su1q_u32(vsha256su0q_u32((M0), (M1)), (M2), (M3)); } \
+} while (0)
+
+    SHA256_4R(0,  m0, m1, m2, m3, 1);
+    SHA256_4R(4,  m1, m2, m3, m0, 1);
+    SHA256_4R(8,  m2, m3, m0, m1, 1);
+    SHA256_4R(12, m3, m0, m1, m2, 1);
+    SHA256_4R(16, m0, m1, m2, m3, 1);
+    SHA256_4R(20, m1, m2, m3, m0, 1);
+    SHA256_4R(24, m2, m3, m0, m1, 1);
+    SHA256_4R(28, m3, m0, m1, m2, 1);
+    SHA256_4R(32, m0, m1, m2, m3, 1);
+    SHA256_4R(36, m1, m2, m3, m0, 1);
+    SHA256_4R(40, m2, m3, m0, m1, 1);
+    SHA256_4R(44, m3, m0, m1, m2, 1);
+    SHA256_4R(48, m0, m1, m2, m3, 0);
+    SHA256_4R(52, m1, m2, m3, m0, 0);
+    SHA256_4R(56, m2, m3, m0, m1, 0);
+    SHA256_4R(60, m3, m0, m1, m2, 0);
+#undef SHA256_4R
+
+    vst1q_u32(h, vaddq_u32(abcd, abcd0));
+    vst1q_u32(h + 4, vaddq_u32(efgh, efgh0));
+#else
     uint32_t w[64];
     for (int i = 0; i < 16; i++) w[i] = load_be32(blk + 4 * i);
     for (int i = 16; i < 64; i++) {
@@ -46,6 +92,7 @@ static void sha256_compress(uint32_t h[8], const uint8_t blk[64]) {
         hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
     }
     h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+#endif
 }
 
 static void sha256_one_shot(const uint8_t *data, size_t len, uint8_t out[32]) {
@@ -72,13 +119,6 @@ static const uint32_t B3_IV[8] = {
     0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
 };
 
-#define B3_G(s, a, b, c, d, x, y) do { \
-    s[a] = s[a] + s[b] + (x); s[d] = rotr32(s[d] ^ s[a], 16); \
-    s[c] = s[c] + s[d];       s[b] = rotr32(s[b] ^ s[c], 12); \
-    s[a] = s[a] + s[b] + (y); s[d] = rotr32(s[d] ^ s[a], 8);  \
-    s[c] = s[c] + s[d];       s[b] = rotr32(s[b] ^ s[c], 7);  \
-} while (0)
-
 static const uint8_t B3_SCHED[7][16] = {
     {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
     {2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8},
@@ -89,9 +129,74 @@ static const uint8_t B3_SCHED[7][16] = {
     {11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13}
 };
 
+#if defined(__aarch64__)
+static inline uint32x4_t neon_rotr16(uint32x4_t x) {
+    return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
+}
+static inline uint32x4_t neon_rotr12(uint32x4_t x) {
+    return vsriq_n_u32(vshlq_n_u32(x, 20), x, 12);
+}
+static inline uint32x4_t neon_rotr8(uint32x4_t x) {
+    static const uint8_t tbl[16] = {1,2,3,0, 5,6,7,4, 9,10,11,8, 13,14,15,12};
+    return vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), vld1q_u8(tbl)));
+}
+static inline uint32x4_t neon_rotr7(uint32x4_t x) {
+    return vsriq_n_u32(vshlq_n_u32(x, 25), x, 7);
+}
+static inline void b3_g4(uint32x4_t *r0, uint32x4_t *r1, uint32x4_t *r2, uint32x4_t *r3,
+                         uint32x4_t mx, uint32x4_t my) {
+    *r0 = vaddq_u32(vaddq_u32(*r0, *r1), mx);
+    *r3 = neon_rotr16(veorq_u32(*r3, *r0));
+    *r2 = vaddq_u32(*r2, *r3);
+    *r1 = neon_rotr12(veorq_u32(*r1, *r2));
+    *r0 = vaddq_u32(vaddq_u32(*r0, *r1), my);
+    *r3 = neon_rotr8(veorq_u32(*r3, *r0));
+    *r2 = vaddq_u32(*r2, *r3);
+    *r1 = neon_rotr7(veorq_u32(*r1, *r2));
+}
+#endif
+
 static void b3_compress(const uint32_t cv[8], const uint8_t blk[64], uint32_t blen, uint64_t counter, uint32_t flags, uint32_t out[16]) {
     uint32_t m[16];
     memcpy(m, blk, 64);
+#if defined(__aarch64__)
+    uint32x4_t r0 = vld1q_u32(cv);
+    uint32x4_t r1 = vld1q_u32(cv + 4);
+    uint32x4_t r2 = vld1q_u32(B3_IV);
+    uint32_t r3_init[4] = {(uint32_t)counter, (uint32_t)(counter >> 32), blen, flags};
+    uint32x4_t r3 = vld1q_u32(r3_init);
+
+    for (int r = 0; r < 7; r++) {
+        const uint8_t *p = B3_SCHED[r];
+        uint32_t cx[4] = {m[p[0]], m[p[2]], m[p[4]], m[p[6]]};
+        uint32_t cy[4] = {m[p[1]], m[p[3]], m[p[5]], m[p[7]]};
+        b3_g4(&r0, &r1, &r2, &r3, vld1q_u32(cx), vld1q_u32(cy));
+
+        r1 = vextq_u32(r1, r1, 1);
+        r2 = vextq_u32(r2, r2, 2);
+        r3 = vextq_u32(r3, r3, 3);
+
+        uint32_t dx[4] = {m[p[8]], m[p[10]], m[p[12]], m[p[14]]};
+        uint32_t dy[4] = {m[p[9]], m[p[11]], m[p[13]], m[p[15]]};
+        b3_g4(&r0, &r1, &r2, &r3, vld1q_u32(dx), vld1q_u32(dy));
+
+        r1 = vextq_u32(r1, r1, 3);
+        r2 = vextq_u32(r2, r2, 2);
+        r3 = vextq_u32(r3, r3, 1);
+    }
+    uint32x4_t cv0 = vld1q_u32(cv);
+    uint32x4_t cv1 = vld1q_u32(cv + 4);
+    vst1q_u32(out + 0, veorq_u32(r0, r2));
+    vst1q_u32(out + 4, veorq_u32(r1, r3));
+    vst1q_u32(out + 8, veorq_u32(r2, cv0));
+    vst1q_u32(out + 12, veorq_u32(r3, cv1));
+#else
+#define B3_G(s, a, b, c, d, x, y) do { \
+    s[a] = s[a] + s[b] + (x); s[d] = rotr32(s[d] ^ s[a], 16); \
+    s[c] = s[c] + s[d];       s[b] = rotr32(s[b] ^ s[c], 12); \
+    s[a] = s[a] + s[b] + (y); s[d] = rotr32(s[d] ^ s[a], 8);  \
+    s[c] = s[c] + s[d];       s[b] = rotr32(s[b] ^ s[c], 7);  \
+} while (0)
     uint32_t s[16] = {
         cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
         B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
@@ -105,6 +210,8 @@ static void b3_compress(const uint32_t cv[8], const uint8_t blk[64], uint32_t bl
         B3_G(s, 2,7, 8,13, m[p[12]], m[p[13]]); B3_G(s, 3,4, 9,14, m[p[14]], m[p[15]]);
     }
     for (int i = 0; i < 8; i++) { out[i] = s[i] ^ s[i + 8]; out[i + 8] = s[i + 8] ^ cv[i]; }
+#undef B3_G
+#endif
 }
 
 static void blake3_hash_128(const uint8_t blk[128], uint8_t out[32]) {

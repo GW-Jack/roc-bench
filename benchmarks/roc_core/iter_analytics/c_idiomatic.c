@@ -14,7 +14,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const size_t n = 120000 + (size_t)extra * 4000;
+    const size_t n = 600000 + (size_t)extra * 20000;
 
     Sample *samples = (Sample *)malloc(n * sizeof(Sample));
     uint64_t s = 0x27d4eb2f165667b1ULL + extra * 997ULL;

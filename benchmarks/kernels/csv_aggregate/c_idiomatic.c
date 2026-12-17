@@ -21,7 +21,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t rows = 120000 + extra * 2000;
+    const uint64_t rows = 600000 + extra * 10000;
 
     uint8_t *csv = (uint8_t *)malloc((size_t)rows * 32);
     if (!csv) return 1;

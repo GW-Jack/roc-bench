@@ -34,7 +34,7 @@ run! : Str => Str
 run! = |input| {
 	extra = Str.count_utf8_bytes(input)
 	w = 384.U64
-	h = 384.U64 + extra * 8
+	h = 1536.U64 + extra * 32
 	total = w * h
 
 	# Build synthetic grayscale F32 image with sharp corners (checkerboards + rotated squares)
@@ -44,7 +44,7 @@ run! = |input| {
 		var $x = 0.U64
 		while $x < w {
 			c1 = (($x // 24) + ($y // 24)) % 2
-			c2 = ((($x + $y) // 32) + (($x + 512 - $y) // 32)) % 2
+			c2 = ((($x + $y) // 32) + (($x + 4096 - $y) // 32)) % 2
 			val = (if c1 == 0 { 0.2.F32 } else { 0.8.F32 }) + (if c2 == 0 { 0.0.F32 } else { 0.15.F32 })
 			$img = List.append($img, val)
 			$x = $x + 1

@@ -45,10 +45,15 @@ const RocStr = extern struct {
 };
 
 fn rawAllocWithHeader(length: usize, alignment: usize) *anyopaque {
-    const safe_align: usize = if (alignment < @alignOf(usize)) @alignOf(usize) else alignment;
+    const safe_align: usize = if (alignment < @alignOf(usize))
+        @alignOf(usize)
+    else if (std.math.isPowerOfTwo(alignment))
+        alignment
+    else
+        std.math.ceilPowerOfTwo(usize, alignment) catch @trap();
     const hdr_size: usize = @max(safe_align, 2 * @sizeOf(usize));
     const user_len: usize = @max(length, 1);
-    const total: usize = hdr_size + user_len;
+    const total: usize = std.math.add(usize, hdr_size, user_len) catch @trap();
     const align_enum = std.mem.Alignment.fromByteUnits(hdr_size);
     const raw = wasm_allocator.rawAlloc(total, align_enum, @returnAddress()) orelse @trap();
     const user_ptr = raw + hdr_size;
@@ -107,7 +112,8 @@ var last_result: RocStr = .{ .bytes = null, .capacity_or_alloc_ptr = 0, .length 
 /// Allocate an input buffer with a 4-byte rcNone (0) prefix immediately before
 /// the returned byte pointer so Roc treats big input strings as static/immutable.
 export fn wasm_alloc_input(len: usize) [*]u8 {
-    const raw: [*]u8 = @ptrCast(rawAllocWithHeader(len + @sizeOf(usize), @alignOf(usize)));
+    const total_len = std.math.add(usize, len, @sizeOf(usize)) catch @trap();
+    const raw: [*]u8 = @ptrCast(rawAllocWithHeader(total_len, @alignOf(usize)));
     const rc_ptr: *usize = @ptrCast(@alignCast(raw));
     rc_ptr.* = 0; // rcNone: immutable static refcount
     return raw + @sizeOf(usize);

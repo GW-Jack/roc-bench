@@ -17,7 +17,9 @@ static uint64_t collatz_steps(uint64_t start) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    uint64_t limit = 400000ULL + (uint64_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    uint64_t limit = 400000ULL + (uint64_t)_extra;
     uint64_t total = 0;
     for (uint64_t i = 1; i <= limit; i++) {
         total += collatz_steps(i);

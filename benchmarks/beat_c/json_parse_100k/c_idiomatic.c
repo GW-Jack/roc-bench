@@ -107,7 +107,9 @@ int main(int argc, char **argv) {
         "[{\"id\":1042,\"name\":\"alpha\\\"beta\",\"score\":-98765,\"active\":true,\"tags\":[1,2,300,-42,null]},"
         "{\"id\":2084,\"name\":\"gamma_delta\",\"score\":123456,\"active\":false,\"tags\":[10,20,30,40,50]}]";
     size_t base_len = strlen(base);
-    size_t copies = 160 + (size_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    size_t copies = 160 + (size_t)_extra;
     size_t total_len = base_len * copies;
     uint8_t *buf = (uint8_t *)malloc(total_len + 8);
     if (!buf) return 1;

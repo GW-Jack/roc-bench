@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    const uint64_t rounds = 180ULL + extra * 6ULL;
+    const uint64_t rounds = 900ULL + extra * 30ULL;
     const size_t batch_size = 2048;
 
     Event *merged = (Event *)malloc((batch_size * 2 + 2) * sizeof(Event));

@@ -30,7 +30,7 @@ static void run_kl(size_t nv, uint64_t extra, uint64_t *out_cut, uint64_t *out_s
     for (size_t i = 0; i < nv; i++) side[i] = (uint8_t)(i & 1);
 
     size_t half = nv / 2;
-    uint64_t passes = 6ULL + (extra % 4ULL);
+    uint64_t passes = 30ULL + (extra % 4ULL) * 2ULL;
     uint64_t total_swaps = 0;
 
     int64_t *dval = (int64_t *)malloc(nv * sizeof(int64_t));
@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
     run_kl(192, extra, &cut, &swaps);
 
     uint64_t area_sum = 0, perim_sum = 0;
-    uint64_t qt_trees = 18ULL + extra;
+    uint64_t qt_trees = 90ULL + extra * 4ULL;
     for (uint64_t t = 0; t < qt_trees; t++) {
         QNode *qt = build_qt(6, 0, 0, 0x12345678ULL + t * 1000003ULL + extra * 31ULL);
         walk_qt(qt, 64, &area_sum, &perim_sum);

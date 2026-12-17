@@ -67,7 +67,7 @@ run_kl = |nv, extra| {
 	}
 
 	half = nv // 2
-	passes = 6.U64 + (extra % 4)
+	passes = 30.U64 + (extra % 4) * 2
 	var $total_swaps = 0.U64
 
 	var $pass = 0.U64
@@ -261,7 +261,7 @@ run! = |input| {
 
 	var $area_sum = 0.U64
 	var $perim_sum = 0.U64
-	qt_trees = 18.U64 + extra
+	qt_trees = 90.U64 + extra * 4
 	var $t = 0.U64
 	while $t < qt_trees {
 		qt = build_qtree(6, 0, 0, 0x12345678.U64.plus_wrap($t.times_wrap(1000003)).plus_wrap(extra * 31))

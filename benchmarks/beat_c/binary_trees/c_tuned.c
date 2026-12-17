@@ -82,7 +82,8 @@ static uint64_t check_tree(const Node *t) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    uint64_t extra = (uint64_t)(argc - 1);
+    uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (extra > 23) extra = 23;
     Arena long_arena = {0};
     Arena iter_arena = {0};
 

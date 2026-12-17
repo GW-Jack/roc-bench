@@ -13,7 +13,9 @@ static uint64_t sum_array(const uint64_t *xs, size_t n) {
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t n = 200000ULL + (size_t)(argc - 1);
+    uint64_t _extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
+    if (_extra > 23) _extra = 23;
+    size_t n = 200000ULL + (size_t)_extra;
     uint64_t *xs = (uint64_t *)malloc(n * sizeof(uint64_t));
     if (!xs) return 1;
     for (size_t i = 0; i < n; i++) {

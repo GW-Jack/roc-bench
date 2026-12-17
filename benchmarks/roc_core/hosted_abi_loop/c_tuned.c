@@ -65,15 +65,18 @@ int main(int argc, char **argv) {
         rec = host_step_rec(rec);
         uint64_t next_acc = (m ^ rec.a) + rec.d;
         if ((i & 3ULL) == 0) {
-            char buf[64];
             if ((i & 4ULL) == 0) {
+                char buf[32];
                 memcpy(buf, "evt:", 4);
                 size_t n = 4 + fmt_u64(buf + 4, i % 997ULL);
                 acc = host_hash_str(buf, n, next_acc);
             } else {
+                char *buf = (char *)malloc(64);
+                if (!buf) abort();
                 memcpy(buf, "payload:region=us-west-01,seq=", 30);
                 size_t n = 30 + fmt_u64(buf + 30, i % 9973ULL);
                 acc = host_hash_str(buf, n, next_acc);
+                free(buf);
             }
         } else {
             acc = next_acc;

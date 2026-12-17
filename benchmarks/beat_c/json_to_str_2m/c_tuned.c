@@ -55,11 +55,12 @@ static size_t encode_items_buf(const Item * restrict items, size_t count, char *
 
 int main(int argc, char **argv) {
     (void)argv;
-    size_t count = 500ULL + (size_t)(argc - 1);
+    size_t extra = argc > 1 ? (size_t)(argc - 1) : 0;
+    if (extra > 23) extra = 23;
+    size_t count = 500ULL + extra;
     Item *items = (Item *)malloc(count * sizeof(Item));
     char *name_pool = (char *)malloc(count * 32);
-    char *out_buf = (char *)malloc(count * 128 + 16);
-    if (!items || !name_pool || !out_buf) return 1;
+    if (!items || !name_pool) return 1;
 
     for (size_t i = 0; i < count; i++) {
         char *dst = name_pool + i * 32;
@@ -75,11 +76,12 @@ int main(int argc, char **argv) {
 
     uint64_t total_bytes = 0;
     for (int rep = 0; rep < 4000; rep++) {
-        __asm__ volatile("" : "+r"(out_buf) : : "memory");
+        char *out_buf = (char *)malloc(count * 128 + 16);
+        if (!out_buf) return 1;
         total_bytes += (uint64_t)encode_items_buf(items, count, out_buf);
+        free(out_buf);
     }
 
-    free(out_buf);
     free(name_pool);
     free(items);
     printf("json=%llu\n", (unsigned long long)total_bytes);

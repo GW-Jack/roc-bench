@@ -98,7 +98,7 @@ EngineCore :: [].{
 		var $has_neg_rt = False
 
 		for om in meta_list {
-			if om.x == vid and om.x_ref != vid {
+			if om.x == vid and om.x_ref == 0 {
 				$n_runs = $n_runs + 1
 				if !om.same_code {
 					$all_same = False
@@ -247,6 +247,109 @@ EngineCore :: [].{
 		match workers.get(id) {
 			Ok(w) => w.name
 			Err(_) => "worker-${id.to_str()}"
+		}
+	}
+
+	VerdictGate : {
+		cid_runs : U64,
+		repos_covered : U64,
+		max_factor_std : F64,
+		free_factors : U64,
+		vs_main : F64,
+		vs_main_need : F64,
+		top_p : F64,
+		under_sampled : Bool,
+		collecting_why : Str,
+		status_label : Str,
+	}
+
+	## Single source of truth for PR verdict gating shared across `pr-status`, `pr-list`,
+	## and `export-snapshot`. Ensures 0-run or under-sampled PRs ALWAYS report COLLECTING.
+	gate_verdict : Estimator, List(Estimator.Obs), List(U64), U64, U64, Manifold.PrReport -> VerdictGate
+	gate_verdict = |est, obs_list, machine_arch, cid, regime_code, rep| {
+		p_cnt = est.num_repos
+		d = est.latent_dim
+		top_p = match rep.classification {
+			FrontierExpansion => rep.p_expands
+			ManifoldSlide => rep.p_slides
+			Dominated => rep.p_dominated
+			NoOp => rep.p_noop
+		}
+
+		var $cid_runs = 0.U64
+		var $repo_seen = List.with_capacity(p_cnt)
+		for _ in 0.U64..<p_cnt {
+			$repo_seen = $repo_seen.append(False)
+		}
+		for o in obs_list {
+			if o.x == cid or o.x_ref == cid {
+				$cid_runs = $cid_runs + 1
+			}
+			if (o.x == cid or o.x_ref == cid) and o.x != o.x_ref and o.p < p_cnt {
+				$repo_seen = match $repo_seen.set(o.p, True) {
+					Ok(u) => u
+					Err(_) => $repo_seen
+				}
+			}
+		}
+		var $repos_covered = 0.U64
+		for seen in $repo_seen {
+			if seen {
+				$repos_covered = $repos_covered + 1
+			}
+		}
+		uncovered = $repos_covered < p_cnt
+
+		var $max_factor_std = 0.0
+		for j in 0.U64..<d {
+			js = Math.get_f64(est.z_cov, cid * d * d + j * d + j).max(0.0).sqrt()
+			if js > $max_factor_std {
+				$max_factor_std = js
+			}
+		}
+
+		sole_runtime = Estimator.sole_runtime_factor(machine_arch)
+		free_factors = if regime_code == 2 {
+			2.U64
+		} else {
+			match sole_runtime {
+				Both => d
+				Sole(_) => d - 1
+			}
+		}
+		vs_main = Manifold.distance_from_main(est, cid)
+		vs_main_need = Manifold.differs_above(free_factors)
+		unproven_change = rep.classification != NoOp and vs_main <= vs_main_need
+		under_sampled = $cid_runs == 0 or uncovered or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
+		collecting_why = if $cid_runs == 0 {
+			"0 paired runs yet"
+		} else if uncovered {
+			"measured on ${$repos_covered.to_str()} of ${p_cnt.to_str()} benchmarks"
+		} else if $max_factor_std > 0.09 {
+			"a factor is still unobserved, std +/-${Format.fmt1_pct_unsigned($max_factor_std)}"
+		} else if unproven_change {
+			"not distinguishable from main"
+		} else if top_p < Manifold.confident_p {
+			"P=${Math.fmt3(top_p)} is below ${Format.fmt2(Manifold.confident_p)}"
+		} else {
+			"signed distance std +/-${Math.fmt3(rep.std_signed_dist)}"
+		}
+		status_label = if under_sampled {
+			"COLLECTING"
+		} else {
+			Format.class_str(rep.classification)
+		}
+		{
+			cid_runs: $cid_runs,
+			repos_covered: $repos_covered,
+			max_factor_std: $max_factor_std,
+			free_factors: free_factors,
+			vs_main: vs_main,
+			vs_main_need: vs_main_need,
+			top_p: top_p,
+			under_sampled: under_sampled,
+			collecting_why: collecting_why,
+			status_label: status_label,
 		}
 	}
 
@@ -399,11 +502,10 @@ EngineCore :: [].{
 		n = $variants.len()
 		p_cnt = $repos.len()
 		m_cnt = $workers.len()
-		a_cnt = 3.U64
+		a_cnt = 4.U64
 		k_cnt = 4.U64
 		d = 5.U64
-		utopia = -0.35
-		ref_pt = 0.25
+		num_draws = 64.U64
 
 		var $machine_arch = List.with_capacity(m_cnt)
 		for wk in $workers {
@@ -412,12 +514,17 @@ EngineCore :: [].{
 		var $variant_parents = List.with_capacity(n)
 		var $base_set = []
 		var $cand_set = []
+		var $is_cand = List.with_capacity(n)
+		var $all_variants = List.with_capacity(n)
 		for v in $variants {
 			$variant_parents = $variant_parents.append(v.parents)
+			$all_variants = $all_variants.append(v.id)
 			if v.kind == "pr" or v.kind == "try" {
 				$cand_set = $cand_set.append(v.id)
+				$is_cand = $is_cand.append(True)
 			} else {
 				$base_set = $base_set.append(v.id)
+				$is_cand = $is_cand.append(False)
 			}
 		}
 		if $base_set.len() == 0 {
@@ -524,15 +631,20 @@ EngineCore :: [].{
 		}
 
 		global_c_rt = if $c_cnt_all > 0.0 {
-			(Math.get_f64($c_rt_sum_a, 0) + Math.get_f64($c_rt_sum_a, 1) + Math.get_f64($c_rt_sum_a, 2)) / $c_cnt_all
+			(Math.get_f64($c_rt_sum_a, 0) + Math.get_f64($c_rt_sum_a, 1) + Math.get_f64($c_rt_sum_a, 2) + Math.get_f64($c_rt_sum_a, 3)) / $c_cnt_all
 		} else {
-			0.15
+			0.0
 		}
-		global_c_rss = if $c_cnt_all > 0.0 { $c_rss_sum_all / $c_cnt_all } else { 0.14 }
+		global_c_rss = if $c_cnt_all > 0.0 { $c_rss_sum_all / $c_cnt_all } else { 0.0 }
+
+		# Dynamic utopia / ref_pt bounding box so large wins (>30%) or regressions never clip HV
+		bounds = Manifold.compute_bounds(est.z_mean, $all_variants, d)
+		utopia = bounds.utopia
+		ref_pt = bounds.ref_pt
 
 		# Build manifold structures:
 		# - pref_grid: full 5D simplex for general `ask` / `profiles` queries
-		# - speed_cone: bounded --opt=speed preference cone (compile weight in [4%, 20%], >=4:1 exchange rate)
+		# - speed_cone: bounded --opt=speed preference cone (compile weight in [10%, 25%], 3:1 to 9:1 exchange rate)
 		# - compile_cone: Stage 0 COMPILE_ONLY preference cone (96% weight on frontend_ct + codegen_ct)
 		pref_grid = Manifold.build_pref_grid(d)
 		num_prefs = pref_grid.len() // d
@@ -543,7 +655,7 @@ EngineCore :: [].{
 		h_count = 1200.U64
 		hv_pts = Manifold.build_hv_points(h_count, d, utopia, ref_pt)
 		seed = 20261204 + $obs.len() * 131 + $c_obs.len() * 17 + $variants.len() * 7
-		(draws, rng_post) = Manifold.sample_z_draws(est, Rng.from_seed(seed), 32)
+		(draws, rng_post) = Manifold.sample_z_draws(est, Rng.from_seed(seed), num_draws)
 
 		# 4. Dispatch command
 		if $cmd == "next-job" {
@@ -551,6 +663,14 @@ EngineCore :: [].{
 			wk = match $workers.get(wk_id) {
 				Ok(w) => w
 				Err(_) => { id: 0, name: "worker-0", arch: 0, trust: "public-signed", owner: "" }
+			}
+
+			# Build hard-filtered list of authorized repos for this worker
+			var $elig_repos = []
+			for r in $repos {
+				if r.vis == "public" or r.owner_worker == wk.name {
+					$elig_repos = $elig_repos.append(r.id)
+				}
 			}
 
 			# Step A: Check if worker needs A/A noise calibration (first 3 runs or every 15th run)
@@ -565,16 +685,16 @@ EngineCore :: [].{
 			# Every job runs main, as the subject or as the reference.
 			if $unobtainable.contains(0) {
 				{ lines: ["IDLE|no_binary_of_main_for_this_worker"], exit_code: 0 }
+			} else if $elig_repos.len() == 0 {
+				{ lines: ["IDLE|no_eligible_repos_for_this_worker"], exit_code: 0 }
 			} else if aa_done < 3 or (tot_done > 0 and tot_done % 15 == 0) {
-				# Pick first eligible public repo for A/A calibration
-				var $aa_p = 0.U64
-				for r in $repos {
-					if r.vis == "public" or r.owner_worker == wk.name {
-						$aa_p = r.id
-						break
-					}
+				# Rotate A/A calibration across eligible repos (not always repo 0)
+				rot_idx = (aa_done + tot_done) % $elig_repos.len()
+				aa_p = match $elig_repos.get(rot_idx) {
+					Ok(id) => id
+					Err(_) => 0
 				}
-				{ lines: ["JOB|0|0|${$aa_p.to_str()}|1|0|aa_calibration"], exit_code: 0 }
+				{ lines: ["JOB|0|0|${aa_p.to_str()}|1|0|aa_calibration"], exit_code: 0 }
 			} else {
 				# Step B: Check if any C-baselined repo lacks a Roc-vs-C anchor measurement on this arch
 				var $need_c_repo = 999999.U64
@@ -591,10 +711,14 @@ EngineCore :: [].{
 								break
 							}
 						}
-						# Also skip if already leased
+						# Skip if already leased on ANY worker of the same arch
 						var $leased = False
 						for l in $leases {
-							if l.x == 0 and l.p == r.id and l.m == wk_id {
+							l_arch = match $machine_arch.get(l.m) {
+								Ok(a) => a
+								Err(_) => 0
+							}
+							if l.x == 0 and l.p == r.id and l_arch == wk.arch {
 								$leased = True
 								break
 							}
@@ -646,33 +770,16 @@ EngineCore :: [].{
 						}
 
 						# Compute frontier relevance (boost open PRs/try candidates!)
-						rel_base = Manifold.frontier_relevance(draws, 32, n, $base_set, d, pref_grid, num_prefs, utopia)
+						rel_base = Manifold.frontier_relevance(draws, num_draws, n, $base_set, d, pref_grid, num_prefs, utopia)
 						var $rel = rel_base
 						for c in $cand_set {
 							$rel = Math.set_f64($rel, c, 1.25)
 						}
 
-						# Build per-repo cost list penalizing private repos not owned by this worker
-						var $adj_cost = List.with_capacity(p_cnt)
-						for r in $repos {
-							c_val = if r.vis == "private" and r.owner_worker != wk.name {
-								1.0e9
-							} else {
-								r.cost
-							}
-							$adj_cost = $adj_cost.append(c_val)
+						match Scheduler.select_job_filtered($est_inflight, $repo_cost, $elig_repos, $elig, $is_cand, $rel, wk_id, 1.0, rng_post) {
+							(Found(job), _) => { lines: ["JOB|${job.x.to_str()}|${job.x_ref.to_str()}|${job.p.to_str()}|0|0|active_manifold_voi"], exit_code: 0 }
+							(None, _) => { lines: ["IDLE|no_eligible_jobs"], exit_code: 0 }
 						}
-
-						cand_start = if $cand_set.len() > 0 {
-							match $cand_set.get(0) {
-								Ok(v) => v
-								Err(_) => n
-							}
-						} else {
-							n
-						}
-						(job, _) = Scheduler.select_job_with_costs($est_inflight, $adj_cost, $elig, $rel, wk_id, cand_start, 1.0, rng_post)
-						{ lines: ["JOB|${job.x.to_str()}|${job.x_ref.to_str()}|${job.p.to_str()}|0|0|active_manifold_voi"], exit_code: 0 }
 					}
 				}
 			}
@@ -690,28 +797,43 @@ EngineCore :: [].{
 			}
 			{ lines: ["PROBES|${$csv}"], exit_code: 0 }
 		} else {
-			# Precompute candidate classifications & real milestone metrics for all query/snapshot commands
+			# Only classify candidate PRs for commands that display PR verdicts or ghost previews
+			need_cand_class = $cmd == "pr-list" or $cmd == "export-snapshot" or $cmd == "gaps"
 			var $cand_reps = []
-			for c in $cand_set {
-				rc = match $regime_codes.get(c) {
-					Ok(code) => code
-					Err(_) => 0
+			var $cand_gates = []
+			if need_cand_class {
+				for c in $cand_set {
+					rc = match $regime_codes.get(c) {
+						Ok(code) => code
+						Err(_) => 0
+					}
+					(cg, cnp) = if rc == 2 { (compile_cone, num_compile_prefs) } else { (speed_cone, num_speed_prefs) }
+					rep = Manifold.classify_pr(est, c, $base_set, draws, num_draws, cg, cnp, hv_pts, h_count, utopia)
+					gate = gate_verdict(est, $obs, $machine_arch, c, rc, rep)
+					$cand_reps = $cand_reps.append(rep)
+					$cand_gates = $cand_gates.append(gate)
 				}
-				(cg, cnp) = if rc == 2 { (compile_cone, num_compile_prefs) } else { (speed_cone, num_speed_prefs) }
-				rep = Manifold.classify_pr(est, c, $base_set, draws, 32, cg, cnp, hv_pts, h_count, utopia)
-				$cand_reps = $cand_reps.append(rep)
 			}
 
-			# Pick best frontier variant across open candidates for ghost preview
+			# Pick best eligible frontier candidate for ghost preview:
+			# NEVER preview dominated, canary-alerting, or 0-run candidates.
 			var $best_prev = 0.U64
 			var $best_prev_rt = 0.0
-			for c in $cand_set {
-				rt = 0.4 * Math.get_f64(est.z_mean, c * d + 2)
-					+ 0.4 * Math.get_f64(est.z_mean, c * d + 3)
-					+ 0.2 * Math.get_f64(est.z_mean, c * d + 4)
-				if rt < $best_prev_rt {
-					$best_prev_rt = rt
-					$best_prev = c
+			for idx in 0.U64..<$cand_reps.len() {
+				match ($cand_reps.get(idx), $cand_gates.get(idx)) {
+					(Ok(rep), Ok(gate)) => {
+						if gate.cid_runs > 0 and !rep.canary_alert and rep.classification != Dominated {
+							c = rep.variant
+							rt = 0.4 * Math.get_f64(est.z_mean, c * d + 2)
+								+ 0.4 * Math.get_f64(est.z_mean, c * d + 3)
+								+ 0.2 * Math.get_f64(est.z_mean, c * d + 4)
+							if rt < $best_prev_rt {
+								$best_prev_rt = rt
+								$best_prev = c
+							}
+						}
+					}
+					_ => {}
 				}
 			}
 
@@ -721,19 +843,24 @@ EngineCore :: [].{
 
 			target_log = Math.ln($ms_target_ratio.max(0.1))
 
-			# Per-axis real C ratios (using real measured c_obs where present, fallback to global_c_rt)
-			arch0_c = if Math.get_f64($c_cnt_a, 0) > 0.0 { Math.get_f64($c_rt_sum_a, 0) / Math.get_f64($c_cnt_a, 0) } else { global_c_rt }
-			arch1_c = if Math.get_f64($c_cnt_a, 1) > 0.0 { Math.get_f64($c_rt_sum_a, 1) / Math.get_f64($c_cnt_a, 1) } else { global_c_rt }
-			arch2_c = if Math.get_f64($c_cnt_a, 2) > 0.0 { Math.get_f64($c_rt_sum_a, 2) / Math.get_f64($c_cnt_a, 2) } else { global_c_rt }
-			mem_c = global_c_rss
+			# Per-axis real C ratios: NEVER copy macOS C-ratio onto unobserved Linux/x86 axes!
+			arch0_meas = Math.get_f64($c_cnt_a, 0) > 0.0
+			arch1_meas = Math.get_f64($c_cnt_a, 1) > 0.0
+			arch2_meas = Math.get_f64($c_cnt_a, 2) > 0.0
+			mem_meas = $c_cnt_all > 0.0
+			arch0_c = if arch0_meas { Math.get_f64($c_rt_sum_a, 0) / Math.get_f64($c_cnt_a, 0) } else { 0.0 }
+			arch1_c = if arch1_meas { Math.get_f64($c_rt_sum_a, 1) / Math.get_f64($c_cnt_a, 1) } else { 0.0 }
+			arch2_c = if arch2_meas { Math.get_f64($c_rt_sum_a, 2) / Math.get_f64($c_cnt_a, 2) } else { 0.0 }
+			mem_c = if mem_meas { global_c_rss } else { 0.0 }
 
-			# Launch baseline reference gap (+0.20 log-ratio above target so bar moves smoothly even when already beating C!)
-			launch0 = arch0_c.max(target_log + 0.15)
-			launch1 = arch1_c.max(target_log + 0.18)
-			launch2 = arch2_c.max(target_log + 0.16)
-			launch_mem = mem_c.max(target_log + 0.15)
+			# Fixed launch reference (+0.35 log-ratio ~= 1.42x above target, widened only if current gap exceeds it)
+			# so solid progress moves smoothly as `main` closes the gap to C rather than pinning at 0%.
+			launch0 = (target_log + 0.35).max(arch0_c)
+			launch1 = (target_log + 0.35).max(arch1_c)
+			launch2 = (target_log + 0.35).max(arch2_c)
+			launch_mem = (target_log + 0.35).max(mem_c)
 
-			# Per-repo telemetry (using the full model prediction z + res_mean, and tracking C-baselined repos cleanly)
+			# Per-repo telemetry (using the full model prediction z + res_mean, without clamping regressions!)
 			var $repo_rows = []
 			var $beats_main_cnt = 0.U64
 			var $beats_prev_cnt = 0.U64
@@ -748,39 +875,39 @@ EngineCore :: [].{
 				cnt_p = Math.get_f64($c_cnt_p, r.id)
 				log_main_p = if cnt_p > 0.0 { Math.get_f64($c_rt_sum_p, r.id) / cnt_p } else { global_c_rt }
 				prev_rt_pred = if $best_prev > 0 {
-					(Math.get_f64(est.z_mean, $best_prev * d + rt_factor)
-						+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 2)).min(0.0)
+					Math.get_f64(est.z_mean, $best_prev * d + rt_factor)
+						+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 2)
 				} else {
 					0.0
 				}
 				prev_rss_pred = if $best_prev > 0 {
-					(Math.get_f64(est.z_mean, $best_prev * d + rss_factor)
-						+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 3)).min(0.0)
+					Math.get_f64(est.z_mean, $best_prev * d + rss_factor)
+						+ Math.get_f64(est.res_mean, ($best_prev * p_cnt + r.id) * k_cnt + 3)
 				} else {
 					0.0
 				}
 				log_prev_p = log_main_p + prev_rt_pred
 
 				std_p = if cnt_p > 0.0 { 0.025 / cnt_p.sqrt() } else { 0.06 }
-				p_beats_m = if r.has_c { approx_norm_cdf((target_log - log_main_p) / std_p) } else { 0.0 }
-				p_beats_p = if r.has_c { approx_norm_cdf((target_log - log_prev_p) / std_p) } else { 0.0 }
-				bm = r.has_c and log_main_p <= target_log
-				bp = r.has_c and log_prev_p <= target_log
+				p_beats_m = if r.has_c and cnt_p > 0.0 { approx_norm_cdf((target_log - log_main_p) / std_p) } else { 0.0 }
+				p_beats_p = if r.has_c and cnt_p > 0.0 { approx_norm_cdf((target_log - log_prev_p) / std_p) } else { 0.0 }
+				bm = r.has_c and cnt_p > 0.0 and log_main_p <= target_log
+				bp = r.has_c and cnt_p > 0.0 and log_prev_p <= target_log
 				if r.has_c {
 					$c_repos_cnt = $c_repos_cnt + 1
-					$sum_cov_main = $sum_cov_main + p_beats_m
-					$sum_cov_prev = $sum_cov_prev + p_beats_p
-					$sum_prev_rt_delta = $sum_prev_rt_delta + prev_rt_pred
-					$sum_prev_rss_delta = $sum_prev_rss_delta + prev_rss_pred
-					if bm {
-						$beats_main_cnt = $beats_main_cnt + 1
+					if cnt_p > 0.0 {
+						$cert_cnt = $cert_cnt + 1
+						$sum_cov_main = $sum_cov_main + p_beats_m
+						$sum_cov_prev = $sum_cov_prev + p_beats_p
+						$sum_prev_rt_delta = $sum_prev_rt_delta + prev_rt_pred
+						$sum_prev_rss_delta = $sum_prev_rss_delta + prev_rss_pred
+						if bm {
+							$beats_main_cnt = $beats_main_cnt + 1
+						}
+						if bp {
+							$beats_prev_cnt = $beats_prev_cnt + 1
+						}
 					}
-					if bp {
-						$beats_prev_cnt = $beats_prev_cnt + 1
-					}
-				}
-				if cnt_p > 0.0 {
-					$cert_cnt = $cert_cnt + 1
 				}
 
 				# Check canary catch across candidate PRs
@@ -814,36 +941,38 @@ EngineCore :: [].{
 				})
 			}
 
-			# Update axis previews using the full per-repo z + res_mean geomean across C-baselined repos
+			# Update axis previews using the full per-repo z + res_mean geomean across measured C-baselined repos
 			c_denom = if $c_repos_cnt > 0 { $c_repos_cnt.to_f64() } else { 1.0 }
-			mean_rt_delta = if $c_repos_cnt > 0 { $sum_prev_rt_delta / c_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 2).min(0.0) }
-			mean_rss_delta = if $c_repos_cnt > 0 { $sum_prev_rss_delta / c_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 4).min(0.0) }
-			prev0_full = arch0_c + mean_rt_delta.min(Math.get_f64(est.z_mean, $best_prev * d + 2).min(0.0))
-			prev1_full = arch1_c + Math.get_f64(est.z_mean, $best_prev * d + 3).min(0.0)
-			prev2_full = arch2_c + mean_rt_delta.min(0.0)
-			prev_mem_full = mem_c + mean_rss_delta.min(Math.get_f64(est.z_mean, $best_prev * d + 4).min(0.0))
+			cert_denom = if $cert_cnt > 0 { $cert_cnt.to_f64() } else { 1.0 }
+			mean_rt_delta = if $cert_cnt > 0 { $sum_prev_rt_delta / cert_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 2) }
+			mean_rss_delta = if $cert_cnt > 0 { $sum_prev_rss_delta / cert_denom } else { Math.get_f64(est.z_mean, $best_prev * d + 4) }
+			prev0_full = if arch0_meas { arch0_c + mean_rt_delta } else { 0.0 }
+			prev1_full = if arch1_meas { arch1_c + Math.get_f64(est.z_mean, $best_prev * d + 3) } else { 0.0 }
+			prev2_full = if arch2_meas { arch2_c + mean_rt_delta } else { 0.0 }
+			prev_mem_full = if mem_meas { mem_c + mean_rss_delta } else { 0.0 }
 
 			ax_rows_full = [
-				{ name: "ARM64 Mac Runtime", launch: Math.exp(launch0), main: Math.exp(arch0_c), prev: Math.exp(prev0_full), solid: axis_fill_against(arch0_c, launch0, target_log), ghost: axis_fill_against(prev0_full, launch0, target_log) },
-				{ name: "x86-64 Linux Runtime", launch: Math.exp(launch1), main: Math.exp(arch1_c), prev: Math.exp(prev1_full), solid: axis_fill_against(arch1_c, launch1, target_log), ghost: axis_fill_against(prev1_full, launch1, target_log) },
-				{ name: "ARM64 Server Runtime", launch: Math.exp(launch2), main: Math.exp(arch2_c), prev: Math.exp(prev2_full), solid: axis_fill_against(arch2_c, launch2, target_log), ghost: axis_fill_against(prev2_full, launch2, target_log) },
-				{ name: "Peak Memory / ARC", launch: Math.exp(launch_mem), main: Math.exp(mem_c), prev: Math.exp(prev_mem_full), solid: axis_fill_against(mem_c, launch_mem, target_log), ghost: axis_fill_against(prev_mem_full, launch_mem, target_log) },
+				{ name: "ARM64 Mac Runtime", measured: arch0_meas, launch: Math.exp(launch0), main: Math.exp(arch0_c), prev: Math.exp(prev0_full), solid: if arch0_meas { axis_fill_against(arch0_c, launch0, target_log) } else { 0.0 }, ghost: if arch0_meas { axis_fill_against(prev0_full, launch0, target_log) } else { 0.0 } },
+				{ name: "x86-64 Linux Runtime", measured: arch1_meas, launch: Math.exp(launch1), main: Math.exp(arch1_c), prev: Math.exp(prev1_full), solid: if arch1_meas { axis_fill_against(arch1_c, launch1, target_log) } else { 0.0 }, ghost: if arch1_meas { axis_fill_against(prev1_full, launch1, target_log) } else { 0.0 } },
+				{ name: "ARM64 Server Runtime", measured: arch2_meas, launch: Math.exp(launch2), main: Math.exp(arch2_c), prev: Math.exp(prev2_full), solid: if arch2_meas { axis_fill_against(arch2_c, launch2, target_log) } else { 0.0 }, ghost: if arch2_meas { axis_fill_against(prev2_full, launch2, target_log) } else { 0.0 } },
+				{ name: "Peak Memory / ARC", measured: mem_meas, launch: Math.exp(launch_mem), main: Math.exp(mem_c), prev: Math.exp(prev_mem_full), solid: if mem_meas { axis_fill_against(mem_c, launch_mem, target_log) } else { 0.0 }, ghost: if mem_meas { axis_fill_against(prev_mem_full, launch_mem, target_log) } else { 0.0 } },
 			]
 
 			var $ax_s_sum = 0.0
 			var $ax_g_sum = 0.0
+			var $ax_meas_cnt = 0.0
 			for ax in ax_rows_full {
-				$ax_s_sum = $ax_s_sum + ax.solid
-				$ax_g_sum = $ax_g_sum + ax.ghost
+				if ax.measured {
+					$ax_s_sum = $ax_s_sum + ax.solid
+					$ax_g_sum = $ax_g_sum + ax.ghost
+					$ax_meas_cnt = $ax_meas_cnt + 1.0
+				}
 			}
-			solid_fill = (0.60 * ($ax_s_sum / 4.0) + 0.40 * ($sum_cov_main / c_denom)).max(0.0).min(1.0)
-			ghost_fill = (0.60 * ($ax_g_sum / 4.0) + 0.40 * ($sum_cov_prev / c_denom)).max(solid_fill).min(1.0)
-			cert_pct = ($cert_cnt.to_f64() / p_cnt.to_f64()).max(0.0).min(1.0)
-
-			var $all_variants = []
-			for v in $variants {
-				$all_variants = $all_variants.append(v.id)
-			}
+			ax_avg_s = if $ax_meas_cnt > 0.0 { $ax_s_sum / $ax_meas_cnt } else { 0.0 }
+			ax_avg_g = if $ax_meas_cnt > 0.0 { $ax_g_sum / $ax_meas_cnt } else { 0.0 }
+			solid_fill = (0.60 * ax_avg_s + 0.40 * ($sum_cov_main / c_denom)).max(0.0).min(1.0)
+			ghost_fill = (0.60 * ax_avg_g + 0.40 * ($sum_cov_prev / c_denom)).max(solid_fill).min(1.0)
+			cert_pct = if $c_repos_cnt > 0 { ($cert_cnt.to_f64() / c_denom).max(0.0).min(1.0) } else { 0.0 }
 
 			if $cmd == "gaps" {
 				q_dev = Manifold.query_manifold(est.z_mean, $all_variants, d, [0.45, 0.45, 0.04, 0.03, 0.03], utopia)
@@ -859,8 +988,12 @@ EngineCore :: [].{
 					"AXIS PROGRESS VS IDIOMATIC C:",
 				]
 				for ax in ax_rows_full {
-					st = if ax.main <= $ms_target_ratio { "BEATS TARGET" } else { "gap ${Format.fmt2(ax.main - $ms_target_ratio)}x" }
-					$lines = $lines.append("  ${pad_right(ax.name, 22)} ${Format.fmt2(ax.main)}x C  (preview ${Format.fmt2(ax.prev)}x C)  ${Format.bar(ax.solid, 16)} ${Format.fmt1_pct_unsigned(ax.solid)}  [${st}]")
+					if !ax.measured {
+						$lines = $lines.append("  ${pad_right(ax.name, 22)} not measured yet (no C-baseline worker on this arch)")
+					} else {
+						st = if ax.main <= $ms_target_ratio { "BEATS TARGET" } else { "gap ${Format.fmt2(ax.main - $ms_target_ratio)}x" }
+						$lines = $lines.append("  ${pad_right(ax.name, 22)} ${Format.fmt2(ax.main)}x C  (preview ${Format.fmt2(ax.prev)}x C)  ${Format.bar(ax.solid, 16)} ${Format.fmt1_pct_unsigned(ax.solid)}  [${st}]")
+					}
 				}
 				$lines = $lines.append("")
 				$lines = $lines.append("HIGHEST REGRET ON MAIN (relative to estimated manifold M̂):")
@@ -877,20 +1010,25 @@ EngineCore :: [].{
 			} else if $cmd == "pr-list" {
 				var $lines = [
 					"OPEN CANDIDATE PRS & TRIES (${$cand_reps.len().to_str()} active; milestone: ${$ms_title}):",
-					"  ID | NAME                       | KIND | TRUST | REGIME       | VERDICT   | P(Exp) | dHV    | CANARY",
-					"  ---+----------------------------+------+-------+--------------+-----------+--------+--------+------------------------",
+					"  ID | NAME                       | KIND | TRUST | REGIME       | VERDICT    | P(Exp) | dHV    | CANARY",
+					"  ---+----------------------------+------+-------+--------------+------------+--------+--------+------------------------",
 				]
-				for rep in $cand_reps {
-					vr = match $variants.get(rep.variant) {
-						Ok(v) => v
-						Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
+				for idx in 0.U64..<$cand_reps.len() {
+					match ($cand_reps.get(idx), $cand_gates.get(idx)) {
+						(Ok(rep), Ok(gate)) => {
+							vr = match $variants.get(rep.variant) {
+								Ok(v) => v
+								Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
+							}
+							ri = match $regime_infos.get(rep.variant) {
+								Ok(r) => r
+								Err(_) => { code: 0, label: "BOUNDARY", detail: "" }
+							}
+							can = if rep.canary_alert { "ALERT ${rname($repos, rep.canary_repo)} ${Math.fmt_pct(rep.canary_delta)}" } else { "none" }
+							$lines = $lines.append("  ${pad_right(vr.id.to_str(), 2)} | ${pad_right(vr.name, 26)} | ${pad_right(vr.kind, 4)} | ${pad_right(vr.trust, 5)} | ${pad_right(ri.label, 12)} | ${pad_right(gate.status_label, 10)} | ${Math.fmt3(rep.p_expands)}  | +${Math.fmt3(rep.mean_delta_hv)} | ${can}")
+						}
+						_ => {}
 					}
-					ri = match $regime_infos.get(rep.variant) {
-						Ok(r) => r
-						Err(_) => { code: 0, label: "BOUNDARY", detail: "" }
-					}
-					can = if rep.canary_alert { "ALERT ${rname($repos, rep.canary_repo)} ${Math.fmt_pct(rep.canary_delta)}" } else { "none" }
-					$lines = $lines.append("  ${pad_right(vr.id.to_str(), 2)} | ${pad_right(vr.name, 26)} | ${pad_right(vr.kind, 4)} | ${pad_right(vr.trust, 5)} | ${pad_right(ri.label, 12)} | ${pad_right(Format.class_str(rep.classification), 9)} | ${Math.fmt3(rep.p_expands)}  | +${Math.fmt3(rep.mean_delta_hv)} | ${can}")
 				}
 				$lines = $lines.append("")
 				$lines = $lines.append("next:")
@@ -910,86 +1048,20 @@ EngineCore :: [].{
 						Err(_) => { code: 0, label: "BOUNDARY", detail: "" }
 					}
 					(cone_grid, cone_n) = if ri.code == 2 { (compile_cone, num_compile_prefs) } else { (speed_cone, num_speed_prefs) }
-					rep = Manifold.classify_pr(est, cid, $base_set, draws, 32, cone_grid, cone_n, hv_pts, h_count, utopia)
+					rep = Manifold.classify_pr(est, cid, $base_set, draws, num_draws, cone_grid, cone_n, hv_pts, h_count, utopia)
+					gate = gate_verdict(est, $obs, $machine_arch, cid, ri.code, rep)
 					cls = Format.class_str(rep.classification)
-					top_p = match rep.classification {
-						FrontierExpansion => rep.p_expands
-						ManifoldSlide => rep.p_slides
-						Dominated => rep.p_dominated
-						NoOp => rep.p_noop
-					}
-					# Count observations touching cid, and the repos it has been measured on. A verdict
-					# speaks for the corpus, and a repo the candidate never ran on could be the one it
-					# breaks, so there is no verdict until every repo has a run.
-					var $cid_runs = 0.U64
-					var $repo_seen = List.with_capacity(p_cnt)
-					for _ in 0.U64..<p_cnt {
-						$repo_seen = $repo_seen.append(False)
-					}
-					for o in $obs {
-						if o.x == cid or o.x_ref == cid {
-							$cid_runs = $cid_runs + 1
-						}
-						if o.x == cid and o.x_ref != cid {
-							$repo_seen = match $repo_seen.set(o.p, True) {
-								Ok(u) => u
-								Err(_) => $repo_seen
-							}
-						}
-					}
-					var $repos_covered = 0.U64
-					for seen in $repo_seen {
-						if seen {
-							$repos_covered = $repos_covered + 1
-						}
-					}
-					uncovered = $repos_covered < p_cnt
-					# Check posterior uncertainty across all 5 intrinsic factors:
-					# if an axis is still unobserved (near prior std ~0.20), never declare confident EXPANSION!
-					var $max_factor_std = 0.0
-					for j in 0.U64..<d {
-						js = Math.get_f64(est.z_cov, cid * d * d + j * d + j).max(0.0).sqrt()
-						if js > $max_factor_std {
-							$max_factor_std = js
-						}
-					}
-					# Every class but NO-OP says the candidate differs from main, which the evidence must show.
-					# COMPILE_ONLY pins the two runtime factors and memory to zero, leaving two free.
-					# A store with machines of one instruction set leaves the other's runtime factor out.
 					sole_runtime = Estimator.sole_runtime_factor($machine_arch)
-					free_factors = if ri.code == 2 {
-						2.U64
-					} else {
-						match sole_runtime {
-							Both => d
-							Sole(_) => d - 1
-						}
-					}
-					vs_main = Manifold.distance_from_main(est, cid)
-					vs_main_need = Manifold.differs_above(free_factors)
 					apart = Manifold.standouts(est, cid)
 					wins = apart.wins
-					unproven_change = rep.classification != NoOp and vs_main <= vs_main_need
-					under_sampled = $cid_runs == 0 or uncovered or $max_factor_std > 0.09 or rep.std_signed_dist > 0.05 or top_p < Manifold.confident_p or unproven_change
-					collecting_why = if uncovered {
-						"measured on ${$repos_covered.to_str()} of ${p_cnt.to_str()} benchmarks"
-					} else if $max_factor_std > 0.09 {
-						"a factor is still unobserved, std +/-${Format.fmt1_pct_unsigned($max_factor_std)}"
-					} else if unproven_change {
-						"not distinguishable from main"
-					} else if top_p < Manifold.confident_p {
-						"P=${Math.fmt3(top_p)} is below ${Format.fmt2(Manifold.confident_p)}"
-					} else {
-						"signed distance std +/-${Math.fmt3(rep.std_signed_dist)}"
-					}
 
-					verdict_line = if $cid_runs == 0 {
+					verdict_line = if gate.cid_runs == 0 {
 						"COLLECTING (0 paired runs yet)"
 					} else {
-						class_part = if under_sampled {
-							"COLLECTING (tentative ${cls}; ${collecting_why})"
+						class_part = if gate.under_sampled {
+							"COLLECTING (tentative ${cls}; ${gate.collecting_why})"
 						} else {
-							"${cls} (P=${Math.fmt3(top_p)})"
+							"${cls} (P=${Math.fmt3(gate.top_p)})"
 						}
 						with_canary = if rep.canary_alert { "${class_part}  +  CANARY ALERT" } else { class_part }
 						if wins.len() == 0 {
@@ -1016,11 +1088,11 @@ EngineCore :: [].{
 						"VARIANT:      ${vr.name} (id=${vr.id.to_str()}, kind=${vr.kind}, scope=${vr.scope}, author=${vr.author})",
 						"ROUTING:      ${routing}",
 						"REGIME:       ${ri.label} (${ri.detail})",
-						"RUNS:         ${$cid_runs.to_str()} paired observations on ${$repos_covered.to_str()} of ${p_cnt.to_str()} benchmarks",
+						"RUNS:         ${gate.cid_runs.to_str()} paired observations on ${gate.repos_covered.to_str()} of ${p_cnt.to_str()} benchmarks",
 						"SCOPE:        ${scope_line}",
 						"VERDICT:      ${verdict_line}",
 						"PROBS:        exp=${Math.fmt3(rep.p_expands)}  slide=${Math.fmt3(rep.p_slides)}  dom=${Math.fmt3(rep.p_dominated)}  noop=${Math.fmt3(rep.p_noop)}",
-						"VS_MAIN:      chi2=${Format.fmt2(vs_main)} over ${free_factors.to_str()} free factors (differs from main at 95% above ${Format.fmt2(vs_main_need)})",
+						"VS_MAIN:      chi2=${Format.fmt2(gate.vs_main)} over ${gate.free_factors.to_str()} free factors (differs from main at 95% above ${Format.fmt2(gate.vs_main_need)})",
 						"DELTA_HV:     +${Math.fmt3(rep.mean_delta_hv)}",
 						"SIGNED_DIST:  ${Math.fmt3(rep.mean_signed_dist)} +/- ${Math.fmt3(rep.std_signed_dist)}",
 						"WITNESS:      ${vname($variants, rep.witness_variant)}",
@@ -1040,7 +1112,7 @@ EngineCore :: [].{
 							$lines = $lines.append("  ${Format.factor_name(j)}  ${Math.fmt_pct(zm)} +/- ${Format.fmt1_pct_unsigned(zs)}")
 						}
 					}
-					# Per-repo measured breakdown for compiler engineers
+					# Per-repo measured breakdown for compiler engineers (adjusting non-main x_ref via est.z_mean)
 					var $has_repo_obs = False
 					for r in $repos {
 						var $rcnt = 0.U64
@@ -1068,14 +1140,17 @@ EngineCore :: [].{
 								if om.se_cg <= 0.0 {
 									$cg_known = False
 								}
-								$s_rt = $s_rt + om.y_rt
-								$s_rss = $s_rss + om.y_rss
+								ref_rt = if om.x_ref > 0 { Math.get_f64(est.z_mean, om.x_ref * d + rt_factor) } else { 0.0 }
+								ref_rss = if om.x_ref > 0 { Math.get_f64(est.z_mean, om.x_ref * d + rss_factor) } else { 0.0 }
+								ref_cg = if om.x_ref > 0 { Math.get_f64(est.z_mean, om.x_ref * d + 1) } else { 0.0 }
+								$s_rt = $s_rt + (om.y_rt + ref_rt)
+								$s_rss = $s_rss + (om.y_rss + ref_rss)
 								$s_txt = $s_txt + om.y_text
 								$s_bin = $s_bin + om.y_bin_size
 								$s_crss = $s_crss + om.y_compile_rss
 								$s_alc = $s_alc + om.y_allocs
 								$s_ins = $s_ins + om.y_insns
-								$s_cg = $s_cg + om.y_cg
+								$s_cg = $s_cg + (om.y_cg + ref_cg)
 							}
 						}
 						if $rcnt > 0 {
@@ -1126,14 +1201,14 @@ EngineCore :: [].{
 							Err(_) => {}
 						}
 					}
-					if under_sampled {
+					if gate.under_sampled {
 						$lines = $lines.append("  roc-bench worker start --once")
 					}
 					$lines = $lines.append("  roc-bench gaps")
 
 					exit_code = if rep.canary_alert {
 						3.U64
-					} else if under_sampled {
+					} else if gate.under_sampled {
 						2.U64
 					} else if rep.classification == Dominated {
 						3.U64
@@ -1150,67 +1225,84 @@ EngineCore :: [].{
 				} else {
 					var $lines = [
 						"COMPOSITION:  ${vname($variants, a_id)} + ${vname($variants, b_id)}",
-						"PRIOR MODEL:  z(A+B) ~ N(z(A) + z(B), tau_int^2 I)",
+						"PRIOR MODEL:  z(A+B) ~ N(z(A) + z(B), Sigma(A) + Sigma(B) + tau_int^2 I)  (tau_int=5.0%)",
 						"",
 						"PROJECTED COMBINED FACTORS (lower is better):",
 					]
 					for j in 0.U64..<d {
 						za = Math.get_f64(est.z_mean, a_id * d + j)
 						zb = Math.get_f64(est.z_mean, b_id * d + j)
-						dim = if za < 0.0 and zb < 0.0 { 0.15 * za.abs().min(zb.abs()) } else { 0.0 }
-						$lines = $lines.append("  ${Format.factor_name(j)}  A=${Math.fmt_pct(za)}  B=${Math.fmt_pct(zb)}  -> A+B=${Math.fmt_pct(za + zb + dim)}")
+						va = Math.get_f64(est.z_cov, a_id * d * d + j * d + j).max(0.0)
+						vb = Math.get_f64(est.z_cov, b_id * d * d + j * d + j).max(0.0)
+						comb_std = (va + vb + 0.05 * 0.05).sqrt()
+						$lines = $lines.append("  ${Format.factor_name(j)}  A=${Math.fmt_pct(za)}  B=${Math.fmt_pct(zb)}  -> A+B=${Math.fmt_pct(za + zb)} +/- ${Format.fmt1_pct_unsigned(comb_std)}")
 					}
 					{ lines: $lines, exit_code: 0 }
 				}
 			} else if $cmd == "ask" {
 				target = $arg1.with_ascii_lowercased()
-				lam_res = if target == "dev" or target == "dev-compile" {
-					{ lam: [0.45, 0.45, 0.04, 0.03, 0.03], label: "preset:dev-compile" }
-				} else if target == "x86-server" or target == "x86" {
-					{ lam: [0.04, 0.04, 0.05, 0.55, 0.32], label: "preset:x86-server" }
-				} else if target == "mem-tight" or target == "mem" {
-					{ lam: [0.04, 0.04, 0.14, 0.14, 0.64], label: "preset:mem-tight" }
-				} else if target == "arm64-prod" or target == "arm64" or target.is_empty() {
-					{ lam: [0.04, 0.04, 0.52, 0.05, 0.35], label: "preset:arm64-prod" }
+				if target == "dev" or target == "dev-compile" or target == "x86-server" or target == "x86" or target == "mem-tight" or target == "mem" or target == "arm64-prod" or target == "arm64" or target.is_empty() {
+					lam_res = if target == "dev" or target == "dev-compile" {
+						{ lam: [0.45, 0.45, 0.04, 0.03, 0.03], label: "preset:dev-compile" }
+					} else if target == "x86-server" or target == "x86" {
+						{ lam: [0.04, 0.04, 0.05, 0.55, 0.32], label: "preset:x86-server" }
+					} else if target == "mem-tight" or target == "mem" {
+						{ lam: [0.04, 0.04, 0.14, 0.14, 0.64], label: "preset:mem-tight" }
+					} else {
+						{ lam: [0.04, 0.04, 0.52, 0.05, 0.35], label: "preset:arm64-prod" }
+					}
+					q = Manifold.query_manifold(est.z_mean, $all_variants, d, lam_res.lam, utopia)
+					lines = [
+						"QUERY:        ${lam_res.label}",
+						"WEIGHTS:      [fe=${Format.fmt2(Math.get_f64(lam_res.lam, 0))}, cg=${Format.fmt2(Math.get_f64(lam_res.lam, 1))}, arm=${Format.fmt2(Math.get_f64(lam_res.lam, 2))}, x86=${Format.fmt2(Math.get_f64(lam_res.lam, 3))}, mem=${Format.fmt2(Math.get_f64(lam_res.lam, 4))}]",
+						"OPTIMAL ON M̂: ${vname($variants, q.optimal_variant)}",
+						"MAIN REGRET:  ${Math.fmt3(q.main_regret)}",
+						"EXCHANGE:     local d(rt)/d(ct) = ${Math.fmt3(q.ct_to_rt_exchange)} via ${vname($variants, q.nearest_tradeoff_variant)}",
+						"",
+						"next:",
+						"  roc-bench profiles --count 3",
+						"  roc-bench gaps",
+					]
+					{ lines: lines, exit_code: 0 }
 				} else {
-					# Try matching a repo name
-					var $w_match = [0.04, 0.04, 0.52, 0.05, 0.35]
-					var $lbl = "repo:${target}"
+					# Match a repo name and rank variants using full repo-specific prediction (z_mean + res_mean)
+					var $matched_id = 999999.U64
+					var $matched_name = ""
 					for rr in $repo_rows {
 						if rr.name.with_ascii_lowercased() == target {
-							# A repo is asked about by its runtime on the first worker's instruction set
-							$w_match = List.map([0.U64, 1, 2, 3, 4], |j| if j == rt_factor { 1.0 } else { 0.0 })
-							$lbl = "repo:${rr.name}"
+							$matched_id = rr.id
+							$matched_name = rr.name
 							break
 						}
 					}
-					{ lam: $w_match, label: $lbl }
+					if $matched_id >= p_cnt {
+						{ lines: ["error: unknown ask target or repo '${$arg1}' (use dev-compile, arm64-prod, x86-server, mem-tight, or a registered repo name)"], exit_code: 1 }
+					} else {
+						var $best_v = 0.U64
+						var $best_delta = 0.0
+						for v in $variants {
+							pred = Math.get_f64(est.z_mean, v.id * d + rt_factor)
+								+ Math.get_f64(est.res_mean, (v.id * p_cnt + $matched_id) * k_cnt + 2)
+							if pred < $best_delta {
+								$best_delta = pred
+								$best_v = v.id
+							}
+						}
+						lines = [
+							"QUERY:        repo:${$matched_name} (z_mean + sparse residual r_{x, p, rt})",
+							"OPTIMAL ON M̂: ${vname($variants, $best_v)} (${Math.fmt_pct($best_delta)} vs main)",
+							"MAIN REGRET:  ${Math.fmt3(-$best_delta)}",
+							"",
+							"next:",
+							"  roc-bench profiles --count 3",
+							"  roc-bench gaps",
+						]
+						{ lines: lines, exit_code: 0 }
+					}
 				}
-
-				var $all_v = []
-				for v in $variants {
-					$all_v = $all_v.append(v.id)
-				}
-				q = Manifold.query_manifold(est.z_mean, $all_v, d, lam_res.lam, utopia)
-				lines = [
-					"QUERY:        ${lam_res.label}",
-					"WEIGHTS:      [fe=${Format.fmt2(Math.get_f64(lam_res.lam, 0))}, cg=${Format.fmt2(Math.get_f64(lam_res.lam, 1))}, arm=${Format.fmt2(Math.get_f64(lam_res.lam, 2))}, x86=${Format.fmt2(Math.get_f64(lam_res.lam, 3))}, mem=${Format.fmt2(Math.get_f64(lam_res.lam, 4))}]",
-					"OPTIMAL ON M̂: ${vname($variants, q.optimal_variant)}",
-					"MAIN REGRET:  ${Math.fmt3(q.main_regret)}",
-					"EXCHANGE:     local d(rt)/d(ct) = ${Math.fmt3(q.ct_to_rt_exchange)} via ${vname($variants, q.nearest_tradeoff_variant)}",
-					"",
-					"next:",
-					"  roc-bench profiles --count 3",
-					"  roc-bench gaps",
-				]
-				{ lines: lines, exit_code: 0 }
 			} else if $cmd == "profiles" {
 				cnt = parse_u64($arg1, 3).max(1).min(6)
-				var $all_v = []
-				for v in $variants {
-					$all_v = $all_v.append(v.id)
-				}
-				synth = Manifold.synthesize_profiles(est.z_mean, $all_v, cnt, d, pref_grid, num_prefs, utopia)
+				synth = Manifold.synthesize_profiles(est.z_mean, $all_variants, cnt, d, pref_grid, num_prefs, utopia)
 				var $lines = [
 					"PROFILE SYNTHESIS (minimax/expected Chebyshev regret cover on M̂):",
 					"  Single default (main) regret: ${Math.fmt3(synth.single_main_regret)}",
@@ -1256,44 +1348,58 @@ EngineCore :: [].{
 				}
 				{ lines: $lines, exit_code: 0 }
 			} else if $cmd == "export-snapshot" {
-				var $all_v = []
-				for v in $variants {
-					$all_v = $all_v.append(v.id)
+				synth = Manifold.synthesize_profiles(est.z_mean, $all_variants, (3.U64).min(n), d, pref_grid, num_prefs, utopia)
+				# Compute compile-time guardrail on best preview PR
+				ct_delta_prev = if $best_prev > 0 {
+					0.5 * (Math.get_f64(est.z_mean, $best_prev * d + 0) + Math.get_f64(est.z_mean, $best_prev * d + 1))
+				} else {
+					0.0
 				}
-				synth = Manifold.synthesize_profiles(est.z_mean, $all_v, (3.U64).min(n), d, pref_grid, num_prefs, utopia)
+				ct_guard_str = if ct_delta_prev <= 0.05 { "ok" } else { "warn" }
 				var $lines = [
 					"FORMAT|roc-bench-snapshot-v1",
-					"MILESTONE|${$ms_id}|${$ms_title}|${Math.fmt3(solid_fill)}|${Math.fmt3(ghost_fill)}|${Math.fmt3(cert_pct)}|${$beats_main_cnt.to_str()}|${$beats_prev_cnt.to_str()}|${$c_repos_cnt.to_str()}|0.000|ok",
+					"MILESTONE|${$ms_id}|${$ms_title}|${Math.fmt3(solid_fill)}|${Math.fmt3(ghost_fill)}|${Math.fmt3(cert_pct)}|${$beats_main_cnt.to_str()}|${$beats_prev_cnt.to_str()}|${$c_repos_cnt.to_str()}|${Math.fmt3(ct_delta_prev)}|${ct_guard_str}",
 					"REGRET|${Math.fmt3(synth.single_main_regret)}|${Math.fmt3(synth.expected_regret)}|${synth.profiles.len().to_str()}",
 				]
 				for ax in ax_rows_full {
-					$lines = $lines.append("AXIS|${ax.name}|${Format.fmt2(ax.launch)}|${Format.fmt2(ax.main)}|${Format.fmt2(ax.prev)}|${Math.fmt3(ax.solid)}|${Math.fmt3(ax.ghost)}")
+					m_flag = if ax.measured { "1" } else { "0" }
+					$lines = $lines.append("AXIS|${ax.name}|${Format.fmt2(ax.launch)}|${Format.fmt2(ax.main)}|${Format.fmt2(ax.prev)}|${Math.fmt3(ax.solid)}|${Math.fmt3(ax.ghost)}|${m_flag}")
 				}
-				for rep in $cand_reps {
-					vr = match $variants.get(rep.variant) {
-						Ok(v) => v
-						Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
+				for idx in 0.U64..<$cand_reps.len() {
+					match ($cand_reps.get(idx), $cand_gates.get(idx)) {
+						(Ok(rep), Ok(gate)) => {
+							vr = match $variants.get(rep.variant) {
+								Ok(v) => v
+								Err(_) => { id: rep.variant, name: "v", kind: "pr", trust: "tier2", parents: [], author: "", scope: "auto" }
+							}
+							z0 = Math.get_f64(est.z_mean, rep.variant * d + 0)
+							z1 = Math.get_f64(est.z_mean, rep.variant * d + 1)
+							z2 = Math.get_f64(est.z_mean, rep.variant * d + 2)
+							z3 = Math.get_f64(est.z_mean, rep.variant * d + 3)
+							z4 = Math.get_f64(est.z_mean, rep.variant * d + 4)
+							# Milestone bar contribution estimate (only for non-collecting, non-canary expansions)
+							pr_rt = -(0.4 * z2 + 0.4 * z3 + 0.2 * z4)
+							m_delta = if !gate.under_sampled and !rep.canary_alert and rep.classification == FrontierExpansion {
+								(pr_rt / 0.35).max(0.0).min(0.50)
+							} else {
+								0.0
+							}
+							can_flag = if rep.canary_alert { "1" } else { "0" }
+							can_desc = if rep.canary_alert {
+								"${rname($repos, rep.canary_repo)}/${Format.metric_name(rep.canary_metric)} ${Math.fmt_pct(rep.canary_delta)} (z=${Math.fmt3(rep.canary_zscore)})"
+							} else {
+								"none"
+							}
+							$lines = $lines.append("PR|${vr.id.to_str()}|${vr.name}|${gate.status_label}|${Math.fmt3(rep.p_expands)}|${Math.fmt3(rep.mean_delta_hv)}|${Math.fmt3(m_delta)}|${Math.fmt3(rep.mean_signed_dist)}|${vname($variants, rep.witness_variant)}|${can_flag}|${can_desc}|${Math.fmt3(z0)}|${Math.fmt3(z1)}|${Math.fmt3(z2)}|${Math.fmt3(z3)}|${Math.fmt3(z4)}")
+						}
+						_ => {}
 					}
-					z0 = Math.get_f64(est.z_mean, rep.variant * d + 0)
-					z1 = Math.get_f64(est.z_mean, rep.variant * d + 1)
-					z2 = Math.get_f64(est.z_mean, rep.variant * d + 2)
-					z3 = Math.get_f64(est.z_mean, rep.variant * d + 3)
-					z4 = Math.get_f64(est.z_mean, rep.variant * d + 4)
-					# Milestone bar contribution estimate for this PR
-					pr_rt = -(0.4 * z2 + 0.4 * z3 + 0.2 * z4)
-					m_delta = if rep.classification == FrontierExpansion { (pr_rt * 0.65).max(0.01).min(0.35) } else { 0.0 }
-					can_flag = if rep.canary_alert { "1" } else { "0" }
-					can_desc = if rep.canary_alert {
-						"${rname($repos, rep.canary_repo)}/${Format.metric_name(rep.canary_metric)} ${Math.fmt_pct(rep.canary_delta)} (z=${Math.fmt3(rep.canary_zscore)})"
-					} else {
-						"none"
-					}
-					$lines = $lines.append("PR|${vr.id.to_str()}|${vr.name}|${Format.class_str(rep.classification)}|${Math.fmt3(rep.p_expands)}|${Math.fmt3(rep.mean_delta_hv)}|${Math.fmt3(m_delta)}|${Math.fmt3(rep.mean_signed_dist)}|${vname($variants, rep.witness_variant)}|${can_flag}|${can_desc}|${Math.fmt3(z0)}|${Math.fmt3(z1)}|${Math.fmt3(z2)}|${Math.fmt3(z3)}|${Math.fmt3(z4)}")
 				}
 				for rr in $repo_rows {
 					bc = if rr.beats_c { "1" } else { "0" }
 					cc = if rr.canary { "1" } else { "0" }
-					$lines = $lines.append("REPO|${rr.id.to_str()}|${rr.name}|${rr.archetype}|${rr.vis}|${Format.fmt2(rr.main_vs_c)}|${Format.fmt2(rr.prev_vs_c)}|${Math.fmt3(rr.beats_prob)}|${bc}|${Math.fmt3(rr.novelty)}|${cc}|${rr.canary_info}")
+					hc = if rr.has_c { "1" } else { "0" }
+					$lines = $lines.append("REPO|${rr.id.to_str()}|${rr.name}|${rr.archetype}|${rr.vis}|${Format.fmt2(rr.main_vs_c)}|${Format.fmt2(rr.prev_vs_c)}|${Math.fmt3(rr.beats_prob)}|${bc}|${Math.fmt3(rr.novelty)}|${cc}|${rr.canary_info}|${hc}")
 				}
 				for wk in $workers {
 					sig = Math.get_f64(est.sigma_mk, wk.id * k_cnt + 2)
@@ -1321,10 +1427,11 @@ EngineCore :: [].{
 	run_text : Str -> Str
 	run_text = |payload| {
 		res = run(payload)
-		var $out = ""
-		for line in res.lines {
-			$out = "${$out}${line}\n"
+		body = Str.join_with(res.lines, "\n")
+		if body.is_empty() {
+			"__EXIT__:${res.exit_code.to_str()}\n"
+		} else {
+			"${body}\n__EXIT__:${res.exit_code.to_str()}\n"
 		}
-		"${$out}__EXIT__:${res.exit_code.to_str()}\n"
 	}
 }

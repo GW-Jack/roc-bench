@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
     (void)argv;
     uint64_t extra = argc > 1 ? (uint64_t)(argc - 1) : 0;
     if (extra > 23) extra = 23;
-    uint64_t poly_steps = 80000ULL + extra * 2000ULL;
+    uint64_t poly_steps = 400000ULL + extra * 10000ULL;
 
     // Monomorphized/devirtualized loops (matching Roc `where` static specialization)
     int64_t c_v = 11, c_bias = 5;
@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
         else params[k] = 0;
     }
 
-    uint64_t erased_iters = 25000ULL + extra * 500ULL;
+    uint64_t erased_iters = 125000ULL + extra * 2500ULL;
     int64_t erased_acc = (int64_t)((s_ctr + s_dec) ^ (s_xor + s_rol));
     for (uint64_t j = 0; j < erased_iters; j++) {
         int64_t cur = (int64_t)((uint64_t)erased_acc + j);
@@ -116,8 +116,8 @@ int main(int argc, char **argv) {
         erased_acc = cur;
     }
 
-    uint64_t log_iters = 6000ULL + extra * 100ULL;
-    StrBuf sb = {(char *)malloc(131072), 0, 131072};
+    uint64_t log_iters = 30000ULL + extra * 500ULL;
+    StrBuf sb = {(char *)malloc(524288), 0, 524288};
     for (uint64_t m = 0; m < log_iters; m++) {
         int64_t base_v = (int64_t)((uint64_t)erased_acc + m);
         sb_append_u64(&sb, m + 2ULL);
