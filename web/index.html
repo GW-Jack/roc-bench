@@ -4,805 +4,1083 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>roc-bench — Beat Idiomatic C Across the Board</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg: #f8f7fc;
+      --bg: #faf9f6;
       --surface: #ffffff;
-      --surface-alt: #f2effa;
-      --border: #e4dff2;
-      --text: #181326;
-      --muted: #5d5575;
-      --roc: #7c3aed;
-      --roc-deep: #5b21b6;
-      --roc-soft: #ede9fe;
-      --green: #059669;
-      --green-soft: #d1fae5;
-      --amber: #d97706;
-      --amber-soft: #fef3c7;
-      --rose: #e11d48;
-      --rose-soft: #ffe4e6;
-      --sky: #0284c7;
-      --sky-soft: #e0f2fe;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --surface-subtle: #f3f1ec;
+      --border: #e5e1d8;
+      --border-strong: #cfc9bc;
+      --ink: #161513;
+      --ink-secondary: #57534a;
+      --ink-muted: #8a8478;
+
+      --roc: #6d28d9;
+      --roc-tint: #f3effc;
+      --good: #157347;
+      --good-bg: #eaf6ef;
+      --warn: #a16207;
+      --warn-bg: #fbf5e4;
+      --bad: #b42318;
+      --bad-bg: #fceeed;
+      --neutral-bg: #efede8;
+
+      --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --max-w: 1120px;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
     body {
       margin: 0;
+      background: var(--bg);
+      color: var(--ink);
       font-family: var(--sans);
-      background: radial-gradient(circle at top right, #efe9ff 0%, var(--bg) 42%);
-      color: var(--text);
-      line-height: 1.5;
+      font-size: 14px;
+      line-height: 1.55;
     }
 
-    .container {
-      max-width: 1180px;
+    a { color: inherit; text-decoration: none; }
+    code, pre, .mono { font-family: var(--mono); }
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    /* Top navigation bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(250, 249, 246, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: var(--max-w);
       margin: 0 auto;
-      padding: 24px 20px 72px;
-    }
-
-    /* Header */
-    header {
+      padding: 0 24px;
+      height: 54px;
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 22px;
+      gap: 20px;
     }
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.015em;
     }
-    .logo {
-      width: 40px;
-      height: 40px;
-      border-radius: 11px;
-      background: linear-gradient(135deg, var(--roc), #a855f7);
-      display: grid;
-      place-items: center;
-      color: white;
-      font-weight: 800;
+    .brand-mark {
+      width: 20px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+    .brand-meta {
       font-family: var(--mono);
-      font-size: 16px;
-      box-shadow: 0 6px 18px rgba(124, 58, 237, 0.28);
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--ink-muted);
+      padding-left: 12px;
+      border-left: 1px solid var(--border);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .brand h1 {
-      margin: 0;
-      font-size: 20px;
-      letter-spacing: -0.02em;
-    }
-    .brand .sub {
-      font-size: 13px;
-      color: var(--muted);
-    }
-    .fleet-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      padding: 8px 14px;
-      border-radius: 999px;
-      font-size: 13px;
-      font-weight: 600;
-      box-shadow: 0 2px 8px rgba(24, 19, 38, 0.04);
-    }
-    .pulse {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--green);
-      box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.6);
-      animation: pulse 2s infinite;
-    }
-    @keyframes pulse {
-      0% { box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.55); }
-      70% { box-shadow: 0 0 0 8px rgba(5, 150, 105, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(5, 150, 105, 0); }
-    }
-
-    /* Milestone Strip */
-    .milestone-strip {
+    .nav {
       display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 18px;
-    }
-    .ms-tab {
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--muted);
-      padding: 8px 14px;
-      border-radius: 10px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
       align-items: center;
-      gap: 7px;
-      transition: all 0.15s ease;
+      gap: 20px;
+      font-size: 13px;
+      color: var(--ink-secondary);
     }
-    .ms-tab:hover { border-color: var(--roc); color: var(--text); }
-    .ms-tab.active {
-      background: var(--roc);
-      border-color: var(--roc);
-      color: white;
-      box-shadow: 0 6px 16px rgba(124, 58, 237, 0.25);
+    .nav a:hover { color: var(--ink); }
+    .nav a.nav-mono {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-muted);
     }
-    .ms-tab .badge-done {
-      background: var(--green-soft);
-      color: var(--green);
-      font-size: 11px;
-      padding: 1px 6px;
-      border-radius: 6px;
-    }
-    .ms-tab.active .badge-done { background: rgba(255,255,255,0.2); color: white; }
+    .nav a.nav-mono:hover { color: var(--roc); }
 
-    /* Cards */
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 24px;
-      box-shadow: 0 6px 24px rgba(24, 19, 38, 0.04);
-      margin-bottom: 22px;
+    /* Main container */
+    main {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px 80px;
     }
 
-    /* Hero Milestone Bar */
-    .hero-top {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: flex-end;
-      gap: 16px;
-      margin-bottom: 16px;
+    section {
+      padding: 40px 0;
+      border-bottom: 1px solid var(--border);
     }
-    .eyebrow {
+    section:last-child { border-bottom: none; }
+
+    /* Hero section */
+    .hero {
+      padding: 48px 0 40px;
+    }
+    .hero-head {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 40px;
+      align-items: end;
+      margin-bottom: 36px;
+    }
+    .kicker {
+      font-family: var(--mono);
       font-size: 11px;
-      font-weight: 700;
+      font-weight: 500;
       letter-spacing: 0.08em;
       text-transform: uppercase;
       color: var(--roc);
+      margin-bottom: 10px;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 32px;
+      font-weight: 600;
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .hero-lead {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--ink-secondary);
+      max-width: 58ch;
+    }
+    .hero-lead code {
+      font-size: 12.5px;
+      background: var(--surface-subtle);
+      padding: 1px 5px;
+      border-radius: 3px;
+      color: var(--ink);
+    }
+
+    /* Key figures ledger */
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-top: 1px solid var(--border-strong);
+      border-bottom: 1px solid var(--border);
+    }
+    .kpi {
+      padding: 14px 16px 14px 0;
+    }
+    .kpi + .kpi {
+      padding-left: 16px;
+      border-left: 1px solid var(--border);
+    }
+    .kpi-label {
+      font-size: 11.5px;
+      color: var(--ink-muted);
       margin-bottom: 4px;
     }
-    .hero-title {
-      margin: 0;
-      font-size: 28px;
+    .kpi-val {
+      font-family: var(--mono);
+      font-size: 24px;
+      font-weight: 600;
       letter-spacing: -0.03em;
+      line-height: 1.15;
+      color: var(--ink);
     }
-    .hero-desc {
-      margin: 4px 0 0;
-      font-size: 14px;
-      color: var(--muted);
-    }
-    .hero-big-pct {
-      text-align: right;
-    }
-    .pct-num {
+    .kpi-val.is-good { color: var(--good); }
+    .kpi-sub {
       font-family: var(--mono);
-      font-size: 42px;
-      font-weight: 800;
-      line-height: 1;
-      letter-spacing: -0.04em;
-      color: var(--roc-deep);
-    }
-    .pct-num.conquered { color: var(--green); }
-    .pct-sub {
-      font-size: 12px;
-      color: var(--muted);
-      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
       margin-top: 4px;
     }
 
-    /* Tactile Progress Track */
-    .big-track {
-      position: relative;
-      height: 36px;
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      margin-bottom: 12px;
+    /* Progress ruler */
+    .progress-block {
+      margin-bottom: 32px;
     }
-    .bar-ghost {
+    .progress-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 16px;
+      margin-bottom: 8px;
+      font-size: 12.5px;
+    }
+    .progress-meta-left {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .progress-pct {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .progress-note {
+      color: var(--ink-secondary);
+    }
+    .guardrail-note {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .guardrail-note.warn { color: var(--bad); }
+
+    .ruler-track {
+      position: relative;
+      height: 10px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .ruler-ghost {
       position: absolute;
       inset: 0 auto 0 0;
       background: repeating-linear-gradient(
         -45deg,
-        #f59e0b,
-        #f59e0b 10px,
-        #fbbf24 10px,
-        #fbbf24 20px
+        #d97706,
+        #d97706 4px,
+        #f5d08a 4px,
+        #f5d08a 8px
       );
-      opacity: 0.55;
-      transition: width 0.5s cubic-bezier(0.22, 1, 0.36, 1);
-      animation: stripes 1.4s linear infinite;
-      background-size: 28px 28px;
+      transition: width 0.35s ease;
     }
-    @keyframes stripes {
-      from { background-position: 0 0; }
-      to { background-position: 28px 0; }
-    }
-    .bar-solid {
+    .ruler-solid {
       position: absolute;
       inset: 0 auto 0 0;
-      background: linear-gradient(90deg, var(--roc), #9333ea 55%, var(--green));
-      border-radius: 11px;
-      transition: width 0.5s cubic-bezier(0.22, 1, 0.36, 1);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.28);
+      background: var(--ink);
+      transition: width 0.35s ease;
     }
-    .bar-label-overlay {
+    .ruler-solid.complete { background: var(--good); }
+    .ruler-ticks {
       position: relative;
-      z-index: 2;
-      height: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 14px;
-      font-size: 12px;
-      font-weight: 700;
+      height: 16px;
+      margin-top: 6px;
       font-family: var(--mono);
-      color: white;
-      text-shadow: 0 1px 2px rgba(0,0,0,0.35);
+      font-size: 10.5px;
+      color: var(--ink-muted);
     }
+    .ruler-ticks span {
+      position: absolute;
+      top: 0;
+      transform: translateX(-50%);
+      white-space: nowrap;
+    }
+    .ruler-ticks span:first-child { left: 0%; transform: none; }
+    .ruler-ticks span:nth-child(2) { left: 25%; }
+    .ruler-ticks span:nth-child(3) { left: 50%; }
+    .ruler-ticks span:nth-child(4) { left: 75%; }
+    .ruler-ticks span:last-child { left: 100%; transform: translateX(-100%); }
 
-    .bar-legend {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      font-size: 12px;
-      color: var(--muted);
-      margin-bottom: 18px;
-    }
-    .legend-items {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 14px;
-      align-items: center;
-    }
-    .swatch {
-      display: inline-block;
-      width: 11px;
-      height: 11px;
-      border-radius: 3px;
-      margin-right: 5px;
-      vertical-align: middle;
-    }
-    .sw-solid { background: var(--roc); }
-    .sw-ghost { background: repeating-linear-gradient(-45deg, #f59e0b, #f59e0b 4px, #fde68a 4px, #fde68a 8px); }
-    .sw-cert { background: var(--sky); }
-
-    /* Interactive PR Preview Pills */
-    .preview-controls {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-      padding: 12px 14px;
-      background: var(--surface-alt);
-      border-radius: 12px;
-      margin-bottom: 18px;
-      font-size: 12px;
-    }
-    .preview-controls .lbl {
-      font-weight: 700;
-      color: var(--text);
-      margin-right: 4px;
-    }
-    .pr-toggle {
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      padding: 5px 10px;
-      border-radius: 8px;
-      font-family: var(--mono);
-      font-size: 12px;
-      cursor: pointer;
-      transition: all 0.15s;
-    }
-    .pr-toggle:hover { border-color: var(--amber); }
-    .pr-toggle.on {
-      background: var(--amber-soft);
-      border-color: var(--amber);
-      color: #92400e;
-      font-weight: 700;
-    }
-    .pr-toggle.canary { border-color: #fda4af; }
-    .pr-toggle.canary.on { background: var(--rose-soft); border-color: var(--rose); color: var(--rose); }
-
-    /* Axis Sub-Bars */
-    .axes-grid {
+    /* Axes ledger (4-column horizontal table) */
+    .axes-ledger {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 14px;
-      margin-bottom: 16px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--border);
     }
-    .axis-box {
-      border: 1px solid var(--border);
-      border-radius: 13px;
-      padding: 14px;
-      background: #fcfbfe;
+    .axis-cell {
+      padding: 16px 18px 4px 0;
     }
-    .axis-head {
+    .axis-cell + .axis-cell {
+      padding-left: 18px;
+      border-left: 1px solid var(--border);
+    }
+    .axis-top {
       display: flex;
       justify-content: space-between;
-      align-items: center;
-      margin-bottom: 8px;
+      align-items: baseline;
       gap: 8px;
+      margin-bottom: 10px;
     }
-    .axis-name {
-      font-size: 13px;
-      font-weight: 700;
+    .axis-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
     }
-    .ratio-pill {
+    .axis-ratio {
       font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--roc-soft);
-      color: var(--roc-deep);
+      font-size: 13px;
+      font-weight: 600;
     }
-    .ratio-pill.beats {
-      background: var(--green-soft);
-      color: var(--green);
-    }
-    .mini-track {
+    .axis-ratio.good { color: var(--good); }
+    .axis-ratio.muted { color: var(--ink-muted); font-weight: 400; font-style: italic; font-family: var(--sans); font-size: 12px; }
+    .bullet-wrap {
       position: relative;
-      height: 10px;
-      background: #e9e4f5;
-      border-radius: 999px;
-      overflow: hidden;
-      margin-bottom: 6px;
+      height: 6px;
+      background: var(--surface-subtle);
+      border-radius: 1px;
+      margin-bottom: 8px;
     }
-    .mini-ghost {
+    .bullet-ghost {
       position: absolute;
-      inset: 0 auto 0 0;
-      background: #fbbf24;
-      opacity: 0.7;
-      transition: width 0.4s ease;
+      top: 0; bottom: 0; left: 0;
+      background: #e5b769;
+      border-radius: 1px;
     }
-    .mini-solid {
+    .bullet-fill {
       position: absolute;
-      inset: 0 auto 0 0;
+      top: 0; bottom: 0; left: 0;
       background: var(--roc);
-      border-radius: 999px;
-      transition: width 0.4s ease;
+      border-radius: 1px;
     }
-    .mini-solid.beats { background: var(--green); }
-    .axis-foot {
+    .bullet-fill.good { background: var(--good); }
+    .axis-sub {
       display: flex;
       justify-content: space-between;
-      font-size: 11px;
       font-family: var(--mono);
-      color: var(--muted);
+      font-size: 11px;
+      color: var(--ink-muted);
     }
 
-    /* Cert Bar */
-    .cert-row {
+    /* Section header */
+    .section-head {
       display: flex;
       flex-wrap: wrap;
-      align-items: center;
+      justify-content: space-between;
+      align-items: baseline;
       gap: 12px;
-      padding-top: 12px;
-      border-top: 1px dashed var(--border);
-      font-size: 12px;
+      margin-bottom: 20px;
     }
-    .cert-track {
-      flex: 1;
-      min-width: 180px;
-      height: 8px;
-      background: #e2eef7;
-      border-radius: 999px;
-      overflow: hidden;
+    .section-head h2 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
     }
-    .cert-fill {
-      height: 100%;
-      background: linear-gradient(90deg, var(--sky), #38bdf8);
-      border-radius: 999px;
+    .section-sub {
+      font-size: 13px;
+      color: var(--ink-secondary);
     }
 
-    /* Live Ticker */
-    .ticker {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 22px;
-    }
-    .tick-item {
-      flex: 1 1 250px;
+    /* Distribution chart */
+    .dist-frame {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-left: 4px solid var(--roc);
-      border-radius: 12px;
-      padding: 11px 14px;
-      font-size: 12.5px;
+      border-radius: 6px;
+      padding: 20px 22px 16px;
+      margin-bottom: 20px;
     }
-    .tick-item.canary { border-left-color: var(--rose); background: #fff9fa; }
-    .tick-item.win { border-left-color: var(--green); }
-    .tick-item strong { font-family: var(--mono); font-size: 12px; }
-
-    /* Section Headings */
-    .sec-head {
+    .dist-header {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       gap: 12px;
       margin-bottom: 14px;
+      font-size: 12px;
+      color: var(--ink-secondary);
     }
-    .sec-head h2 {
-      margin: 0;
-      font-size: 19px;
-      letter-spacing: -0.02em;
+    .dist-legend {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
     }
-    .sec-head .hint {
-      font-size: 13px;
-      color: var(--muted);
+    .dot-key {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11.5px;
     }
+    .dot-swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .dist-svg-wrap {
+      position: relative;
+      width: 100%;
+    }
+    .dist-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      overflow: visible;
+    }
+    .dist-tooltip {
+      position: absolute;
+      pointer-events: none;
+      opacity: 0;
+      background: var(--ink);
+      color: #faf9f6;
+      padding: 8px 10px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      font-family: var(--mono);
+      line-height: 1.45;
+      white-space: nowrap;
+      z-index: 20;
+      transition: opacity 0.1s ease;
+      transform: translate(-50%, -100%);
+      margin-top: -10px;
+    }
+    .dist-tooltip.show { opacity: 1; }
 
-    /* Three Pillars */
-    .pillars {
+    /* Archetype breakdown strip */
+    .arch-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 18px;
-      margin-bottom: 22px;
+      grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+      gap: 8px;
     }
-    .pillar-card {
+    .arch-item {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 18px;
-      box-shadow: 0 4px 16px rgba(24, 19, 38, 0.03);
+      border-radius: 4px;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
     }
-    .pillar-card h3 {
-      margin: 0 0 4px;
-      font-size: 15px;
+    .arch-item:hover { border-color: var(--border-strong); background: var(--bg); }
+    .arch-toggle-row {
+      margin-top: 10px;
+      display: flex;
+      justify-content: flex-end;
     }
-    .pillar-sub {
-      font-size: 12px;
-      color: var(--muted);
-      margin-bottom: 12px;
-    }
-    .rank-row {
+    .arch-item-top {
       display: flex;
       justify-content: space-between;
-      align-items: center;
+      align-items: baseline;
       gap: 8px;
-      padding: 8px 0;
-      border-bottom: 1px solid #f1eef8;
-      font-size: 12.5px;
+      margin-bottom: 4px;
     }
-    .rank-row:last-child { border-bottom: none; }
-    .rank-name {
+    .arch-name {
       font-family: var(--mono);
-      font-weight: 600;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .rank-meta {
-      font-size: 11px;
-      color: var(--muted);
+    .arch-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
     }
-    .chip {
-      display: inline-block;
+    .arch-val.good { color: var(--good); }
+    .arch-val.warn { color: var(--warn); }
+    .arch-val.bad { color: var(--bad); }
+    .arch-meta {
       font-family: var(--mono);
       font-size: 11px;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 6px;
-      white-space: nowrap;
-    }
-    .chip-exp { background: var(--green-soft); color: var(--green); }
-    .chip-sld { background: var(--sky-soft); color: var(--sky); }
-    .chip-dom { background: #f3f4f6; color: #6b7280; }
-    .chip-can { background: var(--rose-soft); color: var(--rose); }
-    .chip-grade-a { background: var(--green-soft); color: var(--green); }
-    .chip-grade-b { background: var(--sky-soft); color: var(--sky); }
-    .chip-grade-c { background: var(--amber-soft); color: var(--amber); }
-    .chip-grade-d { background: var(--rose-soft); color: var(--rose); }
-
-    .wanted-banner {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      background: linear-gradient(90deg, var(--amber-soft), #fffbeb);
-      border: 1px solid #fcd34d;
-      font-size: 12px;
-      color: #92400e;
+      color: var(--ink-muted);
     }
 
-    /* Package Explorer */
-    .filter-bar {
+    /* Filter & search toolbar */
+    .toolbar {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      justify-content: space-between;
       align-items: center;
+      gap: 12px;
       margin-bottom: 14px;
     }
-    .search-box {
-      border: 1px solid var(--border);
-      background: #fcfbfe;
-      border-radius: 9px;
-      padding: 7px 12px;
-      font-size: 13px;
-      min-width: 210px;
-      color: var(--text);
-    }
-    .f-pill {
-      border: 1px solid var(--border);
-      background: var(--surface);
-      padding: 6px 11px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--muted);
-      cursor: pointer;
-    }
-    .f-pill.active {
-      background: var(--text);
-      border-color: var(--text);
-      color: white;
-    }
-
-    .repo-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-      gap: 11px;
-    }
-    .repo-card {
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 14px;
-      background: #fcfbfe;
-      cursor: pointer;
-      transition: all 0.14s ease;
-    }
-    .repo-card:hover {
-      border-color: var(--roc);
-      transform: translateY(-1px);
-      background: white;
-    }
-    .repo-card.selected {
-      border-color: var(--roc);
-      box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.18);
-      background: white;
-    }
-    .repo-card.canary-hit { border-color: #fda4af; background: #fff9fa; }
-    .repo-top {
+    .filter-tabs {
       display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-secondary);
+      padding: 5px 10px;
+      border-radius: 4px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .tab-btn:hover {
+      color: var(--ink);
+      background: var(--surface-subtle);
+    }
+    .tab-btn.active {
+      background: var(--ink);
+      color: #faf9f6;
+    }
+    .tab-count {
+      font-family: var(--mono);
+      font-size: 11px;
+      opacity: 0.7;
+      margin-left: 4px;
+    }
+    .toolbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .search-input, .sort-select {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 10px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      color: var(--ink);
+      outline: none;
+    }
+    .search-input { width: 210px; }
+    .search-input:focus, .sort-select:focus { border-color: var(--ink); }
+
+    /* Clean data tables */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+    }
+    th {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      white-space: nowrap;
+    }
+    th.r, td.r { text-align: right; }
+    td {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      vertical-align: middle;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr.data-row {
+      cursor: pointer;
+      transition: background 0.1s ease;
+    }
+    tbody tr.data-row:hover { background: var(--bg); }
+    tbody tr.data-row.expanded { background: var(--roc-tint); }
+    tbody tr.data-row.is-canary { background: #fff8f7; }
+
+    .bench-name {
+      font-family: var(--mono);
+      font-weight: 500;
+      color: var(--ink);
+    }
+    .tag {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 3px;
+      vertical-align: middle;
+      margin-left: 6px;
+    }
+    .tag-good { background: var(--good-bg); color: var(--good); }
+    .tag-warn { background: var(--warn-bg); color: var(--warn); }
+    .tag-bad { background: var(--bad-bg); color: var(--bad); }
+    .tag-neutral { background: var(--neutral-bg); color: var(--ink-secondary); }
+    .tag-roc { background: var(--roc-tint); color: var(--roc); }
+
+    /* Inline diverging ratio bar */
+    .ratio-cell {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+      min-width: 170px;
+    }
+    .div-bar {
+      position: relative;
+      width: 96px;
+      height: 12px;
+      flex-shrink: 0;
+    }
+    .div-bar-axis {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--border-strong);
+    }
+    .div-bar-fill {
+      position: absolute;
+      top: 3px;
+      height: 6px;
+      border-radius: 1px;
+    }
+    .ratio-num {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 500;
+      min-width: 54px;
+      text-align: right;
+    }
+    .ratio-num.good { color: var(--good); }
+    .ratio-num.warn { color: var(--warn); }
+    .ratio-num.bad { color: var(--bad); }
+    .ratio-num.muted { color: var(--ink-muted); font-weight: 400; }
+
+    /* Expanded inline row drawer */
+    tr.detail-row td {
+      background: var(--bg);
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .detail-inner {
+      display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
-      gap: 6px;
-      margin-bottom: 6px;
+      gap: 16px;
     }
-    .repo-title {
+    .detail-facts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .detail-facts strong {
+      color: var(--ink);
       font-family: var(--mono);
-      font-weight: 700;
+      font-weight: 500;
+    }
+    .inline-cmd {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink);
+    }
+
+    /* Candidate PRs */
+    .pr-check {
+      accent-color: var(--roc);
+      width: 14px;
+      height: 14px;
+      cursor: pointer;
+    }
+    .empty-state {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 20px 22px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      color: var(--ink-secondary);
       font-size: 13px;
     }
-    .repo-tags {
-      display: flex;
-      gap: 6px;
-      font-size: 11px;
-      color: var(--muted);
-      margin-bottom: 8px;
-    }
 
-    /* Package Detail Drawer */
-    .detail-panel {
-      margin-bottom: 16px;
-      padding: 18px;
-      border-radius: 14px;
-      background: var(--surface-alt);
-      border: 1px solid #d5c7f7;
-      display: none;
-    }
-    .detail-panel.open { display: block; }
-    .detail-grid {
+    /* Fleet & Activity 2-column */
+    .two-col {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 14px;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+    }
+    .notice-bar {
       margin-top: 12px;
+      padding: 10px 14px;
+      border-left: 2px solid var(--warn);
+      background: var(--warn-bg);
+      font-size: 12.5px;
+      color: var(--ink-secondary);
     }
+    .notice-bar strong { color: var(--ink); font-weight: 600; }
 
-    /* CLI Copy Drawer */
-    .cli-footer {
-      background: #171226;
-      color: #f4f1ff;
-      border-radius: 18px;
-      padding: 24px;
+    .event-list {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 16px;
     }
-    .cli-footer h2 { margin: 0 0 4px; font-size: 18px; }
-    .cli-footer p { margin: 0 0 16px; font-size: 13px; color: #b9b0d4; }
-    .cmd-grid {
+    .event-item {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .event-item:last-child { border-bottom: none; }
+    .event-kind {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      min-width: 82px;
+      flex-shrink: 0;
+    }
+    .event-kind.good { color: var(--good); }
+    .event-kind.bad { color: var(--bad); }
+    .event-kind.roc { color: var(--roc); }
+    .event-msg { color: var(--ink-secondary); word-break: break-word; }
+
+    /* CLI Reference Footer */
+    .cli-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
     }
-    .cmd-box {
-      background: #231c38;
-      border: 1px solid #382d59;
-      border-radius: 11px;
-      padding: 12px;
+    .cli-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
-    .cmd-label {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: #c4b5fd;
-      font-weight: 700;
-      margin-bottom: 6px;
+    .cli-card-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
-    .cmd-code {
+    .cli-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .cli-cmd {
       font-family: var(--mono);
       font-size: 12px;
-      color: #e9e4ff;
-      word-break: break-all;
+      color: var(--ink-secondary);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+      overflow-x: auto;
+      white-space: nowrap;
     }
     .copy-btn {
-      background: #3b2d63;
-      color: #ede9fe;
-      border: none;
-      border-radius: 6px;
+      appearance: none;
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 4px;
       padding: 3px 8px;
+      font-family: var(--mono);
       font-size: 11px;
-      font-weight: 600;
+      color: var(--ink-secondary);
       cursor: pointer;
+      transition: all 0.12s ease;
     }
-    .copy-btn:hover { background: var(--roc); }
+    .copy-btn:hover {
+      border-color: var(--ink);
+      color: var(--ink);
+    }
+
+    footer {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    footer a:hover { color: var(--ink); text-decoration: underline; }
+
+    @media (max-width: 900px) {
+      .hero-head { grid-template-columns: 1fr; gap: 24px; }
+      .axes-ledger { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .axis-cell:nth-child(3) { padding-left: 0; border-left: none; border-top: 1px solid var(--border); }
+      .axis-cell:nth-child(4) { border-top: 1px solid var(--border); }
+      .two-col { grid-template-columns: 1fr; }
+      .cli-grid { grid-template-columns: 1fr; }
+      .brand-meta { display: none; }
+    }
+    @media (max-width: 600px) {
+      .kpi-strip { grid-template-columns: 1fr; }
+      .kpi + .kpi { padding-left: 0; border-left: none; border-top: 1px solid var(--border); }
+      .axes-ledger { grid-template-columns: 1fr; }
+      .axis-cell + .axis-cell { padding-left: 0; border-left: none; border-top: 1px solid var(--border); }
+      .nav { gap: 12px; }
+      .nav a.hide-sm { display: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="brand">
-        <div class="logo">rb</div>
-        <div>
-          <h1>roc-bench</h1>
-          <div class="sub">Distributed Pareto Manifold Telemetry &middot; Zero Chores, CLI-First</div>
-        </div>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div style="display:flex;align-items:center;gap:12px;min-width:0">
+        <a href="#" class="brand">
+          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <polygon points="3,4 13,2 21,9 14,22 7,15" fill="#6d28d9" />
+            <polygon points="13,2 21,9 11,11" fill="#4c1d95" opacity="0.45" />
+          </svg>
+          <span>roc-bench</span>
+        </a>
+        <span class="brand-meta" id="fleet-header-text">Loading snapshot…</span>
       </div>
-      <div class="fleet-pill">
-        <span class="pulse"></span>
-        <span id="fleet-header-text">Loading live Roc manifold snapshot...</span>
-      </div>
-    </header>
-
-    <!-- Active Milestone Banner (live from pure-Roc snapshot, zero fabricated tabs) -->
-    <div class="milestone-strip" id="milestone-strip">
-      <button class="ms-tab active" id="active-ms-tab">Active Milestone</button>
+      <nav class="nav" aria-label="Primary">
+        <a href="#overview">Overview</a>
+        <a href="#distribution">Distribution</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#candidates" class="hide-sm">Candidates</a>
+        <a href="#fleet" class="hide-sm">Fleet</a>
+        <a href="#cli">CLI</a>
+        <a href="/snapshot.txt" class="nav-mono">snapshot.txt</a>
+      </nav>
     </div>
+  </header>
 
-    <!-- HERO: Fill Up The Bar -->
-    <section class="card" id="hero-card">
-      <div class="hero-top">
+  <main>
+    <!-- Overview / Hero -->
+    <section class="hero" id="overview">
+      <div class="hero-head">
         <div>
-          <div class="eyebrow" id="hero-eyebrow">Active Community Milestone</div>
-          <h2 class="hero-title" id="hero-title">Beat Idiomatic C Across the Board</h2>
-          <p class="hero-desc" id="hero-desc">
-            Every bar is computed directly from Roc's pure-Roc probabilistic Pareto manifold estimator (&Mcirc;) anchored against standardized <code>clang -O3</code> C baselines.
+          <div class="kicker" id="hero-kicker">Active Milestone</div>
+          <h1 id="hero-title">Beat Idiomatic C Across the Board</h1>
+          <p class="hero-lead">
+            Continuous paired benchmarking of the Roc compiler against standardized <code>clang -O3</code> C baselines,
+            evaluated by a pure-Roc probabilistic Pareto manifold estimator.
           </p>
         </div>
-        <div class="hero-big-pct">
-          <div class="pct-num" id="hero-pct">--%</div>
-          <div class="pct-sub" id="hero-pct-sub">--</div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-label">Beating C</div>
+            <div class="kpi-val" id="kpi-beats">—</div>
+            <div class="kpi-sub" id="kpi-beats-sub">C-baselined repos</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Runtime Geomean</div>
+            <div class="kpi-val" id="kpi-rt">—</div>
+            <div class="kpi-sub" id="kpi-rt-sub">primary measured arch</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Peak Memory</div>
+            <div class="kpi-val" id="kpi-mem">—</div>
+            <div class="kpi-sub" id="kpi-mem-sub">vs idiomatic C</div>
+          </div>
         </div>
       </div>
 
-      <div class="big-track">
-        <div class="bar-ghost" id="bar-ghost" style="width: 0%"></div>
-        <div class="bar-solid" id="bar-solid" style="width: 0%"></div>
-        <div class="bar-label-overlay">
-          <span id="bar-left-label">main</span>
-          <span id="bar-right-label">target: 100%</span>
+      <div class="progress-block">
+        <div class="progress-meta">
+          <div class="progress-meta-left">
+            <span class="progress-pct" id="progress-pct">—%</span>
+            <span class="progress-note" id="progress-note">Loading live manifold state…</span>
+          </div>
+          <span class="guardrail-note" id="guardrail-note"></span>
+        </div>
+        <div class="ruler-track">
+          <div class="ruler-ghost" id="bar-ghost" style="width:0%"></div>
+          <div class="ruler-solid" id="bar-solid" style="width:0%"></div>
+        </div>
+        <div class="ruler-ticks">
+          <span>0%</span>
+          <span>25%</span>
+          <span>50%</span>
+          <span>75%</span>
+          <span>100%</span>
         </div>
       </div>
 
-      <div class="bar-legend">
-        <div class="legend-items">
-          <span><i class="swatch sw-solid"></i>Shipped <code>main</code></span>
-          <span><i class="swatch sw-ghost"></i>Open Frontier PRs Preview</span>
-          <span><i class="swatch sw-cert"></i>Fleet Statistical Lock-In</span>
+      <div class="axes-ledger" id="axes-ledger"></div>
+    </section>
+
+    <!-- Distribution -->
+    <section id="distribution">
+      <div class="section-head">
+        <h2>Performance Distribution vs. Idiomatic C</h2>
+        <span class="section-sub" id="dist-summary">Log-scale runtime ratio across all C-baselined benchmarks</span>
+      </div>
+
+      <div class="dist-frame">
+        <div class="dist-header">
+          <span>Each point is one benchmark (sorted fastest to slowest). Click any point to inspect it below.</span>
+          <div class="dist-legend">
+            <span class="dot-key"><i class="dot-swatch" style="background:var(--good)"></i>&le; 1.00&times; C</span>
+            <span class="dot-key"><i class="dot-swatch" style="background:var(--warn)"></i>1.01&ndash;1.50&times; C</span>
+            <span class="dot-key"><i class="dot-swatch" style="background:var(--bad)"></i>&gt; 1.50&times; C</span>
+          </div>
         </div>
-        <div id="guardrail-status" style="font-family: var(--mono); font-weight: 700;"></div>
+        <div class="dist-svg-wrap" id="dist-svg-wrap">
+          <div class="dist-tooltip" id="dist-tooltip"></div>
+          <svg class="dist-svg" id="dist-svg" viewBox="0 0 1060 220" role="img" aria-label="Log-scale runtime ratio distribution"></svg>
+        </div>
       </div>
 
-      <div class="preview-controls" id="preview-controls">
-        <span class="lbl">Simulate Landing Open PRs:</span>
-      </div>
-
-      <div class="axes-grid" id="axes-grid"></div>
-
-      <div class="cert-row">
-        <strong style="font-family: var(--mono);">FLEET LOCK-IN:</strong>
-        <div class="cert-track"><div class="cert-fill" id="cert-fill" style="width: 0%"></div></div>
-        <span id="cert-label" style="font-family: var(--mono); color: var(--sky); font-weight: 700;">--</span>
+      <div class="arch-grid" id="arch-grid"></div>
+      <div class="arch-toggle-row" id="arch-toggle-row" style="display:none">
+        <button class="copy-btn" id="arch-toggle-btn"></button>
       </div>
     </section>
 
-    <!-- Live Ticker -->
-    <section class="ticker" id="live-ticker"></section>
+    <!-- Benchmarks Table -->
+    <section id="benchmarks">
+      <div class="section-head">
+        <h2>Benchmarks</h2>
+        <span class="section-sub" id="bench-count-sub">Click any row for details and reproduction command</span>
+      </div>
 
-    <!-- Three-Pillar Contributor Highlights -->
-    <div class="sec-head">
-      <h2>Who Moved This Milestone Forward</h2>
-      <div class="hint">Milestone-scoped highlights across PR breakthroughs, informative benchmarks, and clean compute</div>
-    </div>
-    <section class="pillars">
-      <div class="pillar-card">
-        <h3>PR Improvements</h3>
-        <div class="pillar-sub">Ranked by Milestone % filled &amp; hypervolume expanded (&Delta;HV)</div>
-        <div id="pillar-prs"></div>
+      <div class="toolbar">
+        <div class="filter-tabs" id="filter-tabs">
+          <button class="tab-btn active" data-filter="all">All</button>
+          <button class="tab-btn" data-filter="beats">Beating C</button>
+          <button class="tab-btn" data-filter="close">Within 10%</button>
+          <button class="tab-btn" data-filter="slow">Slowest (&gt;1.5&times;)</button>
+          <button class="tab-btn" data-filter="roconly">Roc-only</button>
+          <button class="tab-btn" data-filter="canary">Canary</button>
+        </div>
+        <div class="toolbar-right">
+          <input class="search-input" id="repo-search" type="search" placeholder="Filter by name or archetype…" />
+          <select class="sort-select" id="repo-sort" aria-label="Sort benchmarks">
+            <option value="slowest">Slowest vs C</option>
+            <option value="fastest">Fastest vs C</option>
+            <option value="name">Name (A–Z)</option>
+            <option value="archetype">Archetype</option>
+            <option value="novelty">Novelty</option>
+          </select>
+        </div>
       </div>
-      <div class="pillar-card">
-        <h3>Informative Benchmarks</h3>
-        <div class="pillar-sub">Ranked by manifold Novelty Score &amp; Canary regressions caught</div>
-        <div id="pillar-repos"></div>
-      </div>
-      <div class="pillar-card">
-        <h3>Compute Fleet</h3>
-        <div class="pillar-sub">Ranked by Information Gain (runs weighted by calibrated precision)</div>
-        <div id="pillar-workers"></div>
-        <div class="wanted-banner" id="wanted-banner"></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Benchmark</th>
+              <th>Archetype</th>
+              <th class="r">Main vs C</th>
+              <th class="r">Frontier</th>
+              <th class="r">P(&le; C)</th>
+              <th class="r">Novelty</th>
+            </tr>
+          </thead>
+          <tbody id="repo-tbody"></tbody>
+        </table>
       </div>
     </section>
 
-    <!-- Package / Benchmark Explorer -->
-    <section class="card">
-      <div class="sec-head">
-        <h2>Package &amp; Benchmark Explorer</h2>
-        <div class="hint">Click any Roc package to inspect its C parity and canary history</div>
+    <!-- Open Candidates -->
+    <section id="candidates">
+      <div class="section-head">
+        <h2>Open Candidates</h2>
+        <span class="section-sub">Toggle candidates to simulate landing them onto the milestone bar above</span>
       </div>
-
-      <div class="filter-bar">
-        <input class="search-box" id="repo-search" type="text" placeholder="Filter packages (e.g. roc-json, parser)..." />
-        <button class="f-pill active" data-filter="all">All</button>
-        <button class="f-pill" data-filter="beats">Beating C &#10003;</button>
-        <button class="f-pill" data-filter="close">Within 10% of C</button>
-        <button class="f-pill" data-filter="private">Private-Local</button>
-        <button class="f-pill" data-filter="canary">Canary Catchers</button>
-      </div>
-
-      <div class="detail-panel" id="repo-detail"></div>
-      <div class="repo-grid" id="repo-grid"></div>
+      <div id="candidates-body"></div>
     </section>
 
-    <!-- Zero-Chore CLI / Agent Quick-Start -->
-    <section class="cli-footer">
-      <h2>No Chores Here &mdash; Drive Everything from the CLI or Your Agent</h2>
-      <p>Submit unmerged local commits, inspect optimization gaps, onboard a benchmark repo, or donate idle CPU cycles via <code>roc-bench</code>.</p>
-      <div class="cmd-grid">
-        <div class="cmd-box">
-          <div class="cmd-label">Find Optimization Gaps <button class="copy-btn" data-copy="roc-bench gaps">Copy</button></div>
-          <div class="cmd-code">roc-bench gaps</div>
+    <!-- Fleet & Recent Activity -->
+    <section id="fleet">
+      <div class="two-col">
+        <div>
+          <div class="section-head">
+            <h2>Worker Fleet</h2>
+            <span class="section-sub">Calibrated via A/A paired noise</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Node</th>
+                  <th>Target</th>
+                  <th class="r">Noise <span style="text-transform:none">&sigma;</span></th>
+                  <th class="r">Grade</th>
+                  <th class="r">Runs</th>
+                  <th class="r">Info</th>
+                </tr>
+              </thead>
+              <tbody id="worker-tbody"></tbody>
+            </table>
+          </div>
+          <div class="notice-bar" id="unmeasured-notice" style="display:none"></div>
         </div>
-        <div class="cmd-box">
-          <div class="cmd-label">Local Optimization Round <button class="copy-btn" data-copy="roc-bench round my-change --compiler ./roc --base $(roc-bench bin path main)">Copy</button></div>
-          <div class="cmd-code">roc-bench round my-change --compiler ./roc --base $(roc-bench bin path main)</div>
-        </div>
-        <div class="cmd-box">
-          <div class="cmd-label">Test Unmerged Local Commit <button class="copy-btn" data-copy="roc-bench try --wait">Copy</button></div>
-          <div class="cmd-code">roc-bench try --wait</div>
-        </div>
-        <div class="cmd-box">
-          <div class="cmd-label">Donate Compute (Worker) <button class="copy-btn" data-copy="roc-bench worker start --once">Copy</button></div>
-          <div class="cmd-code">roc-bench worker start --once</div>
+
+        <div>
+          <div class="section-head">
+            <h2>Recent Events</h2>
+            <span class="section-sub">Coordinator log</span>
+          </div>
+          <div class="event-list" id="event-list"></div>
         </div>
       </div>
     </section>
-  </div>
 
-  <!-- Live snapshot emitted by `./roc-bench update-site` (bespoke plain-text line records, zero JSON) -->
+    <!-- CLI Reference -->
+    <section id="cli">
+      <div class="section-head">
+        <h2>CLI Workflow</h2>
+        <span class="section-sub">Read-only web view; drive optimization rounds, try runs, and workers from <code>roc-bench</code></span>
+      </div>
+      <div class="cli-grid">
+        <div class="cli-card">
+          <div class="cli-card-top">
+            <span class="cli-title">Inspect optimization gaps</span>
+            <button class="copy-btn" data-copy="roc-bench gaps">Copy</button>
+          </div>
+          <div class="cli-cmd">roc-bench gaps</div>
+        </div>
+        <div class="cli-card">
+          <div class="cli-card-top">
+            <span class="cli-title">Run a local optimization round</span>
+            <button class="copy-btn" data-copy="roc-bench round my-change --compiler ./roc --base $(roc-bench bin path main)">Copy</button>
+          </div>
+          <div class="cli-cmd">roc-bench round my-change --compiler ./roc --base $(roc-bench bin path main)</div>
+        </div>
+        <div class="cli-card">
+          <div class="cli-card-top">
+            <span class="cli-title">Submit an unmerged commit to the fleet</span>
+            <button class="copy-btn" data-copy="roc-bench try my-change --compiler ./roc --wait">Copy</button>
+          </div>
+          <div class="cli-cmd">roc-bench try my-change --compiler ./roc --wait</div>
+        </div>
+        <div class="cli-card">
+          <div class="cli-card-top">
+            <span class="cli-title">Contribute calibrated worker runs</span>
+            <button class="copy-btn" data-copy="roc-bench worker start --once">Copy</button>
+          </div>
+          <div class="cli-cmd">roc-bench worker start --once</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>roc-bench &middot; pure-Roc Pareto manifold engine on Cloudflare Workers</span>
+    <span>
+      <a href="/snapshot.txt" class="mono">/snapshot.txt</a>
+      &middot;
+      <a href="/api/health" class="mono">/api/health</a>
+      &middot;
+      <a href="https://github.com/GW-Jack/roc-bench" target="_blank" rel="noopener">GitHub</a>
+    </span>
+  </footer>
+
+  <!-- Offline / local fallback emitted by `roc-bench update-site` -->
   <script src="./snapshot_data.js"></script>
   <script>
     function escHtml(s) {
@@ -870,274 +1148,568 @@
     let selectedPrIds = new Set(snap.prs.filter(p => p.verdict === "EXPANSION" && !p.canary).map(p => p.id));
     let repoFilter = "all";
     let repoSearch = "";
-    let selectedRepoId = snap.repos.find(r => r.canary)?.id ?? (snap.repos[0]?.id ?? null);
+    let repoSort = "slowest";
+    let expandedRepoId = null;
+    let showAllArchetypes = false;
 
-    function pctStr(v) { return (v * 100).toFixed(1) + "%"; }
+    function pct(v) { return (Math.max(0, Math.min(1, v)) * 100).toFixed(1) + "%"; }
+    function fmtDeltaPct(logVal) {
+      if (!Number.isFinite(logVal)) return "—";
+      const pctVal = (Math.exp(logVal) - 1) * 100;
+      return (pctVal >= 0 ? "+" : "") + pctVal.toFixed(1) + "%";
+    }
+    function ratioClass(r) {
+      if (r <= 1.005) return "good";
+      if (r <= 1.50) return "warn";
+      return "bad";
+    }
+    function ratioColor(r) {
+      if (r <= 1.005) return "var(--good)";
+      if (r <= 1.50) return "var(--warn)";
+      return "var(--bad)";
+    }
 
     function renderHeader() {
       const totalRuns = snap.workers.reduce((s, w) => s + w.runs, 0);
+      const cCount = snap.repos.filter(r => r.hasC).length;
       document.getElementById("fleet-header-text").textContent =
-        `${snap.workers.length} workers online · ${totalRuns} paired runs · ${snap.repos.length} repos`;
+        `${cCount} C-baselined · ${snap.repos.length} total · ${snap.workers.length} worker${snap.workers.length === 1 ? "" : "s"} · ${totalRuns} runs`;
     }
 
     function renderHero() {
       const ms = snap.milestone;
-      const eyebrow = document.getElementById("hero-eyebrow");
-      const title = document.getElementById("hero-title");
-      const desc = document.getElementById("hero-desc");
-      const pctEl = document.getElementById("hero-pct");
-      const pctSub = document.getElementById("hero-pct-sub");
-      const barSolid = document.getElementById("bar-solid");
-      const barGhost = document.getElementById("bar-ghost");
-      const leftLbl = document.getElementById("bar-left-label");
-      const rightLbl = document.getElementById("bar-right-label");
-      const controls = document.getElementById("preview-controls");
-      const axesGrid = document.getElementById("axes-grid");
-
-      const tab = document.getElementById("active-ms-tab");
-      if (tab) tab.textContent = `${ms.title} (Active)`;
-
-      eyebrow.textContent = "Active Community Milestone · Live Roc Manifold";
-      title.textContent = ms.title;
-      desc.innerHTML = `Computed directly from the pure-Roc conic Pareto manifold estimator (<code>&Mcirc;</code>) anchored against <code>clang -O3</code> C baselines. Toggle open PRs below to preview landing them.`;
-      controls.style.display = snap.prs.length > 0 ? "flex" : "none";
+      document.getElementById("hero-kicker").textContent = `Milestone · ${ms.id}`;
+      document.getElementById("hero-title").textContent = ms.title;
 
       let previewAdd = 0;
       for (const pr of snap.prs) {
         if (selectedPrIds.has(pr.id)) previewAdd += pr.mDelta;
       }
-      const effectiveGhost = Math.min(1.0, ms.solidFill + previewAdd);
+      const effectiveGhost = Math.min(1.0, Math.max(ms.solidFill, ms.solidFill + previewAdd));
 
-      pctEl.textContent = pctStr(ms.solidFill);
-      pctEl.className = "pct-num" + (ms.solidFill >= 0.999 ? " conquered" : "");
-      pctSub.textContent = previewAdd > 0.001
-        ? `${pctStr(effectiveGhost)} if selected open PRs land (${ms.beatsMain}/${ms.totalRepos} C-baselined repos beating C today)`
-        : `${ms.beatsMain}/${ms.totalRepos} C-baselined repos beating C on main today`;
+      // KPIs
+      const beatsEl = document.getElementById("kpi-beats");
+      beatsEl.textContent = `${ms.beatsMain} / ${ms.totalRepos}`;
+      beatsEl.className = "kpi-val" + (ms.totalRepos > 0 && ms.beatsMain === ms.totalRepos ? " is-good" : "");
+      const beatPct = ms.totalRepos > 0 ? ((ms.beatsMain / ms.totalRepos) * 100).toFixed(0) : "0";
+      document.getElementById("kpi-beats-sub").textContent = `${beatPct}% beating C`;
 
-      barSolid.style.width = pctStr(ms.solidFill);
-      barGhost.style.width = pctStr(effectiveGhost);
-      leftLbl.textContent = `main: ${pctStr(ms.solidFill)}`;
-      rightLbl.textContent = effectiveGhost >= 0.999 ? "OPEN PRS REACH 100%!" : `w/ open PRs: ${pctStr(effectiveGhost)}`;
-
-      document.getElementById("guardrail-status").textContent =
-        `Compile Guardrail: ${ms.guardrail === "ok" ? "OK" : "WARN"} (${(ms.compileDelta * 100).toFixed(1)}% vs main)`;
-
-      // PR preview toggles
-      controls.innerHTML = `<span class="lbl">Preview Open PRs:</span>`;
-      for (const pr of snap.prs) {
-        const btn = document.createElement("button");
-        btn.className = "pr-toggle" + (selectedPrIds.has(pr.id) ? " on" : "") + (pr.canary ? " canary" : "");
-        const tag = pr.canary ? " [CANARY!]" : pr.verdict === "COLLECTING" ? " [COLLECTING]" : ` +${(pr.mDelta * 100).toFixed(1)}%`;
-        btn.textContent = `${pr.name.replace(/^CAND-\d+:/, "")}${tag}`;
-        btn.onclick = () => {
-          userTouchedPrSelection = true;
-          if (selectedPrIds.has(pr.id)) selectedPrIds.delete(pr.id);
-          else selectedPrIds.add(pr.id);
-          renderHero();
-        };
-        controls.appendChild(btn);
+      const primaryRt = snap.axes.find(a => a.measured && !a.name.toLowerCase().includes("memory"));
+      const memAx = snap.axes.find(a => a.measured && a.name.toLowerCase().includes("memory"));
+      const rtEl = document.getElementById("kpi-rt");
+      if (primaryRt) {
+        rtEl.textContent = `${primaryRt.main.toFixed(2)}×`;
+        rtEl.className = "kpi-val" + (primaryRt.main <= 1.0 ? " is-good" : "");
+        document.getElementById("kpi-rt-sub").textContent = primaryRt.name;
+      } else {
+        rtEl.textContent = "—";
+        document.getElementById("kpi-rt-sub").textContent = "no runtime arch measured";
       }
 
-      // Axis sub-bars (honest "not measured" for architectures with 0 C-baseline workers!)
+      const memEl = document.getElementById("kpi-mem");
+      if (memAx) {
+        memEl.textContent = `${memAx.main.toFixed(2)}×`;
+        memEl.className = "kpi-val" + (memAx.main <= 1.0 ? " is-good" : "");
+        document.getElementById("kpi-mem-sub").textContent = "peak RSS vs C";
+      } else {
+        memEl.textContent = "—";
+      }
+
+      // Progress bar
+      document.getElementById("progress-pct").textContent = pct(ms.solidFill);
+      document.getElementById("progress-note").textContent = previewAdd > 0.001
+        ? `on main (${pct(effectiveGhost)} with selected open PRs)`
+        : `toward 1.00× idiomatic C across measured axes`;
+      const grEl = document.getElementById("guardrail-note");
+      grEl.textContent = `${pct(ms.certPct)} C-coverage · compile guardrail: ${ms.guardrail === "ok" ? "ok" : "warn"} (${(ms.compileDelta * 100).toFixed(1)}%)`;
+      grEl.className = "guardrail-note" + (ms.guardrail === "ok" ? "" : " warn");
+
+      const solidEl = document.getElementById("bar-solid");
+      solidEl.style.width = pct(ms.solidFill);
+      solidEl.className = "ruler-solid" + (ms.solidFill >= 0.999 ? " complete" : "");
+      document.getElementById("bar-ghost").style.width = pct(effectiveGhost);
+
+      // Axes ledger
       const hasPreviewGain = previewAdd > 0.001;
-      axesGrid.innerHTML = snap.axes.map(ax => {
+      document.getElementById("axes-ledger").innerHTML = snap.axes.map(ax => {
         if (!ax.measured) {
           return `
-            <div class="axis-box">
-              <div class="axis-head">
-                <span class="axis-name">${escHtml(ax.name)}</span>
-                <span class="ratio-pill">not measured</span>
+            <div class="axis-cell">
+              <div class="axis-top">
+                <span class="axis-title">${escHtml(ax.name)}</span>
+                <span class="axis-ratio muted">not measured</span>
               </div>
-              <div class="mini-track"></div>
-              <div class="axis-foot">
-                <span>no worker on this arch yet</span>
-                <span>--</span>
+              <div class="bullet-wrap"></div>
+              <div class="axis-sub">
+                <span>no worker yet</span>
+                <span>—</span>
               </div>
             </div>`;
         }
+        const beats = ax.main <= 1.005;
         const gPct = hasPreviewGain ? ax.ghostPct : ax.solidPct;
         const pRatio = hasPreviewGain ? ax.preview : ax.main;
-        const beats = ax.main <= 1.00;
         return `
-          <div class="axis-box">
-            <div class="axis-head">
-              <span class="axis-name">${escHtml(ax.name)}</span>
-              <span class="ratio-pill ${beats ? "beats" : ""}">${ax.main.toFixed(2)}x C ${beats ? "&#10003;" : ""}</span>
+          <div class="axis-cell">
+            <div class="axis-top">
+              <span class="axis-title">${escHtml(ax.name)}</span>
+              <span class="axis-ratio ${beats ? "good" : ""}">${ax.main.toFixed(2)}&times; C</span>
             </div>
-            <div class="mini-track">
-              <div class="mini-ghost" style="width:${pctStr(gPct)}"></div>
-              <div class="mini-solid ${beats ? "beats" : ""}" style="width:${pctStr(ax.solidPct)}"></div>
+            <div class="bullet-wrap">
+              <div class="bullet-ghost" style="width:${pct(gPct)}"></div>
+              <div class="bullet-fill ${beats ? "good" : ""}" style="width:${pct(ax.solidPct)}"></div>
             </div>
-            <div class="axis-foot">
-              <span>launch ${ax.launch.toFixed(2)}x</span>
-              <span>preview ${pRatio.toFixed(2)}x C</span>
+            <div class="axis-sub">
+              <span>anchor ${ax.launch.toFixed(2)}&times;</span>
+              <span>${hasPreviewGain ? `preview ${pRatio.toFixed(2)}×` : pct(ax.solidPct)}</span>
             </div>
           </div>`;
       }).join("");
-
-      document.getElementById("cert-fill").style.width = pctStr(ms.certPct);
-      document.getElementById("cert-label").textContent = `${pctStr(ms.certPct)} C-baseline coverage (${ms.totalRepos} C-baselined repos)`;
     }
 
-    function renderTicker() {
-      const items = [];
-      const topExp = snap.prs.filter(p => p.verdict === "EXPANSION").sort((a, b) => b.dHV - a.dHV)[0];
-      if (topExp) {
-        items.push(`<div class="tick-item win"><strong>EXPANSION</strong> ${escHtml(topExp.name)} adds <strong>+${(topExp.mDelta * 100).toFixed(1)}%</strong> (&Delta;HV +${topExp.dHV.toFixed(3)})</div>`);
-      }
-      const canPr = snap.prs.find(p => p.canary);
-      if (canPr) {
-        items.push(`<div class="tick-item canary"><strong>CANARY CAUGHT</strong> ${escHtml(canPr.canaryDesc)} on ${escHtml(canPr.name)}</div>`);
-      }
-      const bestWorker = [...snap.workers].sort((a, b) => b.infoGain - a.infoGain)[0];
-      if (bestWorker) {
-        items.push(`<div class="tick-item"><strong>TOP FLEET NODE</strong> ${escHtml(bestWorker.name)} (${escHtml(bestWorker.arch)}, Grade ${escHtml(bestWorker.grade)}) delivered ${bestWorker.infoGain.toFixed(1)} info gain</div>`);
-      }
-      for (const ev of snap.events.slice(-3).reverse()) {
-        const cls = ev.kind === "MISCOMPILE" ? "canary" : ev.kind === "APPROVE" ? "win" : "";
-        items.push(`<div class="tick-item ${cls}"><strong>${escHtml(ev.kind)}</strong> ${escHtml(ev.msg)}</div>`);
-      }
-      document.getElementById("live-ticker").innerHTML = items.slice(0, 4).join("");
-    }
+    function renderDistribution() {
+      const svg = document.getElementById("dist-svg");
+      const tooltip = document.getElementById("dist-tooltip");
+      const cRepos = snap.repos.filter(r => r.hasC && r.mainVsC > 0).sort((a, b) => a.mainVsC - b.mainVsC);
 
-    function renderPillars() {
-      // 1. PR Improvements
-      const sortedPrs = [...snap.prs].sort((a, b) => (b.mDelta + b.dHV) - (a.mDelta + a.dHV));
-      document.getElementById("pillar-prs").innerHTML = sortedPrs.length === 0
-        ? `<div class="rank-meta">No open candidate PRs yet.</div>`
-        : sortedPrs.map(pr => {
-            const chipCls = pr.verdict === "EXPANSION" ? "chip-exp" : pr.verdict === "SLIDE" ? "chip-sld" : "chip-dom";
-            const can = pr.canary ? ` <span class="chip chip-can">CANARY</span>` : "";
-            return `
-              <div class="rank-row">
-                <div style="min-width:0">
-                  <div class="rank-name">${escHtml(pr.name)}</div>
-                  <div class="rank-meta">dHV +${pr.dHV.toFixed(3)} &middot; witness ${escHtml(pr.witness)}${can}</div>
-                </div>
-                <div style="text-align:right">
-                  <span class="chip ${chipCls}">${escHtml(pr.verdict)}</span>
-                  <div class="rank-meta">+${(pr.mDelta * 100).toFixed(1)}% bar</div>
-                </div>
-              </div>`;
-          }).join("");
+      if (cRepos.length === 0) {
+        svg.innerHTML = `<text x="530" y="110" text-anchor="middle" fill="#8a8478" font-family="IBM Plex Mono, monospace" font-size="13">No C-baselined measurements yet.</text>`;
+        document.getElementById("arch-grid").innerHTML = "";
+        return;
+      }
 
-      // 2. Informative Benchmarks
-      const topRepos = [...snap.repos].sort((a, b) => b.novelty - a.novelty).slice(0, 6);
-      document.getElementById("pillar-repos").innerHTML = topRepos.map(r => `
-        <div class="rank-row" style="cursor:pointer" data-repo-id="${r.id}">
-          <div style="min-width:0">
-            <div class="rank-name">${escHtml(r.name)}</div>
-            <div class="rank-meta">${escHtml(r.archetype)} &middot; ${escHtml(r.vis)}${r.canary ? " &middot; " + escHtml(r.canaryInfo) : ""}</div>
-          </div>
-          <div style="text-align:right">
-            <span class="chip ${r.canary ? "chip-can" : "chip-exp"}">nov ${r.novelty.toFixed(2)}</span>
-            <div class="rank-meta">${r.hasC ? r.mainVsC.toFixed(2) + "x C" : "n/a"}</div>
-          </div>
-        </div>`).join("");
-      document.querySelectorAll("#pillar-repos .rank-row").forEach(el => {
-        el.onclick = () => selectRepo(parseInt(el.dataset.repoId, 10));
+      // Compute log2 range symmetrically enough around 0 (1.0x)
+      const logs = cRepos.map(r => Math.log2(r.mainVsC));
+      const minLog = Math.min(-1.0, Math.floor(Math.min(...logs) * 2) / 2);
+      const maxLog = Math.max(2.0, Math.ceil(Math.max(...logs) * 2) / 2);
+      const geomean = Math.exp(cRepos.reduce((s, r) => s + Math.log(r.mainVsC), 0) / cRepos.length);
+      const median = cRepos[Math.floor(cRepos.length / 2)].mainVsC;
+      const fastest = cRepos[0];
+      const slowest = cRepos[cRepos.length - 1];
+
+      document.getElementById("dist-summary").textContent =
+        `${cRepos.length} C-baselined · median ${median.toFixed(2)}× · geomean ${geomean.toFixed(2)}× · range ${fastest.mainVsC.toFixed(2)}× to ${slowest.mainVsC.toFixed(2)}×`;
+
+      const W = 1060, H = 220;
+      const padL = 54, padR = 24, padT = 20, padB = 34;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const xFor = i => cRepos.length === 1 ? padL + plotW / 2 : padL + (i / (cRepos.length - 1)) * plotW;
+      const yFor = lv => padT + ((maxLog - lv) / (maxLog - minLog)) * plotH;
+
+      // Grid lines at clean ratios
+      const refRatios = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0].filter(v => {
+        const l = Math.log2(v);
+        return l >= minLog - 0.05 && l <= maxLog + 0.05;
       });
 
-      // 3. Compute Fleet
-      const topWorkers = [...snap.workers].sort((a, b) => b.infoGain - a.infoGain);
-      document.getElementById("pillar-workers").innerHTML = topWorkers.length === 0
-        ? `<div class="rank-meta">No workers registered yet.</div>`
-        : topWorkers.map(w => {
-            const safeGrade = /^[ABCD]$/i.test(w.grade) ? w.grade.toLowerCase() : "b";
-            return `
-              <div class="rank-row">
-                <div style="min-width:0">
-                  <div class="rank-name">${escHtml(w.name)}</div>
-                  <div class="rank-meta">${escHtml(w.arch)} &middot; &sigma;=${w.sigma.toFixed(3)} &middot; ${w.runs} runs</div>
-                </div>
-                <div style="text-align:right">
-                  <span class="chip chip-grade-${safeGrade}">Grade ${escHtml(w.grade)}</span>
-                  <div class="rank-meta">info ${w.infoGain.toFixed(1)}</div>
-                </div>
-              </div>`;
-          }).join("");
+      let html = "";
+      // Shaded "beats C" region below 1.0x
+      const y1 = yFor(0);
+      html += `<rect x="${padL}" y="${y1}" width="${plotW}" height="${Math.max(0, padT + plotH - y1)}" fill="#eaf6ef" opacity="0.55" />`;
 
-      const missingAxes = snap.axes.filter(a => !a.measured).map(a => a.name);
-      const wanted = document.getElementById("wanted-banner");
-      if (missingAxes.length > 0) {
-        wanted.style.display = "block";
-        wanted.innerHTML = `<strong>Unmeasured Architectures:</strong> ${escHtml(missingAxes.join(", "))} — connect a worker on these targets to measure C parity.`;
-      } else {
-        wanted.style.display = "none";
+      // Horizontal gridlines
+      for (const rv of refRatios) {
+        const y = yFor(Math.log2(rv));
+        const isParity = rv === 1.0;
+        html += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${isParity ? "#157347" : "#e5e1d8"}" stroke-width="${isParity ? 1.5 : 1}" ${isParity ? "" : 'stroke-dasharray="2,3"'} />`;
+        html += `<text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="${isParity ? "#157347" : "#8a8478"}" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="${isParity ? "600" : "400"}">${rv >= 1 ? rv + "×" : rv + "×"}</text>`;
       }
+
+      // Geomean dashed horizontal reference (labeled in clear open space on left)
+      const yGeo = yFor(Math.log2(geomean));
+      html += `<line x1="${padL}" y1="${yGeo.toFixed(1)}" x2="${W - padR}" y2="${yGeo.toFixed(1)}" stroke="#6d28d9" stroke-width="1" stroke-dasharray="5,4" opacity="0.8" />`;
+      html += `<text x="${padL + 6}" y="${(yGeo - 6).toFixed(1)}" text-anchor="start" fill="#6d28d9" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="500" style="paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round">geomean ${geomean.toFixed(2)}×</text>`;
+
+      // Lollipop stems + dots
+      for (let i = 0; i < cRepos.length; i++) {
+        const r = cRepos[i];
+        const x = xFor(i);
+        const y = yFor(Math.log2(r.mainVsC));
+        const col = r.mainVsC <= 1.005 ? "#157347" : r.mainVsC <= 1.50 ? "#a16207" : "#b42318";
+        html += `<line x1="${x.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${col}" stroke-width="1.4" opacity="0.4" />`;
+        html += `<circle class="dist-dot" data-idx="${i}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.4" fill="${col}" stroke="#ffffff" stroke-width="0.9" style="cursor:pointer" />`;
+      }
+
+      // Callout labels for fastest & slowest
+      html += `<text x="${xFor(0).toFixed(1)}" y="${(H - 10)}" text-anchor="start" fill="#157347" font-family="IBM Plex Mono, monospace" font-size="10.5">fastest: ${escHtml(fastest.name)} (${fastest.mainVsC.toFixed(2)}×)</text>`;
+      html += `<text x="${xFor(cRepos.length - 1).toFixed(1)}" y="${(H - 10)}" text-anchor="end" fill="#b42318" font-family="IBM Plex Mono, monospace" font-size="10.5">slowest: ${escHtml(slowest.name)} (${slowest.mainVsC.toFixed(2)}×)</text>`;
+
+      svg.innerHTML = html;
+
+      // Tooltip & click handlers
+      const wrap = document.getElementById("dist-svg-wrap");
+      svg.querySelectorAll(".dist-dot").forEach(dot => {
+        const idx = parseInt(dot.dataset.idx, 10);
+        const r = cRepos[idx];
+        dot.addEventListener("mouseenter", () => {
+          dot.setAttribute("r", "5.5");
+          const rect = dot.getBoundingClientRect();
+          const wrapRect = wrap.getBoundingClientRect();
+          tooltip.innerHTML =
+            `<strong>${escHtml(r.name)}</strong> (${escHtml(r.archetype)})<br>` +
+            `main: ${r.mainVsC.toFixed(2)}× C · P(≤C): ${(r.beatsProb * 100).toFixed(0)}%`;
+          tooltip.classList.add("show");
+          const rawX = rect.left - wrapRect.left + rect.width / 2;
+          const halfW = tooltip.offsetWidth / 2;
+          const clampedX = Math.max(halfW + 6, Math.min(wrapRect.width - halfW - 6, rawX));
+          tooltip.style.left = clampedX + "px";
+          tooltip.style.top = (rect.top - wrapRect.top) + "px";
+        });
+        dot.addEventListener("mouseleave", () => {
+          dot.setAttribute("r", "3.4");
+          tooltip.classList.remove("show");
+        });
+        dot.addEventListener("click", () => {
+          expandedRepoId = r.id;
+          repoFilter = "all";
+          repoSearch = "";
+          document.getElementById("repo-search").value = "";
+          updateFilterTabActive();
+          renderRepos();
+          const row = document.querySelector(`tr.data-row[data-repo-id="${r.id}"]`);
+          if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+      });
+
+      // Archetype family summary (grouped by prefix before '/')
+      const groups = new Map();
+      for (const r of cRepos) {
+        const fam = (r.archetype || "general").split("/")[0];
+        if (!groups.has(fam)) groups.set(fam, []);
+        groups.get(fam).push(r);
+      }
+      const famRows = [...groups.entries()].map(([fam, list]) => {
+        const gm = Math.exp(list.reduce((s, x) => s + Math.log(x.mainVsC), 0) / list.length);
+        const beats = list.filter(x => x.beatsC).length;
+        return { fam, count: list.length, gm, beats };
+      }).sort((a, b) => b.gm - a.gm);
+
+      const visibleFams = showAllArchetypes ? famRows : famRows.slice(0, 12);
+      document.getElementById("arch-grid").innerHTML = visibleFams.map(g => `
+        <div class="arch-item" data-fam="${escHtml(g.fam)}">
+          <div class="arch-item-top">
+            <span class="arch-name">${escHtml(g.fam)}</span>
+            <span class="arch-val ${ratioClass(g.gm)}">${g.gm.toFixed(2)}&times;</span>
+          </div>
+          <div class="arch-meta">${g.beats}/${g.count} beating C</div>
+        </div>`).join("");
+
+      const toggleRow = document.getElementById("arch-toggle-row");
+      const toggleBtn = document.getElementById("arch-toggle-btn");
+      if (famRows.length > 12) {
+        toggleRow.style.display = "flex";
+        toggleBtn.textContent = showAllArchetypes ? "Show top 12 archetypes" : `Show all ${famRows.length} archetypes`;
+        toggleBtn.onclick = () => {
+          showAllArchetypes = !showAllArchetypes;
+          renderDistribution();
+        };
+      } else {
+        toggleRow.style.display = "none";
+      }
+
+      document.querySelectorAll("#arch-grid .arch-item").forEach(el => {
+        el.onclick = () => {
+          repoSearch = el.dataset.fam;
+          repoFilter = "all";
+          document.getElementById("repo-search").value = repoSearch;
+          updateFilterTabActive();
+          renderRepos();
+          document.getElementById("benchmarks").scrollIntoView({ behavior: "smooth" });
+        };
+      });
     }
 
-    function selectRepo(id) {
-      selectedRepoId = id;
-      renderRepos();
+    function updateFilterTabActive() {
+      document.querySelectorAll("#filter-tabs .tab-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.filter === repoFilter);
+      });
+    }
+
+    function renderFilterCounts() {
+      const counts = {
+        all: snap.repos.length,
+        beats: snap.repos.filter(r => r.hasC && r.beatsC).length,
+        close: snap.repos.filter(r => r.hasC && !r.beatsC && r.mainVsC <= 1.10).length,
+        slow: snap.repos.filter(r => r.hasC && r.mainVsC > 1.50).length,
+        roconly: snap.repos.filter(r => !r.hasC).length,
+        canary: snap.repos.filter(r => r.canary).length,
+      };
+      const labels = {
+        all: "All",
+        beats: "Beating C",
+        close: "Within 10%",
+        slow: "Slowest (>1.5×)",
+        roconly: "Roc-only",
+        canary: "Canary",
+      };
+      document.querySelectorAll("#filter-tabs .tab-btn").forEach(btn => {
+        const key = btn.dataset.filter;
+        btn.innerHTML = `${escHtml(labels[key])}<span class="tab-count">${counts[key]}</span>`;
+      });
+    }
+
+    function ratioBarHtml(ratio) {
+      // Log2 scale clamped to [-1.5, +2.5] -> left half is faster (<1.0x), right half is slower (>1.0x)
+      const lv = Math.log2(Math.max(0.25, ratio));
+      const cls = ratioClass(ratio);
+      const col = ratioColor(ratio);
+      let barStyle = "";
+      if (lv < 0) {
+        const w = Math.min(50, (-lv / 1.5) * 50);
+        barStyle = `left:${(50 - w).toFixed(1)}%;width:${w.toFixed(1)}%;background:${col}`;
+      } else {
+        const w = Math.min(50, (lv / 2.5) * 50);
+        barStyle = `left:50%;width:${Math.max(1.5, w).toFixed(1)}%;background:${col}`;
+      }
+      return `
+        <div class="ratio-cell">
+          <div class="div-bar" aria-hidden="true">
+            <div class="div-bar-axis"></div>
+            <div class="div-bar-fill" style="${barStyle}"></div>
+          </div>
+          <span class="ratio-num ${cls}">${ratio.toFixed(2)}&times;</span>
+        </div>`;
     }
 
     function renderRepos() {
+      renderFilterCounts();
       const q = repoSearch.trim().toLowerCase();
-      const filtered = snap.repos.filter(r => {
+      let list = snap.repos.filter(r => {
         if (q && !r.name.toLowerCase().includes(q) && !r.archetype.toLowerCase().includes(q)) return false;
         if (repoFilter === "beats") return r.hasC && r.beatsC;
         if (repoFilter === "close") return r.hasC && !r.beatsC && r.mainVsC <= 1.10;
-        if (repoFilter === "private") return r.vis === "private";
+        if (repoFilter === "slow") return r.hasC && r.mainVsC > 1.50;
+        if (repoFilter === "roconly") return !r.hasC;
         if (repoFilter === "canary") return r.canary;
         return true;
       });
 
-      const sel = snap.repos.find(r => r.id === selectedRepoId);
-      const detail = document.getElementById("repo-detail");
-      if (sel) {
-        detail.className = "detail-panel open";
-        const ratioBadge = !sel.hasC
-          ? `<span class="chip chip-dom" style="margin-left:8px">Roc-only (no C baseline)</span>`
-          : `<span class="chip ${sel.beatsC ? "chip-exp" : "chip-sld"}" style="margin-left:8px">${sel.beatsC ? "BEATS IDIOMATIC C" : sel.mainVsC.toFixed(2) + "x C on main"}</span>`;
-        detail.innerHTML = `
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-            <div>
-              <strong style="font-family:var(--mono);font-size:16px">${escHtml(sel.name)}</strong>
-              ${ratioBadge}
-              ${sel.canary ? `<span class="chip chip-can" style="margin-left:6px">CANARY: ${escHtml(sel.canaryInfo)}</span>` : ""}
-            </div>
-            <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">
-              ${escHtml(sel.archetype)} &middot; ${escHtml(sel.vis)} &middot; novelty ${sel.novelty.toFixed(2)}${sel.hasC ? ` &middot; P(beats C)=${(sel.beatsProb * 100).toFixed(0)}%` : ""}
-            </span>
-          </div>
-          ${sel.hasC ? `
-          <div class="detail-grid">
-            <div>
-              <div style="font-size:12px;font-weight:700;margin-bottom:6px">Roc vs Idiomatic C (1.00x target)</div>
-              <div style="font-family:var(--mono);font-size:12px">
-                main: <strong>${sel.mainVsC.toFixed(2)}x C</strong> &rarr; open frontier: <strong>${sel.frontierVsC.toFixed(2)}x C</strong>
-              </div>
-            </div>
-          </div>` : ""}`;
-      } else {
-        detail.className = "detail-panel";
+      list = [...list].sort((a, b) => {
+        if (repoSort === "slowest") {
+          if (a.hasC !== b.hasC) return a.hasC ? -1 : 1;
+          return b.mainVsC - a.mainVsC || a.name.localeCompare(b.name);
+        }
+        if (repoSort === "fastest") {
+          if (a.hasC !== b.hasC) return a.hasC ? -1 : 1;
+          return a.mainVsC - b.mainVsC || a.name.localeCompare(b.name);
+        }
+        if (repoSort === "name") return a.name.localeCompare(b.name);
+        if (repoSort === "archetype") return a.archetype.localeCompare(b.archetype) || a.name.localeCompare(b.name);
+        if (repoSort === "novelty") return b.novelty - a.novelty || a.name.localeCompare(b.name);
+        return 0;
+      });
+
+      document.getElementById("bench-count-sub").textContent =
+        `Showing ${list.length} of ${snap.repos.length} benchmarks · click a row for details`;
+
+      const tbody = document.getElementById("repo-tbody");
+      if (list.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color:var(--ink-muted);text-align:center;padding:24px">No benchmarks match this filter.</td></tr>`;
+        return;
       }
 
-      document.getElementById("repo-grid").innerHTML = filtered.map(r => `
-        <div class="repo-card ${r.id === selectedRepoId ? "selected" : ""} ${r.canary ? "canary-hit" : ""}" data-repo-id="${r.id}">
-          <div class="repo-top">
-            <span class="repo-title">${escHtml(r.name)}</span>
-            <span class="ratio-pill ${r.hasC && r.beatsC ? "beats" : ""}">${r.hasC ? r.mainVsC.toFixed(2) + "x C" : "n/a"}</span>
-          </div>
-          <div class="repo-tags">
-            <span>${escHtml(r.archetype)}</span>
-            <span>&middot;</span>
-            <span>${escHtml(r.vis)}</span>
-            <span>&middot;</span>
-            <span>nov ${r.novelty.toFixed(2)}</span>
-          </div>
-        </div>`).join("");
-      document.querySelectorAll("#repo-grid .repo-card").forEach(el => {
-        el.onclick = () => selectRepo(parseInt(el.dataset.repoId, 10));
+      const rows = [];
+      for (const r of list) {
+        const isExp = r.id === expandedRepoId;
+        const badges = [
+          r.vis === "private" ? `<span class="tag tag-neutral">private</span>` : "",
+          r.canary ? `<span class="tag tag-bad">canary</span>` : "",
+        ].join("");
+
+        const mainCell = r.hasC
+          ? ratioBarHtml(r.mainVsC)
+          : `<span class="ratio-num muted">Roc-only</span>`;
+        const frontCell = r.hasC
+          ? `<span class="num" style="color:${r.frontierVsC < r.mainVsC - 0.005 ? "var(--good)" : "var(--ink-muted)"}">${r.frontierVsC.toFixed(2)}&times;</span>`
+          : `<span class="num" style="color:var(--ink-muted)">—</span>`;
+        const probCell = r.hasC
+          ? `<span class="num" style="color:${r.beatsProb >= 0.9 ? "var(--good)" : "var(--ink-secondary)"}">${(r.beatsProb * 100).toFixed(0)}%</span>`
+          : `<span class="num" style="color:var(--ink-muted)">—</span>`;
+
+        rows.push(`
+          <tr class="data-row ${isExp ? "expanded" : ""} ${r.canary ? "is-canary" : ""}" data-repo-id="${r.id}">
+            <td><span class="bench-name">${escHtml(r.name)}</span>${badges}</td>
+            <td class="mono" style="font-size:12px;color:var(--ink-secondary)">${escHtml(r.archetype)}</td>
+            <td class="r">${mainCell}</td>
+            <td class="r">${frontCell}</td>
+            <td class="r">${probCell}</td>
+            <td class="r num" style="color:var(--ink-secondary)">${r.novelty.toFixed(2)}</td>
+          </tr>`);
+
+        if (isExp) {
+          const cmd = `roc-bench suite verify --filter ${r.name} --pairs 1`;
+          rows.push(`
+            <tr class="detail-row">
+              <td colspan="6">
+                <div class="detail-inner">
+                  <div class="detail-facts">
+                    <span>Visibility: <strong>${escHtml(r.vis)}</strong></span>
+                    ${r.hasC
+                      ? `<span>Main vs C: <strong>${r.mainVsC.toFixed(2)}×</strong></span>
+                         <span>Open frontier: <strong>${r.frontierVsC.toFixed(2)}×</strong></span>
+                         <span>P(beats C): <strong>${(r.beatsProb * 100).toFixed(1)}%</strong></span>`
+                      : `<span>Baseline: <strong>Roc-only (no C baseline)</strong></span>`}
+                    ${r.canary ? `<span style="color:var(--bad)">Canary: <strong>${escHtml(r.canaryInfo)}</strong></span>` : ""}
+                  </div>
+                  <div class="inline-cmd">
+                    <span>${escHtml(cmd)}</span>
+                    <button class="copy-btn" data-copy="${escHtml(cmd)}">Copy</button>
+                  </div>
+                </div>
+              </td>
+            </tr>`);
+        }
+      }
+      tbody.innerHTML = rows.join("");
+
+      tbody.querySelectorAll("tr.data-row").forEach(tr => {
+        tr.onclick = () => {
+          const id = parseInt(tr.dataset.repoId, 10);
+          expandedRepoId = expandedRepoId === id ? null : id;
+          renderRepos();
+        };
+      });
+      wireCopyButtons(tbody);
+    }
+
+    function renderCandidates() {
+      const container = document.getElementById("candidates-body");
+      if (snap.prs.length === 0) {
+        container.innerHTML = `
+          <div class="empty-state">
+            <span>No open candidate PRs in the queue right now. Submit a local compiler build to evaluate it across the fleet.</span>
+            <div class="inline-cmd">
+              <span>roc-bench try my-change --compiler ./roc --wait</span>
+              <button class="copy-btn" data-copy="roc-bench try my-change --compiler ./roc --wait">Copy</button>
+            </div>
+          </div>`;
+        wireCopyButtons(container);
+        return;
+      }
+
+      const sorted = [...snap.prs].sort((a, b) => (b.mDelta + b.dHV) - (a.mDelta + a.dHV));
+      container.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px">Sim</th>
+                <th>Candidate</th>
+                <th>Verdict</th>
+                <th class="r">Bar &Delta;</th>
+                <th class="r">&Delta;HV</th>
+                <th class="r">FE</th>
+                <th class="r">CG</th>
+                <th class="r">ARM64</th>
+                <th class="r">x86</th>
+                <th class="r">RSS</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${sorted.map(pr => {
+                const vCls = pr.verdict === "EXPANSION" ? "tag-good"
+                  : pr.verdict === "SLIDE" ? "tag-roc"
+                  : pr.verdict === "COLLECTING" ? "tag-warn"
+                  : "tag-neutral";
+                const checked = selectedPrIds.has(pr.id) ? "checked" : "";
+                return `
+                  <tr class="${pr.canary ? "is-canary" : ""}">
+                    <td><input type="checkbox" class="pr-check" data-pr-id="${pr.id}" ${checked} aria-label="Simulate ${escHtml(pr.name)}" /></td>
+                    <td>
+                      <span class="bench-name">${escHtml(pr.name)}</span>
+                      ${pr.canary ? `<span class="tag tag-bad">canary: ${escHtml(pr.canaryDesc)}</span>` : ""}
+                      <div class="mono" style="font-size:11px;color:var(--ink-muted)">witness: ${escHtml(pr.witness)}</div>
+                    </td>
+                    <td><span class="tag ${vCls}" style="margin-left:0">${escHtml(pr.verdict)}</span></td>
+                    <td class="r num">${pr.mDelta >= 0 ? "+" : ""}${(pr.mDelta * 100).toFixed(1)}%</td>
+                    <td class="r num">${pr.dHV >= 0 ? "+" : ""}${pr.dHV.toFixed(3)}</td>
+                    <td class="r num">${fmtDeltaPct(pr.z[0])}</td>
+                    <td class="r num">${fmtDeltaPct(pr.z[1])}</td>
+                    <td class="r num">${fmtDeltaPct(pr.z[2])}</td>
+                    <td class="r num">${fmtDeltaPct(pr.z[3])}</td>
+                    <td class="r num">${fmtDeltaPct(pr.z[4])}</td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>`;
+
+      container.querySelectorAll(".pr-check").forEach(cb => {
+        cb.onchange = () => {
+          userTouchedPrSelection = true;
+          const id = parseInt(cb.dataset.prId, 10);
+          if (cb.checked) selectedPrIds.add(id);
+          else selectedPrIds.delete(id);
+          renderHero();
+        };
       });
     }
 
-    document.querySelectorAll(".f-pill").forEach(btn => {
+    function renderFleet() {
+      const tbody = document.getElementById("worker-tbody");
+      const sorted = [...snap.workers].sort((a, b) => b.infoGain - a.infoGain);
+      if (sorted.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color:var(--ink-muted);text-align:center;padding:20px">No workers registered yet.</td></tr>`;
+      } else {
+        tbody.innerHTML = sorted.map(w => {
+          const gCls = w.grade === "A" ? "tag-good" : w.grade === "B" ? "tag-roc" : w.grade === "C" ? "tag-warn" : "tag-bad";
+          return `
+            <tr>
+              <td class="bench-name">${escHtml(w.name)}</td>
+              <td class="mono" style="font-size:12px;color:var(--ink-secondary)">${escHtml(w.arch)}</td>
+              <td class="r num">${w.sigma.toFixed(3)}</td>
+              <td class="r"><span class="tag ${gCls}" style="margin-left:0">${escHtml(w.grade)}</span></td>
+              <td class="r num">${w.runs}</td>
+              <td class="r num">${w.infoGain.toFixed(1)}</td>
+            </tr>`;
+        }).join("");
+      }
+
+      const missingAxes = snap.axes.filter(a => !a.measured).map(a => a.name);
+      const notice = document.getElementById("unmeasured-notice");
+      if (missingAxes.length > 0) {
+        notice.style.display = "block";
+        notice.innerHTML = `<strong>Unmeasured targets:</strong> ${escHtml(missingAxes.join(", "))}. Connect a worker on these architectures to populate cross-arch C parity.`;
+      } else {
+        notice.style.display = "none";
+      }
+
+      // Events
+      const evEl = document.getElementById("event-list");
+      const events = snap.events.slice(-8).reverse();
+      if (events.length === 0) {
+        evEl.innerHTML = `<div class="event-item"><span class="event-msg" style="color:var(--ink-muted)">No coordinator events recorded yet.</span></div>`;
+      } else {
+        evEl.innerHTML = events.map(ev => {
+          const cls = ev.kind === "MISCOMPILE" ? "bad" : ev.kind === "APPROVE" ? "good" : "roc";
+          return `
+            <div class="event-item">
+              <span class="event-kind ${cls}">${escHtml(ev.kind)}</span>
+              <span class="event-msg">${escHtml(ev.msg)}</span>
+            </div>`;
+        }).join("");
+      }
+    }
+
+    function wireCopyButtons(root) {
+      root.querySelectorAll(".copy-btn").forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          navigator.clipboard?.writeText(btn.dataset.copy);
+          const orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = orig; }, 1100);
+        };
+      });
+    }
+
+    // Bind static controls
+    document.querySelectorAll("#filter-tabs .tab-btn").forEach(btn => {
       btn.onclick = () => {
-        document.querySelectorAll(".f-pill").forEach(b => b.classList.remove("active"));
-        btn.classList.add("active");
         repoFilter = btn.dataset.filter;
+        updateFilterTabActive();
         renderRepos();
       };
     });
@@ -1145,30 +1717,28 @@
       repoSearch = e.target.value;
       renderRepos();
     };
-    document.querySelectorAll(".copy-btn").forEach(btn => {
-      btn.onclick = () => {
-        navigator.clipboard?.writeText(btn.dataset.copy);
-        const orig = btn.textContent;
-        btn.textContent = "Copied!";
-        setTimeout(() => btn.textContent = orig, 1200);
-      };
-    });
+    document.getElementById("repo-sort").onchange = e => {
+      repoSort = e.target.value;
+      renderRepos();
+    };
+    wireCopyButtons(document);
 
     function renderAll() {
       if (!snap.milestone) {
-        document.getElementById("fleet-header-text").textContent = "Waiting for live coordinator snapshot...";
+        document.getElementById("fleet-header-text").textContent = "Waiting for live snapshot…";
         return;
       }
       renderHeader();
       renderHero();
-      renderTicker();
-      renderPillars();
+      renderDistribution();
       renderRepos();
+      renderCandidates();
+      renderFleet();
     }
 
     renderAll();
 
-    // When served over HTTP by `roc-bench coordinator start` or Cloudflare Worker, auto-refresh from live `/snapshot.txt`
+    // Auto-refresh from live `/snapshot.txt` when served over HTTP(S)
     if (window.location.protocol.startsWith("http")) {
       const refreshLive = async () => {
         try {
@@ -1180,8 +1750,8 @@
           if (!userTouchedPrSelection) {
             selectedPrIds = new Set(snap.prs.filter(p => p.verdict === "EXPANSION" && !p.canary).map(p => p.id));
           }
-          if (selectedRepoId === null || !snap.repos.some(r => r.id === selectedRepoId)) {
-            selectedRepoId = snap.repos.find(r => r.canary)?.id ?? (snap.repos[0]?.id ?? null);
+          if (expandedRepoId !== null && !snap.repos.some(r => r.id === expandedRepoId)) {
+            expandedRepoId = null;
           }
           renderAll();
         } catch (_) {}
